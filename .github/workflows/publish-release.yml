@@ -1,0 +1,47 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore Flow.Launcher.Plugin.LiquidGlassPro.csproj
+
+      - name: Publish plugin (Release)
+        run: dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publish
+
+      - name: Prepare clean release bundle
+        shell: pwsh
+        run: |
+          # Remove host-provided WinRT runtime assemblies so the plugin zip stays lightweight
+          Remove-Item -Path "./publish/Microsoft.Windows.SDK.NET.dll", "./publish/WinRT.Runtime.dll" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "plugin.json" -Destination "./publish/" -Force
+          Copy-Item -Path "Images" -Destination "./publish/" -Recurse -Force
+          Compress-Archive -Path "./publish/*" -DestinationPath "Flow.Launcher.Plugin.LiquidGlassPro.zip" -Force
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Flow.Launcher.Plugin.LiquidGlassPro.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

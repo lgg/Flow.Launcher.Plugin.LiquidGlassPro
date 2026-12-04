@@ -1,0 +1,585 @@
+using System;
+using System.Diagnostics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Media3D;
+using System.Windows.Threading;
+using Flow.Launcher.Plugin.LiquidGlassPro.Native;
+using Flow.Launcher.Plugin.LiquidGlassPro.Shaders;
+
+namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+internal sealed class GlassController : IDisposable
+{
+    private const string RootHostName = "LiquidGlassProRootHost";
+    private const string GlassImageName = "LiquidGlassProBackdropImage";
+
+    private readonly IPublicAPI _api;
+    private PluginSettings _settings;
+    private readonly GpuLiquidGlassRenderer _gpuRenderer;
+    private readonly BackdropCapture _fallbackCapture = new();
+
+    private Window? _window;
+    private IntPtr _hwnd;
+    private Border? _rootBorder;
+    private Brush? _originalBorderBackground;
+    private Thickness? _originalBorderThickness;
+    private CornerRadius? _originalCornerRadius;
+    private Grid? _hostGrid;
+    private ZeroLayoutBackdropLayer? _backdropLayer;
+    private UIElement? _originalChild;
+    private Image? _glassImage;
+
+    // Fallback ShaderEffect path if GPU D3D11/D3D9Ex is unavailable
+    private LiquidGlassEffect? _fallbackEffect;
+    private PixelShader? _fallbackPixelShader;
+    private bool _usingGpuPath = true;
+
+    private readonly Stopwatch _frameClock = Stopwatch.StartNew();
+    private double _lastRenderMs;
+    private bool _renderingHooked;
+    private bool _forceNextRender = true;
+    private bool _excludeFromCaptureOk;
+    private bool _attached;
+    private bool _disposed;
+
+    public GlassController(IPublicAPI api, PluginSettings settings)
+    {
+        _api = api;
+        _settings = settings;
+        _gpuRenderer = new GpuLiquidGlassRenderer(api);
+    }
+
+    public bool IsAttached => _attached;
+
+    public void UpdateSettings(PluginSettings settings)
+    {
+        _settings = settings;
+        _forceNextRender = true;
+        RunOnUi(() =>
+        {
+            if (!_settings.Enabled)
+            {
+                Detach();
+                return;
+            }
+
+            if (!_attached)
+                Attach();
+
+            ApplyVisualProperties();
+            RenderFrameNow();
+        });
+    }
+
+    public void Attach()
+    {
+        if (_disposed || !_settings.Enabled) return;
+
+        RunOnUi(() =>
+        {
+            var win = FindMainWindow();
+            if (win is null)
+            {
+                _api.LogWarn(nameof(GlassController), "MainWindow not found yet; will retry on visibility change.");
+                return;
+            }
+
+            if (_attached && ReferenceEquals(_window, win) && _hostGrid != null && _rootBorder?.Child == _hostGrid)
+            {
+                ApplyVisualProperties();
+                _forceNextRender = true;
+                RenderFrameNow();
+                return;
+            }
+
+            DetachInternal();
+
+            _window = win;
+            _hwnd = new WindowInteropHelper(win).Handle;
+
+            if (win.Content is not Border rootBorder)
+            {
+                _api.LogWarn(nameof(GlassController), $"Unexpected MainWindow.Content type: {win.Content?.GetType().FullName ?? "null"}");
+                return;
+            }
+
+            _rootBorder = rootBorder;
+            _originalBorderBackground = rootBorder.Background;
+            _originalBorderThickness = rootBorder.BorderThickness;
+            _originalCornerRadius = rootBorder.CornerRadius;
+
+            if (rootBorder.Child is Grid existingHost && existingHost.Name == RootHostName)
+            {
+                _hostGrid = existingHost;
+                _glassImage = FindChildByName<Image>(existingHost, GlassImageName);
+                _backdropLayer = _glassImage?.Parent as ZeroLayoutBackdropLayer;
+                foreach (UIElement child in existingHost.Children)
+                {
+                    if (!ReferenceEquals(child, _backdropLayer) && !ReferenceEquals(child, _glassImage))
+                    {
+                        _originalChild = child;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                _originalChild = rootBorder.Child;
+                rootBorder.Child = null;
+
+                _hostGrid = new Grid
+                {
+                    Name = RootHostName,
+                    ClipToBounds = false
+                };
+
+                _glassImage = new Image
+                {
+                    Name = GlassImageName,
+                    Stretch = Stretch.Fill,
+                    IsHitTestVisible = false,
+                    SnapsToDevicePixels = true
+                };
+                RenderOptions.SetBitmapScalingMode(_glassImage, BitmapScalingMode.HighQuality);
+
+                // ZeroLayoutBackdropLayer ensures the glass image NEVER inflates MainWindow's SizeToContent="Height"!
+                _backdropLayer = new ZeroLayoutBackdropLayer
+                {
+                    Child = _glassImage,
+                    IsHitTestVisible = false
+                };
+                Panel.SetZIndex(_backdropLayer, -1);
+
+                _hostGrid.Children.Add(_backdropLayer);
+                if (_originalChild != null)
+                {
+                    Panel.SetZIndex(_originalChild, 0);
+                    _hostGrid.Children.Add(_originalChild);
+                }
+
+                rootBorder.Child = _hostGrid;
+            }
+
+            if (_hwnd != IntPtr.Zero)
+            {
+                _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
+                if (!_excludeFromCaptureOk)
+                {
+                    _api.LogWarn(nameof(GlassController), "WDA_EXCLUDEFROMCAPTURE unavailable; using DWM Acrylic fallback.");
+                    EnableDwmFallback(win);
+                }
+            }
+
+            HookWindowEvents(win);
+            _attached = true;
+            _usingGpuPath = true;
+            _forceNextRender = true;
+
+            ApplyVisualProperties();
+            if (win.IsVisible)
+            {
+                HookRenderingLoop();
+                RenderFrameNow();
+            }
+
+            _api.LogInfo(nameof(GlassController), $"Liquid Glass Pro V2 attached (excludeFromCapture={_excludeFromCaptureOk})");
+        });
+    }
+
+    public void OnMainWindowVisibilityChanged(bool isVisible)
+    {
+        if (_disposed) return;
+
+        RunOnUi(() =>
+        {
+            if (!_settings.Enabled)
+            {
+                if (_attached) Detach();
+                return;
+            }
+
+            if (isVisible)
+            {
+                if (!_attached)
+                    Attach();
+
+                ReassertTransparentSurface();
+                if (_hwnd != IntPtr.Zero && _excludeFromCaptureOk)
+                    Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
+
+                _forceNextRender = true;
+                HookRenderingLoop();
+                RenderFrameNow();
+
+                if (_settings.SmoothOpenAnimation)
+                    PlayOpenAnimation();
+
+                _window?.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+                {
+                    _forceNextRender = true;
+                    RenderFrameNow();
+                }));
+            }
+            else
+            {
+                UnhookRenderingLoop();
+            }
+        });
+    }
+
+    public void ReassertAfterThemeChange()
+    {
+        if (_disposed || !_settings.Enabled) return;
+        RunOnUi(() =>
+        {
+            if (!_attached)
+                Attach();
+            ReassertTransparentSurface();
+            ApplyVisualProperties();
+            _forceNextRender = true;
+            RenderFrameNow();
+        });
+    }
+
+    public void Detach()
+    {
+        RunOnUi(DetachInternal);
+    }
+
+    private void DetachInternal()
+    {
+        UnhookRenderingLoop();
+
+        if (_window != null)
+        {
+            UnhookWindowEvents(_window);
+            if (_hwnd != IntPtr.Zero && _excludeFromCaptureOk)
+            {
+                Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_NONE);
+            }
+            if (_hwnd != IntPtr.Zero)
+            {
+                int none = Win32Interop.DWMSBT_NONE;
+                Win32Interop.DwmSetWindowAttribute(_hwnd, Win32Interop.DWMWA_SYSTEMBACKDROP_TYPE, ref none, sizeof(int));
+            }
+        }
+
+        if (_rootBorder != null)
+        {
+            if (_hostGrid != null && _rootBorder.Child == _hostGrid)
+            {
+                if (_originalChild != null)
+                    _hostGrid.Children.Remove(_originalChild);
+                _rootBorder.Child = _originalChild;
+            }
+
+            if (_originalBorderBackground != null)
+                _rootBorder.Background = _originalBorderBackground;
+            if (_originalBorderThickness.HasValue)
+                _rootBorder.BorderThickness = _originalBorderThickness.Value;
+            if (_originalCornerRadius.HasValue)
+                _rootBorder.CornerRadius = _originalCornerRadius.Value;
+        }
+
+        _backdropLayer = null;
+        _hostGrid = null;
+        _glassImage = null;
+        _fallbackEffect = null;
+        _originalChild = null;
+        _rootBorder = null;
+        _window = null;
+        _hwnd = IntPtr.Zero;
+        _excludeFromCaptureOk = false;
+        _attached = false;
+    }
+
+    private static Window? FindMainWindow()
+    {
+        if (Application.Current is null) return null;
+        foreach (Window w in Application.Current.Windows)
+        {
+            if (w.Name == "FlowMainWindow" || w.GetType().Name == "MainWindow")
+                return w;
+        }
+        return Application.Current.MainWindow;
+    }
+
+    private void HookWindowEvents(Window win)
+    {
+        win.SizeChanged += OnWindowGeometryChanged;
+        win.LocationChanged += OnWindowGeometryChanged;
+        win.SourceInitialized += OnWindowSourceInitialized;
+        if (_rootBorder != null)
+            _rootBorder.SizeChanged += OnWindowGeometryChanged;
+    }
+
+    private void UnhookWindowEvents(Window win)
+    {
+        win.SizeChanged -= OnWindowGeometryChanged;
+        win.LocationChanged -= OnWindowGeometryChanged;
+        win.SourceInitialized -= OnWindowSourceInitialized;
+        if (_rootBorder != null)
+            _rootBorder.SizeChanged -= OnWindowGeometryChanged;
+    }
+
+    private void OnWindowSourceInitialized(object? sender, EventArgs e)
+    {
+        if (_window is null) return;
+        _hwnd = new WindowInteropHelper(_window).Handle;
+        if (_hwnd != IntPtr.Zero)
+            _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
+    }
+
+    private void OnWindowGeometryChanged(object? sender, EventArgs e)
+    {
+        ReassertTransparentSurface();
+        _forceNextRender = true;
+        RenderFrameNow();
+    }
+
+    private void HookRenderingLoop()
+    {
+        if (_renderingHooked) return;
+        CompositionTarget.Rendering += OnCompositionRendering;
+        _renderingHooked = true;
+    }
+
+    private void UnhookRenderingLoop()
+    {
+        if (!_renderingHooked) return;
+        CompositionTarget.Rendering -= OnCompositionRendering;
+        _renderingHooked = false;
+    }
+
+    private void OnCompositionRendering(object? sender, EventArgs e)
+    {
+        if (_disposed || !_attached || _window is null || !_window.IsVisible)
+        {
+            UnhookRenderingLoop();
+            return;
+        }
+
+        if (_settings.RefreshFps <= 0 && !_forceNextRender)
+            return;
+
+        if (_settings.RefreshFps is > 0 and < 60 && !_forceNextRender)
+        {
+            double minIntervalMs = 1000.0 / Math.Clamp(_settings.RefreshFps, 5, 59);
+            double nowMs = _frameClock.Elapsed.TotalMilliseconds;
+            if (nowMs - _lastRenderMs < minIntervalMs)
+                return;
+        }
+
+        RenderFrameNow();
+    }
+
+    private void RenderFrameNow()
+    {
+        if (_disposed || !_attached || _window is null || _rootBorder is null || !_window.IsVisible || _glassImage is null)
+            return;
+
+        if (!_excludeFromCaptureOk)
+        {
+            ApplyVisualProperties();
+            return;
+        }
+
+        ReassertTransparentSurface();
+        _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
+        _forceNextRender = false;
+
+        if (_rootBorder.ActualWidth < 2 || _rootBorder.ActualHeight < 2)
+            return;
+
+        Point tl, br;
+        try
+        {
+            tl = _rootBorder.PointToScreen(new Point(0, 0));
+            br = _rootBorder.PointToScreen(new Point(_rootBorder.ActualWidth, _rootBorder.ActualHeight));
+        }
+        catch
+        {
+            return;
+        }
+
+        int screenX = (int)Math.Round(tl.X);
+        int screenY = (int)Math.Round(tl.Y);
+        int pxW = Math.Max(2, (int)Math.Round(br.X - tl.X));
+        int pxH = Math.Max(2, (int)Math.Round(br.Y - tl.Y));
+        double dpiScale = pxW / Math.Max(1.0, _rootBorder.ActualWidth);
+
+        if (_usingGpuPath)
+        {
+            bool gpuOk = false;
+            try
+            {
+                gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, _settings);
+            }
+            catch (Exception ex)
+            {
+                _api.LogError(nameof(GlassController), $"GPU render exception: {ex.Message}");
+                _usingGpuPath = false;
+            }
+
+            if (gpuOk)
+            {
+                if (_glassImage.Effect != null)
+                    _glassImage.Effect = null;
+                if (!ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
+                    _glassImage.Source = _gpuRenderer.ImageSource;
+                return;
+            }
+
+            if (!_gpuRenderer.IsReady)
+            {
+                _usingGpuPath = false;
+                _api.LogWarn(nameof(GlassController), "Switching to ps_2_0 ShaderEffect fallback.");
+            }
+            else if (_usingGpuPath)
+            {
+                return;
+            }
+        }
+
+        // Graceful fallback if GPU D3D11/D3D9Ex is unavailable
+        if (_fallbackCapture.CaptureBehindWindow(_rootBorder, _settings.BlurRadius) && _fallbackCapture.Bitmap != null)
+        {
+            EnsureFallbackEffect();
+            if (_fallbackEffect != null && !ReferenceEquals(_glassImage.Effect, _fallbackEffect))
+                _glassImage.Effect = _fallbackEffect;
+            if (!ReferenceEquals(_glassImage.Source, _fallbackCapture.Bitmap))
+                _glassImage.Source = _fallbackCapture.Bitmap;
+            ApplyFallbackEffectProperties();
+        }
+    }
+
+    private void EnsureFallbackEffect()
+    {
+        if (_fallbackEffect != null) return;
+        _fallbackPixelShader ??= ShaderCompiler.CompileEmbeddedPixelShader(out _);
+        if (_fallbackPixelShader != null)
+            _fallbackEffect = new LiquidGlassEffect(_fallbackPixelShader);
+    }
+
+    private void ReassertTransparentSurface()
+    {
+        if (_window != null && _window.Background != Brushes.Transparent)
+            _window.Background = Brushes.Transparent;
+
+        if (_rootBorder != null)
+        {
+            if (!ReferenceEquals(_rootBorder.Background, Brushes.Transparent))
+                _rootBorder.Background = Brushes.Transparent;
+
+            if (_rootBorder.BorderThickness != new Thickness(0))
+                _rootBorder.BorderThickness = new Thickness(0);
+
+            double r = Math.Clamp(_settings.CornerRadius, 4, 30);
+            if (Math.Abs(_rootBorder.CornerRadius.TopLeft - r) > 0.1)
+                _rootBorder.CornerRadius = new CornerRadius(r);
+        }
+    }
+
+    private void ApplyVisualProperties()
+    {
+        ReassertTransparentSurface();
+        if (!_usingGpuPath)
+            ApplyFallbackEffectProperties();
+    }
+
+    private void ApplyFallbackEffectProperties()
+    {
+        if (_fallbackEffect is null || _rootBorder is null) return;
+
+        double w = Math.Max(2, _rootBorder.ActualWidth);
+        double h = Math.Max(2, _rootBorder.ActualHeight);
+        double r = Math.Min(Math.Clamp(_settings.CornerRadius, 4, 30), Math.Min(w, h) * 0.49);
+        double bezelW = Math.Clamp(_settings.BezelWidth, 6, 60);
+
+        double tintOpacity = Math.Clamp(_settings.TintOpacity, 0.04, 0.85);
+        if (_settings.AdaptiveContrast)
+        {
+            double luma = _fallbackCapture.AverageLuminance;
+            tintOpacity = _settings.StyleMode == GlassStyleMode.DarkGlass
+                ? Math.Max(tintOpacity, 0.30 + luma * 0.34)
+                : Math.Max(tintOpacity, 0.42 + (1.0 - luma) * 0.28);
+        }
+
+        _fallbackEffect.SizeRadiusConst = new Point4D(w, h, r, 1.0 / bezelW);
+        _fallbackEffect.OpticalConst = new Point4D(1.0 / w, 1.0 / h, Math.Clamp(_settings.RefractionStrength, 0, 42), Math.Clamp(_settings.EdgeDispersion, 0, 1.2));
+        _fallbackEffect.LightConst = new Point4D(tintOpacity, Math.Clamp(_settings.RimHighlight, 0, 1.5), Math.Clamp(_settings.Vibrancy, 0.7, 1.8), 0);
+        _fallbackEffect.TintColor = _settings.StyleMode == GlassStyleMode.LightFrost
+            ? Color.FromRgb(248, 248, 250)
+            : Color.FromRgb(34, 34, 38);
+        _fallbackEffect.MouseConst = new Point4D(0.5, 0.5, 0.0, bezelW);
+    }
+
+    private void PlayOpenAnimation()
+    {
+        if (_rootBorder is null) return;
+
+        if (_rootBorder.RenderTransform is not ScaleTransform st)
+        {
+            st = new ScaleTransform(1, 1);
+            _rootBorder.RenderTransform = st;
+            _rootBorder.RenderTransformOrigin = new Point(0.5, 0.5);
+        }
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var duration = TimeSpan.FromMilliseconds(135);
+
+        st.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.98, 1.0, duration) { EasingFunction = ease });
+        st.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.98, 1.0, duration) { EasingFunction = ease });
+        _rootBorder.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.86, 1.0, duration) { EasingFunction = ease });
+    }
+
+    private void EnableDwmFallback(Window win)
+    {
+        if (_hwnd == IntPtr.Zero)
+            _hwnd = new WindowInteropHelper(win).Handle;
+        if (_hwnd != IntPtr.Zero)
+        {
+            int acrylic = Win32Interop.DWMSBT_TRANSIENTWINDOW;
+            Win32Interop.DwmSetWindowAttribute(_hwnd, Win32Interop.DWMWA_SYSTEMBACKDROP_TYPE, ref acrylic, sizeof(int));
+        }
+    }
+
+    private static T? FindChildByName<T>(DependencyObject parent, string name) where T : FrameworkElement
+    {
+        int count = VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T fe && fe.Name == name)
+                return fe;
+            var nested = FindChildByName<T>(child, name);
+            if (nested != null)
+                return nested;
+        }
+        return null;
+    }
+
+    private static void RunOnUi(Action action)
+    {
+        var disp = Application.Current?.Dispatcher;
+        if (disp is null) return;
+        if (disp.CheckAccess())
+            action();
+        else
+            disp.BeginInvoke(action);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Detach();
+        _gpuRenderer.Dispose();
+        _fallbackCapture.Dispose();
+    }
+}

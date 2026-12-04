@@ -1,0 +1,119 @@
+using System;
+using System.Windows;
+using System.Windows.Controls;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+namespace Flow.Launcher.Plugin.LiquidGlassPro.UI;
+
+public partial class SettingsControl : UserControl
+{
+    private readonly PluginSettings _settings;
+    private readonly Action<bool> _onSettingsUpdated;
+    private bool _loading = true;
+
+    internal SettingsControl(PluginSettings settings, Action<bool> onSettingsUpdated)
+    {
+        _settings = settings;
+        _onSettingsUpdated = onSettingsUpdated;
+        _loading = true;
+        InitializeComponent();
+        LoadValues();
+    }
+
+    private void LoadValues()
+    {
+        _loading = true;
+        try
+        {
+            EnabledCheck.IsChecked = _settings.Enabled;
+            AutoSyncThemeCheck.IsChecked = _settings.AutoSyncTheme;
+            AdaptiveContrastCheck.IsChecked = _settings.AdaptiveContrast;
+            SmoothOpenCheck.IsChecked = _settings.SmoothOpenAnimation;
+            StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
+
+            CornerRadiusSlider.Value = _settings.CornerRadius;
+            BlurSlider.Value = _settings.BlurRadius;
+            BezelWidthSlider.Value = _settings.BezelWidth;
+            RefractionSlider.Value = _settings.RefractionStrength;
+            DispersionSlider.Value = _settings.EdgeDispersion;
+            TintOpacitySlider.Value = _settings.TintOpacity;
+            RimSlider.Value = _settings.RimHighlight;
+            VibrancySlider.Value = _settings.Vibrancy;
+            FpsSlider.Value = _settings.RefreshFps;
+
+            UpdateValueLabels();
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private void UpdateValueLabels()
+    {
+        CornerRadiusVal.Text = $"{_settings.CornerRadius:0}";
+        BlurVal.Text = $"{_settings.BlurRadius:0.0}";
+        BezelWidthVal.Text = $"{_settings.BezelWidth:0}";
+        RefractionVal.Text = $"{_settings.RefractionStrength:0.0}";
+        DispersionVal.Text = $"{_settings.EdgeDispersion:0.00}";
+        TintOpacityVal.Text = $"{_settings.TintOpacity:0.00}";
+        RimVal.Text = $"{_settings.RimHighlight:0.00}";
+        VibrancyVal.Text = $"{_settings.Vibrancy:0.00}";
+        FpsVal.Text = _settings.RefreshFps == 0 ? "Open" : (_settings.RefreshFps >= 60 ? "VSync" : $"{_settings.RefreshFps}");
+    }
+
+    private void OnSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.Enabled = EnabledCheck.IsChecked == true;
+        _settings.AutoSyncTheme = AutoSyncThemeCheck.IsChecked == true;
+        _settings.AdaptiveContrast = AdaptiveContrastCheck.IsChecked == true;
+        _settings.SmoothOpenAnimation = SmoothOpenCheck.IsChecked == true;
+        _onSettingsUpdated(false);
+    }
+
+    private void OnStyleModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.StyleMode = StyleModeCombo.SelectedIndex == 1 ? GlassStyleMode.LightFrost : GlassStyleMode.DarkGlass;
+        _settings.Preset = GlassPreset.Custom;
+        _onSettingsUpdated(true);
+    }
+
+    private void OnSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loading) return;
+        bool cornerChanged = Math.Abs(_settings.CornerRadius - CornerRadiusSlider.Value) > 0.4;
+
+        _settings.CornerRadius = CornerRadiusSlider.Value;
+        _settings.BlurRadius = BlurSlider.Value;
+        _settings.BezelWidth = BezelWidthSlider.Value;
+        _settings.RefractionStrength = RefractionSlider.Value;
+        _settings.EdgeDispersion = DispersionSlider.Value;
+        _settings.TintOpacity = TintOpacitySlider.Value;
+        _settings.RimHighlight = RimSlider.Value;
+        _settings.Vibrancy = VibrancySlider.Value;
+        _settings.RefreshFps = (int)Math.Round(FpsSlider.Value);
+        _settings.Preset = GlassPreset.Custom;
+
+        UpdateValueLabels();
+        _onSettingsUpdated(cornerChanged);
+    }
+
+    private void ApplyPreset(GlassPreset preset)
+    {
+        _settings.ApplyPreset(preset);
+        LoadValues();
+        _onSettingsUpdated(true);
+    }
+
+    private void OnPresetCrystalDark(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.CrystalDark);
+    private void OnPresetFrostedObsidian(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.FrostedObsidian);
+    private void OnPresetArcticFrost(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.ArcticFrost);
+    private void OnPresetPrismEdge(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.PrismEdge);
+
+    private void OnSyncThemeClick(object sender, RoutedEventArgs e)
+    {
+        _onSettingsUpdated(true);
+    }
+}

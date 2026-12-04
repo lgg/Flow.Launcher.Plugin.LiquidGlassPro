@@ -1,0 +1,125 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="Liquid Glass Pro Banner" width="100%" />
+</p>
+
+<h1 align="center">Liquid Glass Pro for Flow Launcher</h1>
+
+<p align="center">
+  <strong>True GPU-accelerated Apple Liquid Glass for Flow Launcher — real-time Snell bezel refraction, BK7 Cauchy edge dispersion, adaptive luminance compression, and axis-aligned specular hairlines.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest">
+    <img src="https://img.shields.io/github/v/release/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro?style=for-the-badge&color=38BDF8&labelColor=0F172A" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Flow%20Launcher-v2.0%2B-A855F7?style=for-the-badge&labelColor=0F172A" alt="Flow Launcher v2.0+" />
+  <img src="https://img.shields.io/badge/.NET-9.0%20WPF-512BD4?style=for-the-badge&labelColor=0F172A" alt=".NET 9.0" />
+  <img src="https://img.shields.io/badge/GPU-Direct3D%2011%20%2B%20D3DImage-10B981?style=for-the-badge&labelColor=0F172A" alt="Direct3D 11" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge&labelColor=0F172A" alt="MIT License" />
+  </a>
+</p>
+
+---
+
+## Live GPU Shader Demo
+
+<p align="center">
+  <img src="assets/demo.gif" alt="Liquid Glass Pro Live GPU Refraction Demo" width="760" />
+</p>
+
+> *Captured directly from the Direct3D 11 `LiquidGlassGpu.hlsl` pipeline — watch diagonal background lines bend along the curved squircle rim with Cauchy chromatic dispersion as it transitions across Regular Dark, Prism Edge, and Arctic Frost.*
+
+---
+
+## Visual Showcase
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Regular Dark (Apple Tahoe)</strong><br/><br/>
+      <img src="assets/preview-dark.png" alt="Regular Dark Preview" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Regular Light (Arctic Frost)</strong><br/><br/>
+      <img src="assets/preview-light.png" alt="Arctic Frost Light Preview" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## Why Liquid Glass Pro?
+
+Standard Flow Launcher `.xaml` themes can only toggle Windows DWM Acrylic/Mica blur — they cannot bend light, disperse edges, or lift pure-black desktops cleanly. **Liquid Glass Pro** brings a real multi-pass GPU optical pipeline directly behind Flow Launcher's `Alt+Space` window while keeping every native Flow Launcher feature (`ResultListBox`, `History`, `ContextMenu`, `Preview`, `ClockPanel`, `DropShadow`) 100% intact.
+
+### Optical & Engineering Highlights
+
+| Capability | Implementation |
+| :--- | :--- |
+| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` (with automatic `BitBlt` GPU upload fallback) → 2-pass bilinear-merged separable Gaussian blur (`BlurH` → `BlurV`) → `ps_5_0` optical shader → `D3DImage` at VSync (0% GPU/CPU when hidden). |
+| **Quartic Squircle + Snell Refraction** | Models the glass bezel as $f(x) = (1 - (1 - x)^4)^{1/4}$ and ray-traces BK7 crown glass ($n_d = 1.5168$) weighted by $(1 - \text{Fresnel})$ with padded capture bounds (`u_PaddingPx`) so rim refraction never clips. |
+| **BK7 Cauchy Edge Dispersion** | Applies Fraunhofer spectral ratios ($656\text{nm}$ Red, $588\text{nm}$ Green, $486\text{nm}$ Blue) strictly inside the curved bezel while keeping the interior razor-sharp. |
+| **Adaptive Luminance Compression** | Uses Control Center-calibrated tone compression ($0.58L + 34/255$) plus live backdrop sampling so white or dark typography remains legible over bright apps or dark wallpapers. |
+| **Axis-Aligned Specular Hairlines** | Asymmetric Fresnel rim ($0.18 : 0.25$) paired with bright top/bottom horizontal hairlines and darker side flanks — no artificial conic gradients or distracting cursor blobs. |
+| **Zero-Layout Backdrop Layer** | Custom `ZeroLayoutBackdropLayer` ensures `FlowMainWindow` hugs only the visible search bar and results, never stretching to the bottom of the screen. |
+| **Auto-Synced Concentric Themes** | Automatically generates and syncs valid Flow Launcher 2.x `.xaml` themes (`Liquid Glass Pro` & `Liquid Glass Pro Light`) following the concentric corner rule ($r_{\text{inner}} = r_{\text{outer}} - \text{padding}$). |
+
+---
+
+## Quick Controls (`lg` Keyword) & Presets
+
+Press **`Alt+Space`** and type **`lg`** to control everything on the fly:
+
+- **Preset: Regular Dark (Apple Tahoe)** — Balanced frosted blur (`12px`), Snell bezel refraction, neutral `#222226` scrim
+- **Preset: Clear Dark (Crystal)** — Crisp low-blur crystal lens (`3.5px`) with luminous rim highlight
+- **Preset: Regular Light (Arctic Frost)** — Airy `#F8F8FA` frosted glass with dark typography
+- **Preset: Prism Edge (Hero)** — Exaggerated BK7 Cauchy RGB edge dispersion & deep convex lens
+- **Toggle Liquid Glass On / Off**, **Switch Dark ↔ Light Frost**, **Toggle Adaptive Contrast**, or **Open Settings**
+
+You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell Refraction**, **Cauchy Dispersion**, **Neutral Scrim Opacity**, **Specular Rim**, **Backdrop Saturation**, and **GPU Refresh Rate (VSync / FPS)** in **Flow Launcher Settings → Plugins → Liquid Glass Pro**.
+
+---
+
+## Installation
+
+### Option 1: Install via Flow Launcher (`pm install`)
+1. Open Flow Launcher (`Alt+Space`).
+2. Run:
+   ```text
+   pm install https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest/download/Flow.Launcher.Plugin.LiquidGlassPro.zip
+   ```
+3. Restart Flow Launcher when prompted.
+
+### Option 2: Manual Install
+1. Download `Flow.Launcher.Plugin.LiquidGlassPro.zip` from [Releases](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases).
+2. Extract it into `%APPDATA%\FlowLauncher\Plugins\Liquid Glass Pro\`.
+3. Restart Flow Launcher.
+
+---
+
+## Requirements
+
+- **OS:** Windows 10 (build `19041` / 2004+) or **Windows 11** (recommended, with *Transparency effects* enabled)
+- **App:** [Flow Launcher](https://www.flowlauncher.com/) `2.0.0+` (`.NET 9.0`)
+- **GPU:** Direct3D 11-compatible GPU *(automatically falls back to `ps_2_0` WPF `ShaderEffect` if D3D11/D3D9Ex is unavailable)*
+
+---
+
+## Building from Source
+
+Requires the [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows:
+
+```powershell
+git clone https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro.git
+cd Flow.Launcher.Plugin.LiquidGlassPro
+dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publish
+```
+
+*(Note: `D3DCompiler_47.dll` ships natively with Windows 10/11 — no external `fxc.exe` or Windows SDK installation required.)*
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

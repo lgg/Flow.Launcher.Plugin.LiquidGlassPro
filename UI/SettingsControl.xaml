@@ -1,0 +1,222 @@
+<UserControl
+    x:Class="Flow.Launcher.Plugin.LiquidGlassPro.UI.SettingsControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Padding="24,18,24,24">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel MaxWidth="680">
+            <TextBlock
+                FontSize="20"
+                FontWeight="SemiBold"
+                Text="Liquid Glass Pro" />
+            <TextBlock
+                Margin="0,4,0,18"
+                Opacity="0.72"
+                Text="Direct3D 11 GPU Liquid Glass with quartic squircle Snell refraction, BK7 Cauchy edge dispersion, Control Center luminance compression, and axis-aligned specular hairlines."
+                TextWrapping="Wrap" />
+
+            <!-- Master Enable + Sync -->
+            <Border
+                Margin="0,0,0,16"
+                Padding="16"
+                Background="#14808080"
+                BorderBrush="#26808080"
+                BorderThickness="1"
+                CornerRadius="10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <CheckBox
+                            x:Name="EnabledCheck"
+                            Checked="OnSettingChanged"
+                            Content="Enable GPU Liquid Glass Overlay"
+                            FontSize="14"
+                            FontWeight="SemiBold"
+                            Unchecked="OnSettingChanged" />
+                        <CheckBox
+                            x:Name="AutoSyncThemeCheck"
+                            Margin="0,8,0,0"
+                            Checked="OnSettingChanged"
+                            Content="Auto-sync concentric Flow Launcher XAML theme"
+                            Unchecked="OnSettingChanged" />
+                    </StackPanel>
+                    <Button
+                        Grid.Column="1"
+                        Padding="14,8"
+                        VerticalAlignment="Center"
+                        Click="OnSyncThemeClick"
+                        Content="Sync &amp; Apply Theme" />
+                </Grid>
+            </Border>
+
+            <!-- Presets -->
+            <TextBlock
+                Margin="0,0,0,8"
+                FontSize="14"
+                FontWeight="SemiBold"
+                Text="Apple Liquid Glass Tiers &amp; Presets" />
+            <WrapPanel Margin="0,0,0,16">
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetCrystalDark" Content="Regular Dark (Apple Tahoe)" />
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetFrostedObsidian" Content="Clear Dark (Crystal)" />
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetArcticFrost" Content="Regular Light (Arctic Frost)" />
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetPrismEdge" Content="Prism Edge (Hero)" />
+            </WrapPanel>
+
+            <!-- Style Mode & Behavior -->
+            <Border
+                Margin="0,0,0,16"
+                Padding="16"
+                Background="#14808080"
+                BorderBrush="#26808080"
+                BorderThickness="1"
+                CornerRadius="10">
+                <StackPanel>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Glass Appearance Mode" />
+                        <ComboBox
+                            x:Name="StyleModeCombo"
+                            Grid.Column="1"
+                            SelectionChanged="OnStyleModeChanged">
+                            <ComboBoxItem Content="Dark Glass (White Text)" />
+                            <ComboBoxItem Content="Light Frost (Dark Text)" />
+                        </ComboBox>
+                    </Grid>
+
+                    <CheckBox
+                        x:Name="AdaptiveContrastCheck"
+                        Margin="0,4,0,6"
+                        Checked="OnSettingChanged"
+                        Content="Adaptive Luminance Compression (preserves readability over bright windows)"
+                        Unchecked="OnSettingChanged" />
+                    <CheckBox
+                        x:Name="SmoothOpenCheck"
+                        Checked="OnSettingChanged"
+                        Content="Smooth open animation on Alt+Space"
+                        Unchecked="OnSettingChanged" />
+                </StackPanel>
+            </Border>
+
+            <!-- Optical Sliders -->
+            <Border
+                Padding="16"
+                Background="#14808080"
+                BorderBrush="#26808080"
+                BorderThickness="1"
+                CornerRadius="10">
+                <StackPanel>
+                    <TextBlock
+                        Margin="0,0,0,12"
+                        FontSize="14"
+                        FontWeight="SemiBold"
+                        Text="Optical &amp; Shader Tuning" />
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Corner Radius (px)" />
+                        <Slider x:Name="CornerRadiusSlider" Grid.Column="1" Maximum="30" Minimum="4" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="CornerRadiusVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Gaussian Blur (px)" />
+                        <Slider x:Name="BlurSlider" Grid.Column="1" Maximum="28" Minimum="0" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="BlurVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Bezel Width (px)" />
+                        <Slider x:Name="BezelWidthSlider" Grid.Column="1" Maximum="48" Minimum="8" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="BezelWidthVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Snell Lens Refraction" />
+                        <Slider x:Name="RefractionSlider" Grid.Column="1" Maximum="36" Minimum="0" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="RefractionVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Cauchy Edge Dispersion" />
+                        <Slider x:Name="DispersionSlider" Grid.Column="1" Maximum="1.0" Minimum="0" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="DispersionVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Neutral Scrim Opacity" />
+                        <Slider x:Name="TintOpacitySlider" Grid.Column="1" Maximum="0.80" Minimum="0.05" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="TintOpacityVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Specular Rim &amp; Hairlines" />
+                        <Slider x:Name="RimSlider" Grid.Column="1" Maximum="1.4" Minimum="0" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="RimVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Backdrop Saturation" />
+                        <Slider x:Name="VibrancySlider" Grid.Column="1" Maximum="1.8" Minimum="0.8" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="VibrancyVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="GPU Refresh Rate (FPS)" />
+                        <Slider x:Name="FpsSlider" Grid.Column="1" IsSnapToTickEnabled="True" Maximum="120" Minimum="0" TickFrequency="15" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="FpsVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

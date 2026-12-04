@@ -1,0 +1,207 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Controls;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
+using Flow.Launcher.Plugin.LiquidGlassPro.UI;
+
+namespace Flow.Launcher.Plugin.LiquidGlassPro;
+
+public class Main : IPlugin, ISettingProvider, IDisposable
+{
+    private const string IconPath = "Images\\icon.png";
+
+    private PluginInitContext? _context;
+    private PluginSettings _settings = new();
+    private GlassController? _controller;
+    private bool _disposed;
+
+    public void Init(PluginInitContext context)
+    {
+        _context = context;
+        _settings = context.API.LoadSettingJsonStorage<PluginSettings>() ?? new PluginSettings();
+
+        _controller = new GlassController(context.API, _settings);
+
+        context.API.VisibilityChanged += OnVisibilityChanged;
+
+        Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_settings.Enabled)
+            {
+                if (_settings.AutoSyncTheme)
+                {
+                    ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                }
+                _controller.Attach();
+            }
+        }));
+    }
+
+    private void OnVisibilityChanged(object? sender, VisibilityChangedEventArgs args)
+    {
+        _controller?.OnMainWindowVisibilityChanged(args.IsVisible);
+    }
+
+    public List<Result> Query(Query query)
+    {
+        string term = (query.Search ?? string.Empty).Trim().ToLowerInvariant();
+        var results = new List<Result>();
+
+        AddResult(results, term,
+            title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
+            subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
+            keywords: "toggle enable disable on off",
+            score: 120,
+            action: () =>
+            {
+                _settings.Enabled = !_settings.Enabled;
+                ApplySettings(syncTheme: _settings.Enabled && _settings.AutoSyncTheme);
+                return false;
+            });
+
+        AddResult(results, term,
+            title: "Preset: Regular Dark (Apple Liquid Glass)",
+            subtitle: "Calibrated Apple Tahoe frosted glass, Snell bezel refraction, crisp hairlines",
+            keywords: "preset regular crystal dark apple tahoe",
+            score: 105,
+            action: () => ApplyPreset(GlassPreset.CrystalDark));
+
+        AddResult(results, term,
+            title: "Preset: Clear Dark (Crystal)",
+            subtitle: "Low-blur crystal refraction with pronounced optical rim",
+            keywords: "preset clear crystal blur dark",
+            score: 100,
+            action: () => ApplyPreset(GlassPreset.FrostedObsidian));
+
+        AddResult(results, term,
+            title: "Preset: Regular Light (Arctic Frost)",
+            subtitle: "Bright translucent frost glass with crisp dark typography",
+            keywords: "preset arctic frost light white regular",
+            score: 95,
+            action: () => ApplyPreset(GlassPreset.ArcticFrost));
+
+        AddResult(results, term,
+            title: "Preset: Prism Edge (Hero)",
+            subtitle: "Exaggerated BK7 Cauchy edge dispersion & deep convex bezel lens",
+            keywords: "preset prism edge dispersion rainbow hero",
+            score: 90,
+            action: () => ApplyPreset(GlassPreset.PrismEdge));
+
+        AddResult(results, term,
+            title: _settings.StyleMode == GlassStyleMode.DarkGlass ? "Switch to Light Frost Theme" : "Switch to Dark Glass Theme",
+            subtitle: "Syncs Flow Launcher theme typography & selection pills with glass mode",
+            keywords: "mode theme dark light switch",
+            score: 85,
+            action: () =>
+            {
+                _settings.StyleMode = _settings.StyleMode == GlassStyleMode.DarkGlass
+                    ? GlassStyleMode.LightFrost
+                    : GlassStyleMode.DarkGlass;
+                _settings.Preset = GlassPreset.Custom;
+                ApplySettings(syncTheme: true);
+                return false;
+            });
+
+        AddResult(results, term,
+            title: $"Adaptive Contrast Protection: {(_settings.AdaptiveContrast ? "ON" : "OFF")}",
+            subtitle: "Automatically deepens glass tint over bright/dark windows for readability",
+            keywords: "adaptive contrast readability",
+            score: 80,
+            action: () =>
+            {
+                _settings.AdaptiveContrast = !_settings.AdaptiveContrast;
+                ApplySettings(syncTheme: false);
+                return false;
+            });
+
+        AddResult(results, term,
+            title: "Sync Theme & Re-attach Liquid Glass",
+            subtitle: "Regenerates Liquid Glass Pro.xaml and refreshes backdrop shader",
+            keywords: "sync reload refresh repair fix",
+            score: 75,
+            action: () =>
+            {
+                ApplySettings(syncTheme: true);
+                return false;
+            });
+
+        AddResult(results, term,
+            title: "Open Liquid Glass Pro Settings",
+            subtitle: "Adjust blur, refraction, dispersion, corner radius, and FPS",
+            keywords: "settings config tune sliders",
+            score: 70,
+            action: () =>
+            {
+                _context?.API.OpenSettingDialog();
+                return true;
+            });
+
+        return results;
+    }
+
+    private bool ApplyPreset(GlassPreset preset)
+    {
+        _settings.Enabled = true;
+        _settings.ApplyPreset(preset);
+        ApplySettings(syncTheme: true);
+        return false;
+    }
+
+    private void ApplySettings(bool syncTheme)
+    {
+        if (_context is null) return;
+        _context.API.SaveSettingJsonStorage<PluginSettings>();
+
+        Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (syncTheme && _settings.Enabled)
+            {
+                ThemeSyncService.ApplyThemeIfNeeded(_context.API, _settings, force: true);
+                _controller?.ReassertAfterThemeChange();
+            }
+            _controller?.UpdateSettings(_settings);
+        }));
+    }
+
+    public Control CreateSettingPanel()
+    {
+        return new SettingsControl(_settings, syncTheme => ApplySettings(syncTheme));
+    }
+
+    private static void AddResult(
+        List<Result> results,
+        string term,
+        string title,
+        string subtitle,
+        string keywords,
+        int score,
+        Func<bool> action)
+    {
+        if (!string.IsNullOrEmpty(term) &&
+            !title.Contains(term, StringComparison.OrdinalIgnoreCase) &&
+            !subtitle.Contains(term, StringComparison.OrdinalIgnoreCase) &&
+            !keywords.Contains(term, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        results.Add(new Result
+        {
+            Title = title,
+            SubTitle = subtitle,
+            IcoPath = IconPath,
+            Score = score,
+            Action = _ => action()
+        });
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_context != null)
+            _context.API.VisibilityChanged -= OnVisibilityChanged;
+        _controller?.Dispose();
+    }
+}
