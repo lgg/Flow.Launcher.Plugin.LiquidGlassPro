@@ -17,6 +17,13 @@ public enum GlassPreset
     PrismEdge = 4
 }
 
+public enum MirrorSweepMode
+{
+    Off = 0,
+    OnOpen = 1,
+    Continuous = 2
+}
+
 public sealed class PluginSettings
 {
     public bool Enabled { get; set; } = true;
@@ -28,11 +35,18 @@ public sealed class PluginSettings
     public double RefractionStrength { get; set; } = 16.0;
     public double EdgeDispersion { get; set; } = 0.28;
     public double BezelWidth { get; set; } = 24.0;
-    public double TintOpacity { get; set; } = 0.44;
-    public double RimHighlight { get; set; } = 0.72;
+    public double TintOpacity { get; set; } = 0.40;
+    public double RimHighlight { get; set; } = 0.85;
     public double InnerGlow { get; set; } = 0.40;
-    public double Vibrancy { get; set; } = 1.28;
+    public double Vibrancy { get; set; } = 1.30;
     public double CursorSheen { get; set; } = 0.0;
+
+    // Studio diagonal glass sheen + sweeping mirror light beam
+    public MirrorSweepMode MirrorSweep { get; set; } = MirrorSweepMode.Continuous;
+    public double SweepSpeed { get; set; } = 1.0;
+    public double SweepIntensity { get; set; } = 0.24;
+    public double SurfaceGloss { get; set; } = 0.16;
+
     public bool AdaptiveContrast { get; set; } = true;
     public bool SmoothOpenAnimation { get; set; } = true;
     public int RefreshFps { get; set; } = 60;
@@ -50,7 +64,6 @@ public sealed class PluginSettings
         Preset = preset;
         switch (preset)
         {
-            // Apple Regular Dark (calibrated from Control Center optical spec)
             case GlassPreset.CrystalDark:
                 StyleMode = GlassStyleMode.DarkGlass;
                 CornerRadius = 20;
@@ -58,14 +71,15 @@ public sealed class PluginSettings
                 RefractionStrength = 16.0;
                 EdgeDispersion = 0.28;
                 BezelWidth = 24.0;
-                TintOpacity = 0.44;
-                RimHighlight = 0.72;
-                Vibrancy = 1.28;
+                TintOpacity = 0.40;
+                RimHighlight = 0.85;
+                Vibrancy = 1.30;
+                SurfaceGloss = 0.16;
+                SweepIntensity = 0.24;
                 AdaptiveContrast = true;
                 DarkTintHex = "#222226";
                 break;
 
-            // Apple Clear Dark (crisp low-blur refractive crystal)
             case GlassPreset.FrostedObsidian:
                 StyleMode = GlassStyleMode.DarkGlass;
                 CornerRadius = 22;
@@ -73,14 +87,15 @@ public sealed class PluginSettings
                 RefractionStrength = 20.0;
                 EdgeDispersion = 0.36;
                 BezelWidth = 28.0;
-                TintOpacity = 0.28;
-                RimHighlight = 0.85;
-                Vibrancy = 1.35;
+                TintOpacity = 0.26;
+                RimHighlight = 0.95;
+                Vibrancy = 1.36;
+                SurfaceGloss = 0.18;
+                SweepIntensity = 0.28;
                 AdaptiveContrast = true;
                 DarkTintHex = "#1C1C20";
                 break;
 
-            // Apple Regular Light (Arctic Frost)
             case GlassPreset.ArcticFrost:
                 StyleMode = GlassStyleMode.LightFrost;
                 CornerRadius = 20;
@@ -88,14 +103,15 @@ public sealed class PluginSettings
                 RefractionStrength = 16.0;
                 EdgeDispersion = 0.24;
                 BezelWidth = 24.0;
-                TintOpacity = 0.56;
-                RimHighlight = 0.78;
-                Vibrancy = 1.22;
+                TintOpacity = 0.54;
+                RimHighlight = 0.88;
+                Vibrancy = 1.24;
+                SurfaceGloss = 0.16;
+                SweepIntensity = 0.18;
                 AdaptiveContrast = true;
                 LightTintHex = "#F8F8FA";
                 break;
 
-            // Hero Prism Edge (exaggerated Cauchy dispersion & deep bezel lens)
             case GlassPreset.PrismEdge:
                 StyleMode = GlassStyleMode.DarkGlass;
                 CornerRadius = 22;
@@ -103,9 +119,11 @@ public sealed class PluginSettings
                 RefractionStrength = 24.0;
                 EdgeDispersion = 0.54;
                 BezelWidth = 30.0;
-                TintOpacity = 0.34;
-                RimHighlight = 0.90;
-                Vibrancy = 1.40;
+                TintOpacity = 0.32;
+                RimHighlight = 1.05;
+                Vibrancy = 1.42;
+                SurfaceGloss = 0.20;
+                SweepIntensity = 0.32;
                 AdaptiveContrast = true;
                 DarkTintHex = "#222226";
                 break;

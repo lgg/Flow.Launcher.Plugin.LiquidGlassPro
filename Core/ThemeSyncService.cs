@@ -70,7 +70,8 @@ internal static class ThemeSyncService
         string suggestionFg = isDark ? "#4DFFFFFF" : "#4A11141B";
         string caretColor = isDark ? "#FFFFFFFF" : "#FF11141B";
         string fallbackBg = isDark ? "#CC222226" : "#DCF8F8FA";
-        string selectedItemBg = isDark ? "#2EFFFFFF" : "#22111827";
+        string selectedPillStart = isDark ? "#38FFFFFF" : "#2E111827";
+        string selectedPillEnd = isDark ? "#1CFFFFFF" : "#14111827";
         string separatorFill = isDark ? "#24FFFFFF" : "#1E000000";
         string hotkeyBg = isDark ? "#1CFFFFFF" : "#14000000";
         string thumbBg = isDark ? "#44FFFFFF" : "#3E000000";
@@ -183,7 +184,10 @@ internal static class ThemeSyncService
         <Setter Property=""Foreground"" Value=""{fgSelectedSub}"" />
     </Style>
 
-    <SolidColorBrush x:Key=""ItemSelectedBackgroundColor"">{selectedItemBg}</SolidColorBrush>
+    <LinearGradientBrush x:Key=""ItemSelectedBackgroundColor"" StartPoint=""0,0"" EndPoint=""1,1"">
+        <GradientStop Color=""{selectedPillStart}"" Offset=""0.0"" />
+        <GradientStop Color=""{selectedPillEnd}"" Offset=""1.0"" />
+    </LinearGradientBrush>
 
     <Style x:Key=""ItemHotkeyStyle"" BasedOn=""{{StaticResource BaseItemHotkeyStyle}}"" TargetType=""{{x:Type TextBlock}}"">
         <Setter Property=""FontSize"" Value=""11"" />

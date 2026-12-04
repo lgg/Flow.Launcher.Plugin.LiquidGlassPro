@@ -40,6 +40,7 @@ internal sealed class GlassController : IDisposable
     private bool _usingGpuPath = true;
 
     private readonly Stopwatch _frameClock = Stopwatch.StartNew();
+    private readonly Stopwatch _openSweepClock = new();
     private double _lastRenderMs;
     private bool _renderingHooked;
     private bool _forceNextRender = true;
@@ -213,6 +214,7 @@ internal sealed class GlassController : IDisposable
                     Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
 
                 _forceNextRender = true;
+                _openSweepClock.Restart();
                 HookRenderingLoop();
                 RenderFrameNow();
 
@@ -364,10 +366,13 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
-        if (_settings.RefreshFps <= 0 && !_forceNextRender)
+        if (_settings.RefreshFps <= 0 && !_forceNextRender && _settings.MirrorSweep != MirrorSweepMode.Continuous)
             return;
 
-        if (_settings.RefreshFps is > 0 and < 60 && !_forceNextRender)
+        bool isAnimatingSweep = _settings.MirrorSweep == MirrorSweepMode.Continuous
+            || (_settings.MirrorSweep == MirrorSweepMode.OnOpen && _openSweepClock.IsRunning && _openSweepClock.Elapsed.TotalSeconds < 1.15);
+
+        if (!isAnimatingSweep && _settings.RefreshFps is > 0 and < 60 && !_forceNextRender)
         {
             double minIntervalMs = 1000.0 / Math.Clamp(_settings.RefreshFps, 5, 59);
             double nowMs = _frameClock.Elapsed.TotalMilliseconds;
@@ -415,10 +420,11 @@ internal sealed class GlassController : IDisposable
 
         if (_usingGpuPath)
         {
+            float sweepPos = ComputeSweepPosition();
             bool gpuOk = false;
             try
             {
-                gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, _settings);
+                gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, sweepPos, _settings);
             }
             catch (Exception ex)
             {
@@ -456,6 +462,41 @@ internal sealed class GlassController : IDisposable
                 _glassImage.Source = _fallbackCapture.Bitmap;
             ApplyFallbackEffectProperties();
         }
+    }
+
+    private float ComputeSweepPosition()
+    {
+        if (_settings.MirrorSweep == MirrorSweepMode.Off || _settings.SweepIntensity <= 0.001)
+            return -10.0f;
+
+        double speed = Math.Clamp(_settings.SweepSpeed, 0.25, 3.0);
+
+        if (_settings.MirrorSweep == MirrorSweepMode.OnOpen)
+        {
+            if (!_openSweepClock.IsRunning) return -10.0f;
+            double duration = 0.95 / speed;
+            double t = _openSweepClock.Elapsed.TotalSeconds / duration;
+            if (t >= 1.0)
+            {
+                _openSweepClock.Stop();
+                return -10.0f;
+            }
+            // Smooth cubic ease-out across the launcher
+            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+            return (float)(-0.32 + eased * 1.64);
+        }
+
+        // Continuous Studio Mirror Sweep: 2.5s glide + 2.0s subtle pause
+        const double period = 4.5;
+        double phase = ((_frameClock.Elapsed.TotalSeconds * speed) % period) / period;
+        const double sweepFraction = 0.56;
+        if (phase > sweepFraction)
+            return -10.0f;
+
+        double u = phase / sweepFraction;
+        // Smooth ease-in-out S-curve
+        double s = u < 0.5 ? 4.0 * u * u * u : 1.0 - Math.Pow(-2.0 * u + 2.0, 3.0) / 2.0;
+        return (float)(-0.35 + s * 1.70);
     }
 
     private void EnsureFallbackEffect()

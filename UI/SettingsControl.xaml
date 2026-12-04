@@ -12,7 +12,7 @@
             <TextBlock
                 Margin="0,4,0,18"
                 Opacity="0.72"
-                Text="Direct3D 11 GPU Liquid Glass with quartic squircle Snell refraction, BK7 Cauchy edge dispersion, Control Center luminance compression, and axis-aligned specular hairlines."
+                Text="Direct3D 11 GPU Liquid Glass with quartic squircle Snell refraction, BK7 Cauchy edge dispersion, studio surface gloss, and animated sweeping mirror sheen."
                 TextWrapping="Wrap" />
 
             <!-- Master Enable + Sync -->
@@ -65,7 +65,7 @@
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetPrismEdge" Content="Prism Edge (Hero)" />
             </WrapPanel>
 
-            <!-- Style Mode & Behavior -->
+            <!-- Style Mode & Mirror Sweep -->
             <Border
                 Margin="0,0,0,16"
                 Padding="16"
@@ -87,6 +87,55 @@
                             <ComboBoxItem Content="Dark Glass (White Text)" />
                             <ComboBoxItem Content="Light Frost (Dark Text)" />
                         </ComboBox>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Mirror Light Sweep" />
+                        <ComboBox
+                            x:Name="MirrorSweepCombo"
+                            Grid.Column="1"
+                            SelectionChanged="OnMirrorSweepChanged">
+                            <ComboBoxItem Content="Off (Static Apple Glass)" />
+                            <ComboBoxItem Content="Once on Alt+Space Open" />
+                            <ComboBoxItem Content="Continuous Studio Loop" />
+                        </ComboBox>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Sweep Speed" />
+                        <Slider x:Name="SweepSpeedSlider" Grid.Column="1" Maximum="2.5" Minimum="0.3" SmallChange="0.05" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="SweepSpeedVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Mirror Sweep Brightness" />
+                        <Slider x:Name="SweepIntensitySlider" Grid.Column="1" Maximum="0.50" Minimum="0.0" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="SweepIntensityVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="180" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="54" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" Text="Studio Surface Gloss" />
+                        <Slider x:Name="SurfaceGlossSlider" Grid.Column="1" Maximum="0.35" Minimum="0.0" SmallChange="0.02" ValueChanged="OnSliderChanged" />
+                        <TextBlock x:Name="SurfaceGlossVal" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" />
                     </Grid>
 
                     <CheckBox

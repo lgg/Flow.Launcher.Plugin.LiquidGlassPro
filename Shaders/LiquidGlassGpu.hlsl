@@ -27,6 +27,10 @@ cbuffer LiquidGlassParams : register(b0)
     float  u_RimIntensity;    // Multiplier for Fresnel rim + axis-aligned hairlines
     float  u_DimmingAlpha;    // Optional legibility dimming for Clear tier
     float4 u_VariantScrim;    // Regular Dark: (34,34,38)/255, alpha; Regular Light: (248,248,250)/255, alpha
+    float  u_SweepPos;        // Normalized mirror sweep position (-0.4..1.4, < -5 = off)
+    float  u_SweepIntensity;  // Mirror beam brightness (0..0.6)
+    float  u_SweepWidth;      // Mirror beam half-width (e.g. 0.22)
+    float  u_SurfaceGloss;    // Studio diagonal surface glass sheen (0..0.4)
 };
 
 struct VSOut
@@ -165,7 +169,7 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
     refracted.g = g_InputTex.SampleLevel(g_LinearClamp, saturate(uvG), 0).g;
     refracted.b = g_InputTex.SampleLevel(g_LinearClamp, saturate(uvB), 0).b;
 
-    // 3. Saturation Boost + Adaptive Luminance Compression (0.58 * L + 34/255)
+    // 3. Saturation Boost + Adaptive Luminance Compression
     refracted = AdjustSaturation(refracted, u_Saturation);
     float3 compressed = saturate(refracted * u_LumaSlope + u_LumaIntercept);
     compressed = lerp(compressed, float3(0.0, 0.0, 0.0), u_DimmingAlpha);
@@ -173,16 +177,38 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
     // Blend neutral Regular/Clear variant scrim
     float3 glassColor = lerp(compressed, u_VariantScrim.rgb, u_VariantScrim.a);
 
-    // 4. Fresnel Rim (0.18 : 0.25 top/bottom asymmetry) + Axis-Aligned Specular Hairlines
+    // 4. Studio Diagonal Surface Sheen (subtle pearlescent top-left to bottom-right reflection)
+    float diagGloss = saturate(1.0 - (input.UV.x * 0.65 + input.UV.y * 0.85));
+    float edgeGloss = saturate(0.35 + 0.65 * (input.UV.x * 0.4 + (1.0 - input.UV.y) * 0.6));
+    float3 glossTint = lerp(float3(0.78, 0.86, 1.0), float3(1.0, 1.0, 1.0), diagGloss);
+    glassColor += glossTint * (pow(diagGloss, 1.6) * edgeGloss * u_SurfaceGloss * 0.42);
+
+    // 5. Sweeping Diagonal Mirror Beam (skewed -20 deg band gliding across the glass)
+    float sweepMask = 0.0;
+    if (u_SweepIntensity > 0.001 && u_SweepPos > -4.0)
+    {
+        float skewX = input.UV.x + (input.UV.y - 0.5) * 0.24;
+        float distSweep = abs(skewX - u_SweepPos) / max(u_SweepWidth, 0.04);
+        float broadBand = pow(saturate(1.0 - distSweep), 2.1);
+        float crispCore = pow(saturate(1.0 - distSweep * 2.15), 3.6) * 0.55;
+        sweepMask = broadBand + crispCore;
+
+        float3 mirrorCol = lerp(float3(0.86, 0.95, 1.0), float3(1.0, 1.0, 1.0), saturate(crispCore));
+        glassColor += mirrorCol * (sweepMask * u_SweepIntensity);
+    }
+
+    // 6. Fresnel Rim (0.18 : 0.25 top/bottom asymmetry) + Axis-Aligned Specular Hairlines
+    //    Rim illuminates dynamically where the sweeping mirror beam crosses the glass border!
     float rimMask = exp(-distFromRim * 0.65);
     float hairlineMask = exp(-distFromRim * 1.45);
     float verticalBias = lerp(0.18, 0.25, saturate(input.UV.y));
-    float3 fresnelGlow = float3(1.0, 1.0, 1.0) * (fresnel * rimMask * verticalBias * 1.65 * u_RimIntensity);
+    float rimSweepBoost = 1.0 + sweepMask * 1.35;
+    float3 fresnelGlow = float3(1.0, 1.0, 1.0) * (fresnel * rimMask * verticalBias * 1.70 * u_RimIntensity * rimSweepBoost);
 
     float brightTopBottom = smoothstep(0.55, 0.85, abs(gradOut.y));
     float darkFlanks = smoothstep(0.65, 0.90, abs(gradOut.x));
-    float3 specularHairline = float3(1.0, 1.0, 1.0) * (brightTopBottom * hairlineMask * 0.30 * u_RimIntensity);
-    float3 flankShade = float3(1.0, 1.0, 1.0) * (darkFlanks * hairlineMask * 0.12 * u_RimIntensity);
+    float3 specularHairline = float3(1.0, 1.0, 1.0) * (brightTopBottom * hairlineMask * 0.34 * u_RimIntensity * rimSweepBoost);
+    float3 flankShade = float3(1.0, 1.0, 1.0) * (darkFlanks * hairlineMask * 0.11 * u_RimIntensity);
 
     float3 finalRGB = saturate(glassColor + fresnelGlow + specularHairline - flankShade);
     return float4(finalRGB * coverage, coverage);

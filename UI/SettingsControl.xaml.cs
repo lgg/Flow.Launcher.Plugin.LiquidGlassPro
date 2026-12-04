@@ -30,6 +30,11 @@ public partial class SettingsControl : UserControl
             AdaptiveContrastCheck.IsChecked = _settings.AdaptiveContrast;
             SmoothOpenCheck.IsChecked = _settings.SmoothOpenAnimation;
             StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
+            MirrorSweepCombo.SelectedIndex = (int)_settings.MirrorSweep;
+
+            SweepSpeedSlider.Value = _settings.SweepSpeed;
+            SweepIntensitySlider.Value = _settings.SweepIntensity;
+            SurfaceGlossSlider.Value = _settings.SurfaceGloss;
 
             CornerRadiusSlider.Value = _settings.CornerRadius;
             BlurSlider.Value = _settings.BlurRadius;
@@ -51,6 +56,9 @@ public partial class SettingsControl : UserControl
 
     private void UpdateValueLabels()
     {
+        SweepSpeedVal.Text = $"{_settings.SweepSpeed:0.00}x";
+        SweepIntensityVal.Text = $"{_settings.SweepIntensity:0.00}";
+        SurfaceGlossVal.Text = $"{_settings.SurfaceGloss:0.00}";
         CornerRadiusVal.Text = $"{_settings.CornerRadius:0}";
         BlurVal.Text = $"{_settings.BlurRadius:0.0}";
         BezelWidthVal.Text = $"{_settings.BezelWidth:0}";
@@ -80,11 +88,26 @@ public partial class SettingsControl : UserControl
         _onSettingsUpdated(true);
     }
 
+    private void OnMirrorSweepChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.MirrorSweep = MirrorSweepCombo.SelectedIndex switch
+        {
+            0 => MirrorSweepMode.Off,
+            1 => MirrorSweepMode.OnOpen,
+            _ => MirrorSweepMode.Continuous
+        };
+        _onSettingsUpdated(false);
+    }
+
     private void OnSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (_loading) return;
         bool cornerChanged = Math.Abs(_settings.CornerRadius - CornerRadiusSlider.Value) > 0.4;
 
+        _settings.SweepSpeed = SweepSpeedSlider.Value;
+        _settings.SweepIntensity = SweepIntensitySlider.Value;
+        _settings.SurfaceGloss = SurfaceGlossSlider.Value;
         _settings.CornerRadius = CornerRadiusSlider.Value;
         _settings.BlurRadius = BlurSlider.Value;
         _settings.BezelWidth = BezelWidthSlider.Value;

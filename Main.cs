@@ -89,6 +89,23 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             action: () => ApplyPreset(GlassPreset.PrismEdge));
 
         AddResult(results, term,
+            title: $"Mirror Light Sweep: {_settings.MirrorSweep}",
+            subtitle: "Cycle sweeping mirror beam (Continuous → Once on Open → Off)",
+            keywords: "mirror sweep shine beam gloss animation",
+            score: 88,
+            action: () =>
+            {
+                _settings.MirrorSweep = _settings.MirrorSweep switch
+                {
+                    MirrorSweepMode.Continuous => MirrorSweepMode.OnOpen,
+                    MirrorSweepMode.OnOpen => MirrorSweepMode.Off,
+                    _ => MirrorSweepMode.Continuous
+                };
+                ApplySettings(syncTheme: false);
+                return false;
+            });
+
+        AddResult(results, term,
             title: _settings.StyleMode == GlassStyleMode.DarkGlass ? "Switch to Light Frost Theme" : "Switch to Dark Glass Theme",
             subtitle: "Syncs Flow Launcher theme typography & selection pills with glass mode",
             keywords: "mode theme dark light switch",

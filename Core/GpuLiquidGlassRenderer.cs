@@ -46,6 +46,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         public float RimIntensity;
         public float DimmingAlpha;
         public Vector4 VariantScrim;
+        public float SweepPos;
+        public float SweepIntensity;
+        public float SweepWidth;
+        public float SurfaceGloss;
     }
 
     private readonly IPublicAPI _api;
@@ -102,6 +106,12 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
     private double _sampledLuminance = 0.2;
     private long _frameCounter;
+    private int _lastCapLeft = int.MinValue;
+    private int _lastCapTop = int.MinValue;
+    private int _lastCapW;
+    private int _lastCapH;
+    private long _lastGdiTickMs;
+    private bool _hasCapturedOnce;
     private bool _initialized;
     private bool _failedPermanently;
     private bool _disposed;
@@ -270,6 +280,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int winPxW,
         int winPxH,
         double dpiScale,
+        float sweepPos,
         PluginSettings settings)
     {
         if (_disposed || _failedPermanently) return false;
@@ -303,14 +314,38 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         EnsureCaptureTargets(capW, capH);
         EnsureOutputTargets(winPxW, winPxH);
 
-        bool captured = _dxgiSupported
-            ? CaptureViaDxgi(capLeft, capTop, capW, capH)
-            : CaptureViaGdiUpload(capLeft, capTop, capW, capH);
+        bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop || capW != _lastCapW || capH != _lastCapH;
+        long nowMs = Environment.TickCount64;
+
+        bool captured;
+        if (_dxgiSupported)
+        {
+            captured = CaptureViaDxgi(capLeft, capTop, capW, capH);
+        }
+        else if (!_hasCapturedOnce || geometryChanged || (nowMs - _lastGdiTickMs) >= 33)
+        {
+            captured = CaptureViaGdiUpload(capLeft, capTop, capW, capH);
+            if (captured)
+            {
+                _hasCapturedOnce = true;
+                _lastGdiTickMs = nowMs;
+            }
+        }
+        else
+        {
+            // Reuse GPU backdrop texture between 30Hz GDI captures so mirror sweep animates at locked VSync!
+            captured = true;
+        }
+
+        _lastCapLeft = capLeft;
+        _lastCapTop = capTop;
+        _lastCapW = capW;
+        _lastCapH = capH;
 
         if (!captured)
             return false;
 
-        RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, settings);
+        RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings);
 
         // Periodically sample average luminance on tiny staging copy if adaptive contrast is enabled
         if (settings.AdaptiveContrast && (_frameCounter++ % 6 == 0))
@@ -407,6 +442,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int capW, int capH,
         double dpiScale,
         float bezelPx,
+        float sweepPos,
         PluginSettings settings)
     {
         var ctx = _ctx11!;
@@ -437,7 +473,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         ctx.PSSetShaderResource(0, null!);
 
         // Pass 3: Apple Liquid Glass Optical Shader -> _outputRtv11 (shared with D3D9Ex -> D3DImage)
-        UpdateGlassCB(winW, winH, padLeft, padTop, capW, capH, dpiScale, bezelPx, settings);
+        UpdateGlassCB(winW, winH, padLeft, padTop, capW, capH, dpiScale, bezelPx, sweepPos, settings);
         ctx.RSSetViewport(0, 0, winW, winH);
         ctx.OMSetRenderTargets(_outputRtv11!);
         ctx.PSSetShader(_liquidGlassPS);
@@ -469,6 +505,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int capW, int capH,
         double dpiScale,
         float bezelPx,
+        float sweepPos,
         PluginSettings settings)
     {
         bool isLight = settings.StyleMode == GlassStyleMode.LightFrost;
@@ -507,7 +544,11 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             LumaIntercept = lumaIntercept,
             RimIntensity = (float)Math.Clamp(settings.RimHighlight * 1.4, 0.0, 2.2),
             DimmingAlpha = 0.0f,
-            VariantScrim = scrim
+            VariantScrim = scrim,
+            SweepPos = sweepPos,
+            SweepIntensity = settings.MirrorSweep == MirrorSweepMode.Off ? 0.0f : (float)Math.Clamp(settings.SweepIntensity, 0.0, 0.55),
+            SweepWidth = 0.22f,
+            SurfaceGloss = (float)Math.Clamp(settings.SurfaceGloss, 0.0, 0.40)
         };
 
         var mapped = _ctx11!.Map(_glassCB!, 0, MapMode.WriteDiscard);
