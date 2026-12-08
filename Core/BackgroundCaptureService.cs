@@ -13,8 +13,14 @@ internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool U
 internal sealed class BackgroundCaptureService
 {
     private readonly object _gate = new();
-    private readonly WindowGraphicsCapture _capture = new();
-    private readonly DdaDesktopCapture _dda = new();
+    private readonly WindowGraphicsCapture _capture;
+    private readonly DdaDesktopCapture _dda;
+    private readonly DiagnosticJournal _journal;
+    private bool? _lastMode;
+    internal BackgroundCaptureService(DiagnosticJournal journal)
+    {
+        _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal);
+    }
     private int _busy, _stopRequested = 1;
     private long _epoch;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
@@ -43,6 +49,11 @@ internal sealed class BackgroundCaptureService
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
                     DesktopSnapshot? snapshot;
                     string detail;
+                    if (_lastMode != useDda)
+                    {
+                        _journal.Write("WORKER", $"Capture mode {(_lastMode == null ? "none" : _lastMode.Value ? "DXGI" : "WGC")} -> {(useDda ? "DXGI" : "WGC")}; epoch={epoch}; reason={reason}; region={region}");
+                        _lastMode = useDda;
+                    }
                     if (useDda)
                     {
                         _capture.Close();
@@ -65,6 +76,7 @@ internal sealed class BackgroundCaptureService
                 }
                 catch (Exception ex)
                 {
+                    _journal.Write("WORKER", $"Capture exception: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
                     _capture.Close(); _dda.Close();
                     return new BackgroundCaptureResult(null, false, $"Capture worker failed: {ex.Message} (0x{ex.HResult:X8}).", clock.Elapsed.TotalMilliseconds, useDda);
                 }
@@ -84,13 +96,14 @@ internal sealed class BackgroundCaptureService
     {
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
         long epoch = Interlocked.Increment(ref _epoch);
+        _journal.Write("WORKER", $"Stop requested; epoch={epoch}; busy={IsBusy}");
         _ = Task.Run(() =>
         {
             lock (_gate)
             {
                 if (epoch != Volatile.Read(ref _epoch) || Volatile.Read(ref _stopRequested) == 0) return;
                 int hr = Win32Interop.RoInitialize(1);
-                try { _capture.Close(); _dda.Close(); }
+                try { _capture.Close(); _dda.Close(); _lastMode = null; _journal.Write("WORKER", $"Capture sessions stopped; epoch={epoch}"); }
                 finally { if (hr >= 0) Win32Interop.RoUninitialize(); }
             }
         });

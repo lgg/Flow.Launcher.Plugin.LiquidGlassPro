@@ -23,6 +23,8 @@ internal readonly record struct CaptureTarget(IntPtr Hwnd, PixelRegion Visible, 
 // all window sessions and read only their intersecting rectangles to CPU.
 internal sealed class WindowGraphicsCapture
 {
+    private readonly DiagnosticJournal _journal;
+    internal WindowGraphicsCapture(DiagnosticJournal journal) => _journal = journal;
     private sealed class Source : IDisposable
     {
         internal readonly IntPtr Hwnd;
@@ -172,6 +174,7 @@ internal sealed class WindowGraphicsCapture
                 Close();
                 _requestedDevice = requested;
                 _directFailure = $"GPU-direct unavailable: 0x{ex.HResult:X8}: {ex.Message}";
+                _journal.Write("WGC", _directFailure);
                 OpenDevice(null);
             }
         }
@@ -395,6 +398,7 @@ internal sealed class WindowGraphicsCapture
         {
             source = new Source(target.Hwnd, target.ProcessId, _device!);
             _sources.Add(target.Hwnd, source);
+            _journal.Write("WGC", $"Session started hwnd=0x{target.Hwnd.ToInt64():X}; pid={target.ProcessId}; size={source.Size.Width}x{source.Size.Height}; direct={_directDevice}");
         }
         // At most the pool capacity is drained. Retain one newest frame, never
         // wait on the UI or queue old frames during scrolling.
@@ -411,6 +415,7 @@ internal sealed class WindowGraphicsCapture
                 next.Dispose(); source.Invalidate();
                 source.Pool.Recreate(_device!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, size);
                 source.Size = size;
+                _journal.Write("WGC", $"Frame pool resized hwnd=0x{target.Hwnd.ToInt64():X}; size={size.Width}x{size.Height}");
                 detail = $"WGC resized pool to {size.Width}x{size.Height}.";
                 return null;
             }
@@ -545,6 +550,7 @@ internal sealed class WindowGraphicsCapture
             {
                 Close(); _requestedDevice = requested;
                 _directFailure = $"GPU-direct initialization failed: 0x{ex.HResult:X8}: {ex.Message}";
+                _journal.Write("WGC", _directFailure);
             }
         }
         OpenDevice(null);
@@ -588,7 +594,11 @@ internal sealed class WindowGraphicsCapture
 
     private void RemoveSource(IntPtr hwnd)
     {
-        if (_sources.Remove(hwnd, out var source)) { try { source.Dispose(); } catch { } }
+        if (_sources.Remove(hwnd, out var source))
+        {
+            _journal.Write("WGC", $"Session stopped hwnd=0x{hwnd.ToInt64():X}; frames={source.FrameVersion}; closed={source.IsClosed}");
+            try { source.Dispose(); } catch (Exception ex) { _journal.Write("WGC", $"Session dispose failed: 0x{ex.HResult:X8}"); }
+        }
     }
 
     internal void Close()
@@ -599,8 +609,9 @@ internal sealed class WindowGraphicsCapture
             foreach (var texture in _recycled) texture.Dispose();
             _recycled.Clear();
         }
-        foreach (var source in _sources.Values) { try { source.Dispose(); } catch { } }
-        _sources.Clear();
+        if (_sources.Count > 0 || _device != null)
+            _journal.Write("WGC", $"Close capture device; sessions={_sources.Count}; direct={_directDevice}");
+        foreach (var hwnd in _sources.Keys.ToArray()) RemoveSource(hwnd);
         try { (_device as IDisposable)?.Dispose(); } catch { }
         _device = null;
         _context?.Dispose(); _context = null;

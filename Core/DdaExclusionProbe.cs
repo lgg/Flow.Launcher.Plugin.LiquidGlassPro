@@ -17,6 +17,7 @@ internal sealed class DdaExclusionProbe : IDisposable
     private readonly IntPtr _hwnd;
     private readonly ID3D11Device _device;
     private readonly Action<bool, string> _completed;
+    private readonly DiagnosticJournal _journal;
     private readonly Grid _marker = new() { Width = 24, Height = 12, Margin = new Thickness(12),
         HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
         IsHitTestVisible = false, SnapsToDevicePixels = true };
@@ -29,9 +30,9 @@ internal sealed class DdaExclusionProbe : IDisposable
     private int _baselineSamples;
     private int _phase;
 
-    internal DdaExclusionProbe(Grid host, IntPtr hwnd, ID3D11Device device, Action<bool, string> completed)
+    internal DdaExclusionProbe(Grid host, IntPtr hwnd, ID3D11Device device, DiagnosticJournal journal, Action<bool, string> completed)
     {
-        _host = host; _hwnd = hwnd; _device = device; _completed = completed;
+        _host = host; _hwnd = hwnd; _device = device; _completed = completed; _journal = journal;
         _marker.ColumnDefinitions.Add(new ColumnDefinition());
         _marker.ColumnDefinitions.Add(new ColumnDefinition());
         Grid.SetColumn(_b, 1);
@@ -66,9 +67,11 @@ internal sealed class DdaExclusionProbe : IDisposable
             // can cancel the UI probe without invalidating an in-flight read.
             using var device = _device.QueryInterface<ID3D11Device>();
             bool exclusionPhase = _phase == 1;
+            _journal.Write("DDA-PROBE", $"Sampling phase={_phase}; hwnd=0x{_hwnd.ToInt64():X}; points={position}");
             var sample = await Task.Run(() => DdaDesktopCapture.ReadMarkerPair(device, position.X, position.Y,
                 position.Bx, position.By, ExpectedA, ExpectedB, exclusionPhase));
-            if (_disposed) return;
+            if (_disposed) { _journal.Write("DDA-PROBE", $"Discarded completed phase={_phase} after cancellation"); return; }
+            _journal.Write("DDA-PROBE", $"Phase={_phase}; samples={sample.Samples}; colors={sample.A:X6}/{sample.B:X6}; matched={sample.Matched}");
             if (!TryPosition(out var current) || current != position)
             { Finish(false, "DXGI probe canceled: launcher moved during sampling."); return; }
             if (_phase == 0)
@@ -77,7 +80,9 @@ internal sealed class DdaExclusionProbe : IDisposable
                 _baselineSamples = sample.Samples;
                 if (!sample.Matched)
                 { Finish(false, $"DXGI baseline inconclusive after {sample.Samples} desktop frames: {sample.A:X6}/{sample.B:X6}; expected both visible markers."); return; }
-                if (!Win32Interop.TrySetDdaExclusion(_hwnd, true))
+                bool accepted = Win32Interop.TrySetDdaExclusion(_hwnd, true);
+                _journal.Write("DDA-PROBE", $"Set WCA_EXCLUDED_FROM_DDA accepted={accepted}");
+                if (!accepted)
                 { Finish(false, "WCA_EXCLUDED_FROM_DDA setter rejected this HWND."); return; }
                 _ownsAttribute = true; _phase = 1;
                 _timer.Start();
@@ -97,6 +102,7 @@ internal sealed class DdaExclusionProbe : IDisposable
     private void Finish(bool verified, string detail)
     {
         if (_disposed) return;
+        _journal.Write("DDA-PROBE", $"Finished passed={verified}; {detail}");
         if (verified) _ownsAttribute = false; // controller now owns the attribute
         Dispose();
         _completed(verified, detail);
@@ -108,7 +114,7 @@ internal sealed class DdaExclusionProbe : IDisposable
         _disposed = true;
         _timer.Stop(); _timer.Tick -= Tick;
         _host.Children.Remove(_marker);
-        if (_ownsAttribute) { Win32Interop.TrySetDdaExclusion(_hwnd, false); _ownsAttribute = false; }
+        if (_ownsAttribute) { bool cleared = Win32Interop.TrySetDdaExclusion(_hwnd, false); _journal.Write("DDA-PROBE", $"Restore WCA accepted={cleared}; phase={_phase}"); _ownsAttribute = false; }
         _device.Dispose();
     }
 }

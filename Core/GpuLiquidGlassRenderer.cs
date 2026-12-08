@@ -53,6 +53,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     }
 
     private readonly IPublicAPI _api;
+    private readonly DiagnosticJournal _journal;
     private D3DImage? _d3dImage;
 
     private ID3D11Device? _dev11;
@@ -145,9 +146,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     public double AverageLuminance => _sampledLuminance;
     public bool NeedsRecoveryOnOpen => _duplicationLost;
 
-    public GpuLiquidGlassRenderer(IPublicAPI api)
+    public GpuLiquidGlassRenderer(IPublicAPI api, DiagnosticJournal journal)
     {
-        _api = api;
+        _api = api; _journal = journal;
     }
 
     public bool EnsureInitialized(int monitorPointX, int monitorPointY)
@@ -155,6 +156,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (_disposed || _failedPermanently) return false;
         if (_initialized) return true;
         _d3dImage ??= new D3DImage();
+        _journal.Write("GPU", $"Initialize at {monitorPointX},{monitorPointY}; monitor=0x{_monitor.ToInt64():X}; gdiOnly={_gdiOnly}");
 
         try
         {
@@ -178,11 +180,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             _initialized = true;
+            _journal.Write("GPU", $"Initialized adapter={AdapterName}; DXGI={_dxgiSupported}; defaultAdapter={_usingDefaultAdapter}; D3DImage front={_d3dImage.IsFrontBufferAvailable}");
             return true;
         }
         catch (Exception ex)
         {
             LastFailure = $"GPU init failed: {ex.Message} (0x{ex.HResult:X8})";
+            _journal.Write("GPU-ERROR", LastFailure);
             _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             _failedPermanently = true;
             CleanupResources();
@@ -246,7 +250,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 {
                     _dxgiSupported = false;
                     LastFailure = $"DXGI Desktop Duplication unavailable ({ex.Message}); using GPU BitBlt upload fallback.";
-                    _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
+                    _journal.Write("GPU-WARN", LastFailure);
+            _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
                 }
             }
             else
@@ -294,6 +299,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (vsBytes is null)
         {
             LastFailure = $"VS compile failed: {vsErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
             _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
@@ -302,6 +308,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (blurBytes is null)
         {
             LastFailure = $"BlurPS compile failed: {blurErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
             _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
@@ -310,6 +317,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (glassBytes is null)
         {
             LastFailure = $"LiquidGlassPS compile failed: {glassErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
             _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
@@ -322,6 +330,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
     public void Reset()
     {
+        if (_initialized || _dev11 != null || _failedPermanently)
+            _journal.Write("GPU", $"Reset adapter={AdapterName}; monitor=0x{_monitor.ToInt64():X}; source={CaptureBackend}; lastFailure={LastFailure}; presented={PresentedFrames}");
         CleanupResources();
         _failedPermanently = false;
         _monitor = IntPtr.Zero;
@@ -856,6 +866,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private void EnsureOutputTargets(int winW, int winH)
     {
         if (_outputTex11 != null && _outW == winW && _outH == winH) return;
+        _journal.Write("GPU", $"Resize shared presentation surface {_outW}x{_outH} -> {winW}x{winH}");
 
         // RenderFrame holds the presentation lease. Detach and replace within
         // that same lease, never publish an intermediate empty back buffer.
@@ -902,6 +913,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             // On hybrid-GPU laptops where the display adapter != D3D9 adapter 0, fall back to default D3D11 device + BitBlt GPU upload.
             LastFailure = $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.";
+            _journal.Write("GPU-WARN", LastFailure);
             _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
             _dxgiSupported = false;
             _duplication?.Dispose(); _duplication = null;
