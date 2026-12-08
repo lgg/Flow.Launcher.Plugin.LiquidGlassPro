@@ -72,6 +72,12 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private RawRect _outputBounds;
     private IntPtr _monitor;
     private bool _usingDefaultAdapter;
+    private bool _gdiOnly;
+    private long _presentedFrames;
+    public long PresentedFrames => _presentedFrames;
+    public string AdapterName { get; private set; } = "Not initialized";
+    public string CaptureBackend { get; private set; } = "None";
+    public string LastFailure { get; private set; } = "";
     private bool _blurValid;
     private float _lastBlurPx = -1;
     private float _lastSweepPos = float.NaN;
@@ -145,6 +151,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             if (!TryCreateDevicesForPoint(monitorPointX, monitorPointY))
             {
+                LastFailure = "D3D11/D3D9Ex device initialization returned false.";
                 _failedPermanently = true;
                 CleanupResources();
                 return false;
@@ -166,7 +173,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
         catch (Exception ex)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"GPU init failed: {ex.Message}");
+            LastFailure = $"GPU init failed: {ex.Message} (0x{ex.HResult:X8})";
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             _failedPermanently = true;
             CleanupResources();
             return false;
@@ -179,7 +187,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         IDXGIAdapter1? chosenAdapter = null;
         IDXGIOutput? chosenOutput = null;
 
-        for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+        for (uint a = 0; !_gdiOnly && factory.EnumAdapters1(a, out var adapter).Success; a++)
         {
             bool keepAdapter = false;
             for (uint o = 0; adapter.EnumOutputs(o, out var output).Success; o++)
@@ -215,6 +223,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             }
 
             _ctx11 = _dev11!.ImmediateContext;
+            UpdateAdapterName();
 
             if (chosenOutput != null)
             {
@@ -227,7 +236,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 catch (Exception ex)
                 {
                     _dxgiSupported = false;
-                    _api.LogWarn(nameof(GpuLiquidGlassRenderer), $"DXGI Desktop Duplication unavailable ({ex.Message}); using GPU BitBlt upload fallback.");
+                    LastFailure = $"DXGI Desktop Duplication unavailable ({ex.Message}); using GPU BitBlt upload fallback.";
+                    _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
                 }
             }
             else
@@ -257,27 +267,41 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         return _dev11 != null && _ctx11 != null && _dev9 != null;
     }
 
+    private void UpdateAdapterName()
+    {
+        try
+        {
+            using var device = _dev11!.QueryInterface<IDXGIDevice>();
+            using var adapter = device.GetAdapter();
+            AdapterName = adapter.Description.Description.TrimEnd('\0');
+        }
+        catch { AdapterName = _usingDefaultAdapter ? "Default D3D11 adapter" : "Monitor D3D11 adapter"; }
+    }
+
     private bool CompileShaders()
     {
         const string res = "Flow.Launcher.Plugin.LiquidGlassPro.Shaders.LiquidGlassGpu.hlsl";
         byte[]? vsBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "FullscreenVS", "vs_5_0", out string? vsErr);
         if (vsBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"VS compile failed: {vsErr}");
+            LastFailure = $"VS compile failed: {vsErr}";
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
         byte[]? blurBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "SeparableBlurPS", "ps_5_0", out string? blurErr);
         if (blurBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"BlurPS compile failed: {blurErr}");
+            LastFailure = $"BlurPS compile failed: {blurErr}";
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
         byte[]? glassBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassPS", "ps_5_0", out string? glassErr);
         if (glassBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"LiquidGlassPS compile failed: {glassErr}");
+            LastFailure = $"LiquidGlassPS compile failed: {glassErr}";
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
@@ -292,6 +316,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         CleanupResources();
         _failedPermanently = false;
         _monitor = IntPtr.Zero;
+        CaptureBackend = "None";
+        LastFailure = "";
     }
 
     public bool RenderFrame(
@@ -301,16 +327,17 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int winPxH,
         double dpiScale,
         float sweepPos,
-        PluginSettings settings, bool force = false)
+        PluginSettings settings, bool force = false, bool gdiOnly = false)
     {
         if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
 
         var monitor = Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
-        if (monitor != _monitor)
+        if (monitor != _monitor || gdiOnly != _gdiOnly)
         {
             Reset();
             _monitor = monitor;
+            _gdiOnly = gdiOnly;
         }
         if (_failedPermanently || (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2)))
             return false;
@@ -339,7 +366,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
 
         // A single duplication output cannot cover a window spanning displays.
-        bool useDxgi = _dxgiSupported && new PixelRegion(_outputBounds.Left, _outputBounds.Top,
+        bool useDxgi = !gdiOnly && _dxgiSupported && new PixelRegion(_outputBounds.Left, _outputBounds.Top,
             _outputBounds.Right, _outputBounds.Bottom).Contains(capture);
         long nowMs = Environment.TickCount64;
         bool changed = false;
@@ -358,7 +385,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
         _lastCapLeft = capLeft; _lastCapTop = capTop;
         _lastCapW = capW; _lastCapH = capH;
-        if (!_hasCapture) return false;
+        if (!_hasCapture) { LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
 
         bool lumaChanged = TryReadLuminance() && settings.AdaptiveContrast;
         if (settings.AdaptiveContrast)
@@ -386,6 +413,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         finally { d3dImg.Unlock(); }
+        _presentedFrames++;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
         return true;
@@ -412,6 +440,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                     return false;
                 var box = new Box(x, y, 0, x + capW, y + capH, 1);
                 _ctx11.CopySubresourceRegion(_captureTex, 0, 0, 0, 0, frame, 0, box);
+                CaptureBackend = "DXGI Desktop Duplication";
                 _hasCapture = true;
                 _hasCapturedOnce = false;
                 return true;
@@ -427,7 +456,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             _dxgiSupported = false;
             _duplicationLost = true;
-            _duplication.Dispose(); _duplication = null;
+            _duplication?.Dispose(); _duplication = null;
+            LastFailure = $"DXGI acquire failed: {res}";
             _hasCapture = false; _hasCapturedOnce = false;
         }
         return false;
@@ -467,6 +497,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private bool CaptureGdiIfChanged(int x, int y, int w, int h, bool force)
     {
         if (!CaptureViaGdiUpload(x, y, w, h, force, out bool changed)) return false;
+        CaptureBackend = "GDI BitBlt (SRCCOPY)";
         _hasCapture = true;
         _hasCapturedOnce = true;
         return changed;
@@ -765,7 +796,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         catch (Exception ex) when (!_usingDefaultAdapter)
         {
             // On hybrid-GPU laptops where the display adapter != D3D9 adapter 0, fall back to default D3D11 device + BitBlt GPU upload.
-            _api.LogWarn(nameof(GpuLiquidGlassRenderer), $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.");
+            LastFailure = $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.";
+            _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
             _dxgiSupported = false;
             _duplication?.Dispose(); _duplication = null;
             _usingDefaultAdapter = true;
@@ -791,6 +823,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _dev11).CheckError();
             _ctx11 = _dev11!.ImmediateContext;
+            UpdateAdapterName();
             if (!CompileShaders()) throw new InvalidOperationException("GPU fallback shader compilation failed.");
             _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
             _blurCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<BlurParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);

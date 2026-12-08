@@ -49,6 +49,20 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         var results = new List<Result>();
 
         AddResult(results, term,
+            title: "Rendering diagnostics",
+            subtitle: "Inspect active renderer, capture exclusion, Windows fallback, GPU, monitor and FPS; copy report",
+            keywords: "diagnostics diag status debug report",
+            score: 150,
+            action: () => { ShowDiagnostics(); return false; });
+
+        AddResult(results, term,
+            title: "Retry renderer",
+            subtitle: "Reinitialize GPU and retry capture exclusion / native fallback",
+            keywords: "retry repair renderer",
+            score: 110,
+            action: () => { _controller?.RetryRenderer(); return false; });
+
+        AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
             subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
             keywords: "toggle enable disable on off",
@@ -162,6 +176,17 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             });
 
         return results;
+    }
+
+    private void ShowDiagnostics()
+    {
+        Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            string report = _controller?.GetDiagnostics() ?? "Renderer is not initialized.";
+            var dialog = new DiagnosticsWindow(report);
+            dialog.Show();
+            dialog.Activate();
+        }));
     }
 
     private bool ApplyPreset(GlassPreset preset)

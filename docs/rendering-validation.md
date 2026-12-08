@@ -23,3 +23,11 @@ Run on Windows 10 22H2 and Windows 11 with Flow Launcher 2.x. Compare against th
 | Change theme/blur/contrast settings | Current visual settings take effect; no stale cached blur |
 
 Manual hardware results are required before claiming DisplayLink compatibility.
+
+## Windows 10 compatibility and diagnostics
+
+- Run `lg diagnostics` after opening on a patterned desktop. Verify the report names the actual rendered backend, not merely the requested preset.
+- If affinity fails on a layered HWND, the two-marker GDI probe must pass before any GDI-only optical capture. Test both pass and fail cases; if it fails, native Acrylic/Blur is only a best-effort request and a tinted WPF background remains.
+- Move to another monitor and change DPI; a previous probe must not authorize capture on a different display. Spanning windows without WDA use the native/tint fallback.
+- Run `lg retry`, disable/re-enable the plugin, switch presets and close during the probe; confirm no markers or native material remain after detach.
+- Compare diagnostics with actual visual output, especially D3DImage on layered WPF windows and Windows 10 DisplayLink. Native API success is not proof of blur.
