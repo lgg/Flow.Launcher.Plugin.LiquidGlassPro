@@ -30,13 +30,15 @@ internal sealed class DesktopSnapshot
     internal IntPtr SourceWindow { get; }
     internal int SourceCount { get; }
     internal bool IsPartial { get; }
-    internal string Backend => SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
+    internal bool IsDda { get; }
+    internal bool IsLive => IsDda || SourceWindow != IntPtr.Zero;
+    internal string Backend => IsDda ? "DXGI Desktop Duplication (verified WCA; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
         $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false)
     {
         Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
-        SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
+        IsDda = isDda; SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
         _gpuTexture = gpuTexture; GpuDevice = gpuDevice; GpuRevision = gpuRevision; _recycle = recycle;
     }
 

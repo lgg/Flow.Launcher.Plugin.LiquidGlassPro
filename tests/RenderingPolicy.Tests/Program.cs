@@ -118,4 +118,9 @@ Check(pacer.ShouldPresent(0, 60, false) && !pacer.ShouldPresent(0, 60, true), "D
 Check(pacer.ShouldPresent(100, 60, false) && !pacer.ShouldPresent(101, 60, false), "Late callback does not trigger a catch-up burst");
 pacer.Reset();
 Check(!pacer.ShouldPresent(0, 0, false) && pacer.ShouldPresent(16, 0, true), "On-demand mode honors actual refresh requests");
+Check(RenderingPolicy.SupportsDdaExclusion(16299) && !RenderingPolicy.SupportsDdaExclusion(16298), "DDA attribute OS gate");
+Check(RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0xA1B2C3, 0xB135F1), "DDA positive control followed by different background");
+Check(!RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0xB135F1, 0xB135F1), "DDA recursion rejected");
+Check(!RenderingPolicy.DdaMarkerExcluded(0xA1B2C3, 0xA1B2C3, 0xB135F1), "DDA missing positive control rejected");
+Check(!RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0, 0xB135F1), "DDA black replacement rejected");
 Console.WriteLine("Rendering policy checks passed.");

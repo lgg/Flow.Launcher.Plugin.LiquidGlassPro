@@ -74,3 +74,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 - Force repeated TryLock timeouts; every attempt must release WPF's nested lock count and later presentation must resume. Regression checks model the actual WPF LockImpl semantics and exercise reacquisition on a D3DImage.
 - Move between one and two background windows while scrolling, resize the results list, and verify optical output never permanently stops while GPU capture continues. Check consecutive deferrals and lock wait milliseconds. Hardware presentation still requires the actual Windows 10/DisplayLink setup.
+
+## Experimental DXGI exclusion
+
+- Use a bright patterned background, keep the launcher stationary for the two-phase probe, and inspect `Experimental DXGI exclusion` in diagnostics. Both normal DDA control pixels must match the visible marker colors, and both excluded samples must differ and not be black.
+- If verified, inspect actual glass over a scrolling page and several overlapping windows; ensure no recursion, no capture border, no unexpected black regions and a GPU-direct DXGI source. Test internal/HDMI/DisplayLink outputs separately. Verify WGC fallback after an unsupported output, DDA access loss or a failed probe.
+- Close or disable the launcher during either probe phase and verify the marker is removed and the attribute restored. Toggle `lg dda` off to return to WGC; `lg retry` retries. Check movement, resizing and monitor changes while a capture worker is busy. No physical hardware result is assumed from CI.

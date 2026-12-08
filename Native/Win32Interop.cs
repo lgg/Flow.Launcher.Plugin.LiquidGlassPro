@@ -251,6 +251,23 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private delegate bool SetCompositionAttribute(IntPtr hwnd, ref CompositionAttributeData data);
 
+    // WCA_EXCLUDED_FROM_DDA is documented for Windows 10 1709 and later.
+    // The setter itself is a compatibility API; only the real pixel probe
+    // determines whether this HWND and output support the requested behavior.
+    internal static unsafe bool TrySetDdaExclusion(IntPtr hwnd, bool enabled)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !NativeLibrary.TryLoad("user32.dll", out var library)) return false;
+        try
+        {
+            if (!NativeLibrary.TryGetExport(library, "SetWindowCompositionAttribute", out var address)) return false;
+            var call = Marshal.GetDelegateForFunctionPointer<SetCompositionAttribute>(address);
+            int value = enabled ? 1 : 0;
+            var data = new CompositionAttributeData { Attribute = 24, Data = (IntPtr)(&value), Size = (nuint)sizeof(int) };
+            return call(hwnd, ref data);
+        }
+        finally { NativeLibrary.Free(library); }
+    }
+
     // The exported function is documented, but WCA_ACCENT_POLICY and its accent
     // values are not a supported public contract. Resolve dynamically and fail closed.
     internal static unsafe bool TrySetAccent(IntPtr hwnd, int state, uint abgr)

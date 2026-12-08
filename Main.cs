@@ -83,6 +83,19 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             });
 
         AddResult(results, term,
+            title: $"Experimental DXGI exclusion: {(_settings.ExperimentalDdaExclusion ? "ON" : "OFF")}",
+            subtitle: "Verify the launcher is absent from DXGI capture; otherwise keep WGC",
+            keywords: "dda dxgi borderless capture",
+            score: 124,
+            action: () =>
+            {
+                _settings.ExperimentalDdaExclusion = !_settings.ExperimentalDdaExclusion;
+                ApplySettings(syncTheme: false);
+                _controller?.RefreshBackground();
+                return false;
+            });
+
+        AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
             subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
             keywords: "toggle enable disable on off",

@@ -52,6 +52,7 @@ public sealed class PluginSettings
     public bool SmoothOpenAnimation { get; set; } = true;
     public int RefreshFps { get; set; } = 60;
     public bool LiveWindowBackgroundRefresh { get; set; } = true;
+    public bool ExperimentalDdaExclusion { get; set; } = true;
     public bool AutoSyncTheme { get; set; } = true;
 
     public string DarkTintHex { get; set; } = "#222226";
