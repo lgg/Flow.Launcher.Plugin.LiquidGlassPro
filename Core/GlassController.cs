@@ -683,6 +683,7 @@ internal sealed class GlassController : IDisposable
         {
             double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             _renderWallSum += elapsed; _renderWallMax = Math.Max(_renderWallMax, elapsed);
+            UpdateFpsSample();
         }
     }
 
@@ -861,7 +862,6 @@ internal sealed class GlassController : IDisposable
                 if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
                     SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
                 else SetBackend("Awaiting GPU presentation", "WPF surface busy; retaining current backdrop.");
-                UpdateFpsSample();
                 return;
             }
             if (gpuOk && _gpuRenderer.ImageSource.IsFrontBufferAvailable)
@@ -1315,12 +1315,13 @@ internal sealed class GlassController : IDisposable
         if (_ddaVerified)
         {
             _ddaVerified = false;
+            _captureGeneration++;
+            _backgroundCapture.Stop();
+            if (_desktopSnapshot?.IsDda == true) ReplaceSnapshot(null);
             bool cleared = Win32Interop.TrySetDdaExclusion(_hwnd, false);
             Trace("DDA", $"Clear WCA_EXCLUDED_FROM_DDA accepted={cleared}");
             if (!cleared)
                 _api.LogWarn(nameof(GlassController), "Could not clear experimental DXGI exclusion on the launcher HWND.");
-            _captureGeneration++;
-            _backgroundCapture.Stop();
         }
         if (retry)
         {
@@ -1397,7 +1398,6 @@ internal sealed class GlassController : IDisposable
             _lastFrameUtc = DateTimeOffset.UtcNow;
             _lastPresentedFrames = frames;
         }
-        UpdateFpsSample();
     }
 
     private void ResetPacingCounters()
@@ -1440,6 +1440,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
             _gpuRenderer.Reset();
+            _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + 2000;
             _allowDirectCapture = true;
             _gpuError = "";
             _fallbackShaderAttempted = false;

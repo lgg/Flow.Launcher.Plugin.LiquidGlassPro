@@ -7,14 +7,18 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class CaptureDeadlineWaiter : IDisposable
 {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attributes, string? name, uint flags, uint access);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period, IntPtr callback,
         IntPtr argument, [MarshalAs(UnmanagedType.Bool)] bool resume);
     private readonly SafeWaitHandle? _timer;
-    private readonly EventWaitHandle? _wait;
+    private sealed class TimerHandle : WaitHandle
+    {
+        internal TimerHandle(SafeWaitHandle handle) => SafeWaitHandle = handle;
+    }
+    private readonly TimerHandle? _wait;
     internal bool HighResolution => _wait != null;
     internal CaptureDeadlineWaiter()
     {
@@ -22,8 +26,7 @@ internal sealed class CaptureDeadlineWaiter : IDisposable
         var timer = CreateWaitableTimerExW(IntPtr.Zero, null, 2, 0x00100002);
         if (timer.IsInvalid) { timer.Dispose(); return; }
         _timer = timer;
-        _wait = new EventWaitHandle(false, EventResetMode.AutoReset);
-        _wait.SafeWaitHandle = timer;
+        _wait = new TimerHandle(timer);
     }
     internal void Wait(double milliseconds)
     {
@@ -36,6 +39,5 @@ internal sealed class CaptureDeadlineWaiter : IDisposable
     public void Dispose()
     {
         _wait?.Dispose();
-        _timer?.Dispose();
     }
 }

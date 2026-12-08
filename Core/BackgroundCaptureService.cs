@@ -24,7 +24,8 @@ internal sealed class BackgroundCaptureService : IDisposable
     private bool? _lastMode;
     private readonly object _streamGate = new();
     private DdaStreamRequest? _streamRequest;
-    private DdaStreamPacket? _streamPacket;
+    private readonly LatestFrameMailbox<DdaStreamPacket> _streamMailbox = new();
+    private static void ReleasePacket(DdaStreamPacket packet) => packet.Result.Snapshot?.ReleaseGpu();
     private long _streamSamples, _streamProduced, _streamDropped;
     internal long StreamSamples => Interlocked.Read(ref _streamSamples);
     internal long StreamProduced => Interlocked.Read(ref _streamProduced);
@@ -45,9 +46,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         lock (_streamGate)
         {
-            var packet = _streamPacket;
-            _streamPacket = null;
-            return packet;
+            return _streamMailbox.Take();
         }
     }
 
@@ -57,12 +56,8 @@ internal sealed class BackgroundCaptureService : IDisposable
         {
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest?.Generation != packet.Generation)
             { packet.Result.Snapshot?.ReleaseGpu(); return; }
-            if (_streamPacket != null)
-            {
-                _streamPacket.Result.Snapshot?.ReleaseGpu();
+            if (_streamMailbox.Publish(packet, ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
-            }
-            _streamPacket = packet;
         }
     }
 
@@ -91,6 +86,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 _dda.InvalidateComposition();
                 _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms; high-resolution timer={waiter.HighResolution}");
                 long pendingSince = Environment.TickCount64;
+                PixelRegion lastRequired = request.Required, lastRegion = request.Region;
                 double next = 0;
                 var clock = Stopwatch.StartNew();
                 while (epoch == Volatile.Read(ref _epoch))
@@ -102,6 +98,11 @@ internal sealed class BackgroundCaptureService : IDisposable
                     {
                         generation = current.Generation;
                         _dda.InvalidateComposition();
+                        pendingSince = Environment.TickCount64;
+                    }
+                    if (current.Required != lastRequired || current.Region != lastRegion)
+                    {
+                        lastRequired = current.Required; lastRegion = current.Region;
                         pendingSince = Environment.TickCount64;
                     }
                     double now = clock.Elapsed.TotalMilliseconds;
@@ -123,7 +124,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                         Interlocked.Increment(ref _streamProduced);
                         PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed)));
                     }
-                    else if (failed || (!_dda.HasComposition && Environment.TickCount64 - pendingSince >= 750))
+                    else if (_dda.LastCaptureUnchanged)
+                        pendingSince = Environment.TickCount64;
+                    else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {
                         PublishDdaPacket(epoch, new(current.Generation, new(null, false, detail, elapsed, true)));
                         break;
@@ -167,7 +170,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
-        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice, bool useDda = false, PixelRegion[]? verifiedOutputs = null, PixelRegion[]? physicalOutputs = null)
+        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -193,24 +196,14 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
                     DesktopSnapshot? snapshot;
                     string detail;
-                    if (_lastMode != useDda)
+                    if (_lastMode != false)
                     {
-                        _journal.Write("WORKER", $"Capture mode {(_lastMode == null ? "none" : _lastMode.Value ? "DXGI" : "WGC")} -> {(useDda ? "DXGI" : "WGC")}; epoch={epoch}; reason={reason}; region={region}");
-                        _lastMode = useDda;
+                        _journal.Write("WORKER", $"Capture mode {(_lastMode == null ? "none" : "DXGI")} -> WGC; epoch={epoch}; reason={reason}; region={region}");
+                        _lastMode = false;
                     }
-                    if (useDda)
-                    {
-                        _capture.Close();
-                        if (renderDevice == null) return new BackgroundCaptureResult(null, false, "DXGI renderer device unavailable.", clock.Elapsed.TotalMilliseconds, true);
-                        snapshot = _dda.TryCapture(renderDevice, required, region, verifiedOutputs ?? Array.Empty<PixelRegion>(), physicalOutputs ?? Array.Empty<PixelRegion>(), previous, out detail, out bool failed);
-                        if (failed) return new BackgroundCaptureResult(null, false, detail, clock.Elapsed.TotalMilliseconds, true);
-                    }
-                    else
-                    {
-                        _dda.Close();
-                        snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice,
-                            () => epoch != Volatile.Read(ref _epoch), out detail);
-                    }
+                    _dda.Close();
+                    snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice,
+                        () => epoch != Volatile.Read(ref _epoch), out detail);
                     if (ReferenceEquals(snapshot, previous) && snapshot != null)
                         return new BackgroundCaptureResult(snapshot, true, detail, clock.Elapsed.TotalMilliseconds);
                     if (snapshot != null && previous != null && !snapshot.IsGpu && !previous.IsGpu && snapshot.SourceWindow == previous.SourceWindow &&
@@ -223,7 +216,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 {
                     _journal.Write("WORKER", $"Capture exception: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
                     _capture.Close(); _dda.Close();
-                    return new BackgroundCaptureResult(null, false, $"Capture worker failed: {ex.Message} (0x{ex.HResult:X8}).", clock.Elapsed.TotalMilliseconds, useDda);
+                    return new BackgroundCaptureResult(null, false, $"Capture worker failed: {ex.Message} (0x{ex.HResult:X8}).", clock.Elapsed.TotalMilliseconds);
                 }
                 finally
                 {
@@ -251,8 +244,7 @@ internal sealed class BackgroundCaptureService : IDisposable
         lock (_streamGate)
         {
             _streamRequest = null;
-            _streamPacket?.Result.Snapshot?.ReleaseGpu();
-            _streamPacket = null;
+            _streamMailbox.Clear(ReleasePacket);
         }
         _journal.Write("WORKER", $"Stop requested; epoch={epoch}; busy={IsBusy}");
         _ = _worker.Submit(() =>

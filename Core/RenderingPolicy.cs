@@ -30,9 +30,11 @@ internal sealed class CompositionFramePacer
         if (fps <= 0) return requested;
         double interval = 1000.0 / fps;
         if (double.IsNaN(_nextMs)) _nextMs = timeMs;
-        if (timeMs + 0.5 < _nextMs) return false;
-        // Never catch up by presenting multiple frames at the same timestamp.
-        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + 0.5) / interval) + 1);
+        // A compositor timestamp slightly early relative to the fractional
+        // deadline still represents the same refresh opportunity.
+        double tolerance = Math.Min(1.5, interval * 0.1);
+        if (timeMs + tolerance < _nextMs) return false;
+        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + tolerance) / interval) + 1);
         return true;
     }
 }

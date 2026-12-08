@@ -143,6 +143,7 @@ internal sealed class DdaDesktopCapture
         bool skipUnchanged = false)
     {
         failed = false;
+        LastCaptureUnchanged = false;
         detail = "DXGI frame pending.";
         try
         {
@@ -191,6 +192,7 @@ internal sealed class DdaDesktopCapture
                 previous.GpuDevice == device.NativePointer && previous.GpuRevision == _revision)))
             {
                 detail = $"DXGI experimental GPU-direct unchanged; {selected.Length} output(s).";
+                LastCaptureUnchanged = true;
                 return skipUnchanged ? null : previous;
             }
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
@@ -231,7 +233,7 @@ internal sealed class DdaDesktopCapture
     }
 
     internal void InvalidateComposition() => _lastKey = "";
-    internal bool HasComposition => _lastKey.Length != 0;
+    internal bool LastCaptureUnchanged { get; private set; }
 
     private ID3D11Texture2D Rent(int width, int height)
     {

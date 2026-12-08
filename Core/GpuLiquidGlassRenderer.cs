@@ -988,8 +988,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _sharedSurf9?.Dispose(); _sharedSurf9 = null;
             _sharedTex9?.Dispose(); _sharedTex9 = null;
             _opticalRtv?.Dispose(); _opticalRtv = null;
-        _opticalTex?.Dispose(); _opticalTex = null;
-        _outputRtv11?.Dispose(); _outputRtv11 = null;
+            _opticalTex?.Dispose(); _opticalTex = null;
+            _outputRtv11?.Dispose(); _outputRtv11 = null;
             _outputTex11?.Dispose(); _outputTex11 = null;
             _captureSrv?.Dispose(); _captureSrv = null;
             _captureTex?.Dispose(); _captureTex = null;

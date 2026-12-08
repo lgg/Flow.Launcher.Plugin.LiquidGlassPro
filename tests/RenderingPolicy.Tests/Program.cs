@@ -184,6 +184,16 @@ Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput }, new[] { 
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, new[] { leftOutput, rightOutput, new PixelRegion(1920, 0, 1923, 1080) }, out _), "Physical third output cannot be masked as a gap");
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, out _), "Large gap cannot be synthesized");
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, Array.Empty<PixelRegion>(), out _), "Unknown topology cannot justify gap fill");
+var mailbox = new LatestFrameMailbox<string>();
+var released = new List<string>();
+Check(!mailbox.Publish("frame-1", released.Add), "Empty mailbox accepts initial frame");
+Check(mailbox.Publish("frame-2", released.Add) && released.SequenceEqual(new[] { "frame-1" }), "New frame releases superseded texture ownership");
+Check(mailbox.Take() == "frame-2" && mailbox.Take() == null && released.Count == 1, "Taking transfers ownership without releasing");
+mailbox.Publish("frame-3", released.Add);
+mailbox.Clear(released.Add);
+Check(mailbox.Take() == null && released.SequenceEqual(new[] { "frame-1", "frame-3" }), "Stop releases queued frame");
+pacer.Reset();
+Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60 - (i % 2 == 0 ? 0 : 1), 60, false)) == 60, "Small compositor timestamp jitter does not halve FPS");
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {
