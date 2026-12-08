@@ -57,10 +57,7 @@ public sealed class BackdropCapture : IDisposable
         try
         {
             new Span<byte>((void*)_dibBits, checked(width * height * 4)).Clear();
-            bool ok = Win32Interop.BitBlt(
-                _memDc, 0, 0, width, height,
-                screenDc, srcX, srcY,
-                Win32Interop.SRCCOPY);
+            bool ok = Win32Interop.CopyDesktopRegion(_memDc, screenDc, srcX, srcY, width, height);
 
             if (!ok)
                 return false;

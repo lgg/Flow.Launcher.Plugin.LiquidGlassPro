@@ -18,7 +18,7 @@ Run on Windows 10 22H2 and Windows 11 with Flow Launcher 2.x. Compare against th
 | Portrait monitor | GDI path, correct orientation |
 | DisplayLink dock or hybrid GPU | GPU upload fallback or WPF fallback; no crash or stale image |
 | Disconnect/reconnect monitor, resolution change | Reinitialize capture; next visible frame uses current topology |
-| Lock/unlock and sleep/resume | No dead renderer; reopen recovers |
+| Lock/unlock and sleep/resume | No dead renderer; reopen recovers; front-buffer return invalidates the image |
 | Desktop gap/offscreen padding | No out-of-bounds GPU copies; no stale uninitialized pixels |
 | Change theme/blur/contrast settings | Current visual settings take effect; no stale cached blur |
 

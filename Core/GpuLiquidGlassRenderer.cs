@@ -420,7 +420,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             {
                 resource.Dispose();
                 try { _duplication.ReleaseFrame(); } catch { _dxgiSupported = false; _duplicationLost = true; }
-                if (!_dxgiSupported) { _duplication.Dispose(); _duplication = null; }
+                if (!_dxgiSupported) { _duplication.Dispose(); _duplication = null; _duplicationLost = true; }
             }
         }
         if (res != Vortice.DXGI.ResultCode.WaitTimeout)
@@ -485,7 +485,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (screenDc == IntPtr.Zero) return false;
         try
         {
-            if (!Win32Interop.BitBlt(_memDc, 0, 0, capW, capH, screenDc, capLeft, capTop, Win32Interop.SRCCOPY))
+            if (!Win32Interop.CopyDesktopRegion(_memDc, screenDc, capLeft, capTop, capW, capH))
                 return false;
         }
         finally

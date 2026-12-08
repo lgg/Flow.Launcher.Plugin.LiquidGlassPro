@@ -53,6 +53,18 @@ internal static class Win32Interop
     public static IntPtr MonitorAt(int x, int y) =>
         MonitorFromPoint(new POINT { X = x, Y = y }, 2);
 
+    // The destination is pre-cleared by the caller. Only copy the intersection with
+    // the virtual desktop, which can include negative origins.
+    public static bool CopyDesktopRegion(IntPtr destination, IntPtr screenDc, int x, int y, int width, int height)
+    {
+        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
+        int right = left + GetSystemMetrics(78), bottom = top + GetSystemMetrics(79);
+        int sx = Math.Max(left, x), sy = Math.Max(top, y);
+        int ex = Math.Min(right, x + width), ey = Math.Min(bottom, y + height);
+        if (ex <= sx || ey <= sy) return false;
+        return BitBlt(destination, sx - x, sy - y, ex - sx, ey - sy, screenDc, sx, sy, SRCCOPY);
+    }
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);

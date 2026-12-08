@@ -182,6 +182,7 @@ internal sealed class GlassController : IDisposable
             }
 
             HookWindowEvents(win);
+            _gpuRenderer.ImageSource.IsFrontBufferAvailableChanged += OnFrontBufferChanged;
             _attached = true;
             _usingGpuPath = true;
             _forceNextRender = true;
@@ -262,6 +263,7 @@ internal sealed class GlassController : IDisposable
     private void DetachInternal()
     {
         UnhookRenderingLoop();
+        if (_attached) _gpuRenderer.ImageSource.IsFrontBufferAvailableChanged -= OnFrontBufferChanged;
         _windowSource?.RemoveHook(OnDisplayMessage);
         _windowSource = null;
         _gpuRenderer.Reset();
@@ -348,6 +350,11 @@ internal sealed class GlassController : IDisposable
             _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
     }
 
+    private void OnFrontBufferChanged(object? sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (_gpuRenderer.ImageSource.IsFrontBufferAvailable) _forceNextRender = true;
+    }
+
     private void HookDisplayMessages()
     {
         if (_hwnd == IntPtr.Zero || _windowSource != null) return;
@@ -398,6 +405,8 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
+        if (!_excludeFromCaptureOk && !_forceNextRender && !_geometryDirty) return;
+
         // Apply the same frame limit to every animation. 0 means update on demand.
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
         if (!RenderingPolicy.ShouldRender(fps, _forceNextRender || (fps == 0 && _geometryDirty), _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs)) return;
@@ -413,8 +422,8 @@ internal sealed class GlassController : IDisposable
         {
             _forceNextRender = false;
             _geometryDirty = false;
-            if (_window != null) EnableDwmFallback(_window);
             ApplyVisualProperties();
+            ApplySafeBackdrop();
             return;
         }
 
@@ -495,6 +504,18 @@ internal sealed class GlassController : IDisposable
             if (!ReferenceEquals(_glassImage.Source, _fallbackCapture.Bitmap))
                 _glassImage.Source = _fallbackCapture.Bitmap;
             ApplyFallbackEffectProperties();
+        }
+        else ApplySafeBackdrop();
+    }
+
+    private void ApplySafeBackdrop()
+    {
+        if (_glassImage != null) { _glassImage.Source = null; _glassImage.Effect = null; }
+        if (_rootBorder != null)
+        {
+            // DWM system backdrop is not available on all Windows 10 builds.
+            _rootBorder.Background = new SolidColorBrush(_settings.StyleMode == GlassStyleMode.LightFrost
+                ? Color.FromRgb(248, 248, 250) : Color.FromRgb(34, 34, 38));
         }
     }
 
@@ -653,8 +674,11 @@ internal sealed class GlassController : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        Detach();
-        _gpuRenderer.Dispose();
-        _fallbackCapture.Dispose();
+        RunOnUi(() =>
+        {
+            DetachInternal();
+            _gpuRenderer.Dispose();
+            _fallbackCapture.Dispose();
+        });
     }
 }
