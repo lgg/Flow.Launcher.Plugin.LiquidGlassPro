@@ -77,6 +77,12 @@ internal sealed class GlassController : IDisposable
     private double _dpiScale = 1;
     private double _fpsStart, _presentedFps;
     private int _fpsFrames;
+    private double _ddaPriorityUntil;
+    private int _compositionTicks, _compositionDuplicates, _compositionIdle, _compositionPaced, _compositionRendered;
+    private int _renderNoChange, _renderDeferredCount, _renderHoldCount;
+    private double _lastCompositionTime = double.NaN, _renderWallSum, _renderWallMax;
+    private string _lastPacingSample = "Not sampled yet.";
+    private long _lastStreamPolls, _lastStreamProduced, _lastStreamDropped;
     private long _lastPresentedFrames;
     private DateTimeOffset? _lastFrameUtc;
     private Brush? _originalWindowBackground;
@@ -302,6 +308,7 @@ internal sealed class GlassController : IDisposable
 
                 _logicalVisible = true;
                 _ddaRetry.GeometryChanged(_frameClock.Elapsed.TotalMilliseconds);
+                _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + 2000;
                 _captureGeneration++;
                 RefreshCaptureAffinity();
                 _snapshotActive = false;
@@ -310,6 +317,7 @@ internal sealed class GlassController : IDisposable
                 _fpsStart = _frameClock.Elapsed.TotalMilliseconds;
                 _sampleWorkerCount = _sampleSlowCount = 0; _sampleWorkerSum = _sampleWorkerMax = 0;
                 _fpsFrames = 0;
+                ResetPacingCounters();
                 _presentedFps = 0;
                 _lastPresentedFrames = _gpuRenderer.PresentedFrames;
 
@@ -611,6 +619,7 @@ internal sealed class GlassController : IDisposable
         _backgroundTimer.Tick += OnBackgroundTimer;
         _backgroundTimer.Start();
         _compositionPacer.Reset();
+        _lastCompositionTime = double.NaN;
         CompositionTarget.Rendering += OnCompositionRendering;
         _renderingHooked = true;
     }
@@ -649,20 +658,32 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
+        double compositionMs = e is RenderingEventArgs rendering ? rendering.RenderingTime.TotalMilliseconds : _frameClock.Elapsed.TotalMilliseconds;
+        _compositionTicks++;
+        if (compositionMs == _lastCompositionTime) { _compositionDuplicates++; return; }
+        _lastCompositionTime = compositionMs;
         DrainDdaStream();
         bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds);
         bool ddaDue = !_ddaAttempted && _ddaProbe == null && !_ddaVerified && _settings.ExperimentalDdaExclusion &&
             _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 && _insideVerifiedMonitor &&
             _usingGpuPath && _allowDirectCapture && _captureProbe == null && !CanCapture && !SystemParameters.HighContrast &&
             _ddaRetry.Ready(_frameClock.Elapsed.TotalMilliseconds);
-        if (!CanCapture && !_snapshotActive && !_forceNextRender && !_geometryDirty && !refreshDue && !ddaDue) return;
+        if (!CanCapture && !_snapshotActive && !_forceNextRender && !_geometryDirty && !refreshDue && !ddaDue)
+        { _compositionIdle++; return; }
 
         // Optical FPS is independent of the slower background refresh schedule.
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
-        double compositionMs = e is RenderingEventArgs rendering ? rendering.RenderingTime.TotalMilliseconds : _frameClock.Elapsed.TotalMilliseconds;
         if (!_compositionPacer.ShouldPresent(compositionMs, fps,
-            refreshDue || _forceNextRender || _geometryDirty || ddaDue)) return;
-        RenderFrameNow();
+            refreshDue || _forceNextRender || _geometryDirty || ddaDue))
+        { _compositionPaced++; return; }
+        _compositionRendered++;
+        long started = Stopwatch.GetTimestamp();
+        try { RenderFrameNow(); }
+        finally
+        {
+            double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            _renderWallSum += elapsed; _renderWallMax = Math.Max(_renderWallMax, elapsed);
+        }
     }
 
     private void RenderFrameNow()
@@ -699,6 +720,7 @@ internal sealed class GlassController : IDisposable
         if (geometryChanged)
         {
             _ddaRetry.GeometryChanged(_lastRenderMs);
+            _ddaPriorityUntil = _lastRenderMs + 2000;
             _ddaProbe?.CancelForMovement();
             if (!_snapshotOpenPending) RequestSnapshotRefresh("physical window bounds changed", RenderingPolicy.SnapshotMoveDebounceMs);
         }
@@ -751,6 +773,7 @@ internal sealed class GlassController : IDisposable
         {
             // Reuse a verified exclusion before starting WGC on a known output.
             TryActivateCachedDda(windowRegion);
+            TryStartDdaProbe(monitor, windowRegion);
             // A pre-show snapshot is valid for this opening only. A capture from
             // the previous close is never a substitute for the current desktop.
             if (_snapshotOpenPending && !_snapshotCaptureInProgress)
@@ -779,8 +802,8 @@ internal sealed class GlassController : IDisposable
 
             // DDA is tested against the actual window before it may become a
             // source. Do not overlay two independent diagnostic markers.
-            TryStartDdaProbe(monitor, windowRegion);
-            if (_ddaProbe == null && !_ddaVerified && !_snapshotCaptureInProgress && (_desktopSnapshot == null || !_desktopSnapshot.IsLive)) TryStartProbe(monitor);
+            if (_ddaProbe == null && !_ddaVerified && !_snapshotCaptureInProgress && !PreferDda(_lastRenderMs) &&
+                (_desktopSnapshot == null || !_desktopSnapshot.IsLive)) TryStartProbe(monitor);
         }
         else
         {
@@ -792,12 +815,13 @@ internal sealed class GlassController : IDisposable
         }
         _holdingTransition = false;
         if (!CanCapture && snapshot == null && !SystemParameters.HighContrast &&
-            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor, _gpuRenderer.HasPresentedSurface && _glassImage.Source != null,
+            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor || (_ddaVerified && DdaCovers(windowRegion)), _gpuRenderer.HasPresentedSurface && _glassImage.Source != null,
                 _lastRenderMs - _lastOpticalMs))
         {
             // WPF keeps presenting the last completed surface while the next
             // composition warms up. No tint swap or GPU reset on a source change.
             _holdingTransition = true;
+            _renderHoldCount++;
             _snapshotActive = true;
             SetBackend("Direct3D 11 Liquid Glass (transition hold)", _snapshotDetail);
             return;
@@ -832,6 +856,7 @@ internal sealed class GlassController : IDisposable
 
             if (_gpuRenderer.RenderDeferred)
             {
+                _renderDeferredCount++;
                 _forceNextRender = true;
                 if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
                     SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
@@ -846,6 +871,7 @@ internal sealed class GlassController : IDisposable
                 _glassImage.Opacity = 1;
                 SetBackend("Direct3D 11 Liquid Glass", _gpuRenderer.CaptureBackend);
                 _lastOpticalMonitor = monitor; _lastOpticalMs = _lastRenderMs;
+                if (_gpuRenderer.PresentedFrames == _lastPresentedFrames) _renderNoChange++;
                 RecordGpuFrame();
                 if (_glassImage.Effect != null)
                     _glassImage.Effect = null;
@@ -977,15 +1003,18 @@ internal sealed class GlassController : IDisposable
         while (samples.Count > 0 && now - samples.Peek() >= 1000) samples.Dequeue();
     }
 
+    private bool PreferDda(double now) =>
+        _settings.ExperimentalDdaExclusion && _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 &&
+        _usingGpuPath && _allowDirectCapture && !_ddaRetry.Exhausted && (!_ddaAttempted || _ddaProbe != null || _ddaVerified) &&
+        RenderingPolicy.DeferWgc(false, true, now, _ddaPriorityUntil);
+
     private void BeginSnapshotCapture(IntPtr monitor, PixelRegion windowRegion, string trigger)
     {
         if (_snapshotCaptureInProgress || _hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
-        // Do not start a yellow-border WGC session during the short native
-        // cloak period when an already-verified output can use cached DDA.
         TryActivateCachedDda(windowRegion);
-        if (!_ddaVerified && _settings.ExperimentalDdaExclusion && _settings.LiveWindowBackgroundRefresh &&
-            _settings.RefreshFps > 0 && _allowDirectCapture && DdaCovers(windowRegion) && Win32Interop.IsWindowCaptureHidden(_hwnd))
-        { RequestSnapshotRefresh("await native show for cached DXGI", 16); return; }
+        if (Win32Interop.IsWindowCaptureHidden(_hwnd) ||
+            (!_ddaVerified && PreferDda(_frameClock.Elapsed.TotalMilliseconds)))
+        { RequestSnapshotRefresh("await native show / preferred DXGI", 16); return; }
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
         if (!Win32Interop.TryGetMonitorInfo(monitor, out var info)) return;
         var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
@@ -1371,11 +1400,25 @@ internal sealed class GlassController : IDisposable
         UpdateFpsSample();
     }
 
+    private void ResetPacingCounters()
+    {
+        _compositionTicks = _compositionDuplicates = _compositionIdle = _compositionPaced = _compositionRendered = 0;
+        _renderNoChange = _renderDeferredCount = _renderHoldCount = 0;
+        _renderWallSum = _renderWallMax = 0;
+        _lastStreamPolls = _backgroundCapture.StreamSamples;
+        _lastStreamProduced = _backgroundCapture.StreamProduced;
+        _lastStreamDropped = _backgroundCapture.StreamDropped;
+    }
+
     private void UpdateFpsSample()
     {
         double now = _frameClock.Elapsed.TotalMilliseconds;
         if (now - _fpsStart < 1000) return;
-        _presentedFps = _fpsFrames * 1000.0 / (now - _fpsStart);
+        double seconds = (now - _fpsStart) / 1000;
+        _presentedFps = _fpsFrames / seconds;
+        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}";
+        Trace("PACING", _lastPacingSample);
+        ResetPacingCounters();
         _fpsFrames = 0;
         _fpsStart = now;
         TrimBackgroundRate(_backgroundUpdates, now); TrimBackgroundRate(_backgroundChanges, now);
@@ -1439,6 +1482,7 @@ internal sealed class GlassController : IDisposable
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
+            $"Frame pacing (last sample): {_lastPacingSample}",
             $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
             $"GPU error: {(_gpuError.Length > 0 ? _gpuError : _gpuRenderer.LastFailure)}",
             $"WPF shader error: {_fallbackShaderError}",

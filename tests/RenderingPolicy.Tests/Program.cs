@@ -107,8 +107,13 @@ Check(!RenderingPolicy.CanHoldTransition(false, true, 200), "Do not retain a fra
 Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a completed frame");
 Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
 Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
-Check(RenderingPolicy.PresentationWaitMs(0) == 3, "Presentation initially uses a bounded wait");
-Check(RenderingPolicy.PresentationWaitMs(3) == 8, "Repeated contention increases bounded wait");
+Check(RenderingPolicy.PresentationWaitMs(0) == 0, "Presentation first attempts a nonblocking lock");
+Check(RenderingPolicy.PresentationWaitMs(3) == 3, "Repeated contention uses a short bounded wait");
+Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 17, 1000.0/60) - 1000.0/30) < 0.001, "Capture deadlines preserve absolute phase despite late wakeup");
+Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 100, 20) - 120) < 0.001, "Capture skips missed deadlines rather than bursting");
+Check(RenderingPolicy.DeferWgc(true, false, 3000, 2000), "Never start visible capture while native window is hidden");
+Check(RenderingPolicy.DeferWgc(false, true, 1000, 2000) && !RenderingPolicy.DeferWgc(false, true, 2000, 2000), "DXGI preference is bounded");
+Check(!RenderingPolicy.DeferWgc(false, false, 1000, 2000), "Unsupported DXGI falls back immediately");
 var pacer = new CompositionFramePacer();
 Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60, 60, false)) == 60, "60 Hz compositor retains all 60 FPS slots");
 pacer.Reset();

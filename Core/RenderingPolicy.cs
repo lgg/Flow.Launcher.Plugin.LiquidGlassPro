@@ -216,7 +216,13 @@ internal static class RenderingPolicy
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
 
-    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 8 : 3;
+    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 3 : 0;
+
+    internal static double NextCaptureDeadline(double previous, double now, double interval) =>
+        previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
+
+    internal static bool DeferWgc(bool nativeHidden, bool ddaEligible, double now, double deadline) =>
+        nativeHidden || (ddaEligible && now < deadline);
 
     internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
         sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;

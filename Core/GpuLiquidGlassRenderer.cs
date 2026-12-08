@@ -133,6 +133,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private int _outH;
     private ID3D11Texture2D? _outputTex11;
     private ID3D11RenderTargetView? _outputRtv11;
+    private ID3D11Texture2D? _opticalTex;
+    private ID3D11RenderTargetView? _opticalRtv;
     private ID3D11Texture2D? _stagingLumaTex;
     private IDirect3DTexture9? _sharedTex9;
     private IDirect3DSurface9? _sharedSurf9;
@@ -509,6 +511,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
         if (!opticalChanged) return true;
 
+        // Render into a private GPU texture. On a steady-size frame the
+        // compositor lock is needed only for the final copy and dirty rect.
+        if (!resizeOutput)
+            RenderOptical();
         var d3dImg = _d3dImage ??= new D3DImage();
         var wait = System.Diagnostics.Stopwatch.StartNew();
         using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals));
@@ -516,7 +522,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (!lease.Acquired)
         {
             RenderDeferred = true; PresentationDeferrals++; ConsecutivePresentationDeferrals++;
-            _blurValid &= !blurChanged; _outputValid = false;
+            if (resizeOutput) _blurValid &= !blurChanged;
+            _outputValid = false;
             return _presentedSurface != IntPtr.Zero;
         }
         ConsecutivePresentationDeferrals = 0;
@@ -529,16 +536,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 _outputValid = false;
                 return false;
             }
-            var submission = System.Diagnostics.Stopwatch.StartNew();
-            _passTimer.Begin(_dev11!, _ctx11!);
-            try
-            {
-                RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
-                    dpiScale, bezelPx, sweepPos, settings, blurChanged);
-            }
-            finally { _passTimer.End(_ctx11!); }
-            _ctx11!.Flush();
-            _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            if (resizeOutput) RenderOptical();
+            _ctx11!.CopyResource(_outputTex11!, _opticalTex!);
+            _ctx11.Flush();
             // Publish the new shared surface only after its first complete frame.
             if (_presentedSurface != _sharedSurf9!.NativePointer)
             {
@@ -551,6 +551,21 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
         return true;
+
+        void RenderOptical()
+        {
+            var submission = System.Diagnostics.Stopwatch.StartNew();
+            _passTimer.Begin(_dev11!, _ctx11!);
+            try
+            {
+                RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
+                    dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            }
+            finally { _passTimer.End(_ctx11!); }
+            _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            _blurValid = true;
+            _lastBlurPx = blurPx;
+        }
     }
 
     private unsafe bool UploadSnapshot(DesktopSnapshot snapshot, PixelRegion region)
@@ -734,10 +749,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         }
 
-        // Pass 3: Apple Liquid Glass Optical Shader -> _outputRtv11 (shared with D3D9Ex -> D3DImage)
+        // Pass 3: full-resolution private optical target, copied to the shared surface under its presentation lease.
         UpdateGlassCB(winW, winH, padLeft, padTop, capW, capH, dpiScale, bezelPx, sweepPos, settings);
         ctx.RSSetViewport(0, 0, winW, winH);
-        ctx.OMSetRenderTargets(_outputRtv11!);
+        ctx.OMSetRenderTargets(_opticalRtv!);
         ctx.PSSetShader(_liquidGlassPS);
         ctx.PSSetConstantBuffer(0, _glassCB);
         ctx.PSSetShaderResource(0, blurPx > 0.25f ? _blurVSrv! : _captureSrv!);
@@ -920,6 +935,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         _sharedSurf9?.Dispose(); _sharedSurf9 = null;
         _sharedTex9?.Dispose(); _sharedTex9 = null;
+        _opticalRtv?.Dispose(); _opticalRtv = null;
+        _opticalTex?.Dispose(); _opticalTex = null;
         _outputRtv11?.Dispose(); _outputRtv11 = null;
         _outputTex11?.Dispose(); _outputTex11 = null;
 
@@ -941,6 +958,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             MiscFlags = ResourceOptionFlags.Shared
         });
         _outputRtv11 = _dev11.CreateRenderTargetView(_outputTex11);
+        var opticalDesc = _outputTex11.Description;
+        opticalDesc.MiscFlags = ResourceOptionFlags.None;
+        _opticalTex = _dev11.CreateTexture2D(opticalDesc);
+        _opticalRtv = _dev11.CreateRenderTargetView(_opticalTex);
         // A newly shared texture must never be exposed with undefined pixels.
         _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
         _ctx11.Flush();
@@ -966,7 +987,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false; _lumaDirty = true; _blurValid = false;
             _sharedSurf9?.Dispose(); _sharedSurf9 = null;
             _sharedTex9?.Dispose(); _sharedTex9 = null;
-            _outputRtv11?.Dispose(); _outputRtv11 = null;
+            _opticalRtv?.Dispose(); _opticalRtv = null;
+        _opticalTex?.Dispose(); _opticalTex = null;
+        _outputRtv11?.Dispose(); _outputRtv11 = null;
             _outputTex11?.Dispose(); _outputTex11 = null;
             _captureSrv?.Dispose(); _captureSrv = null;
             _captureTex?.Dispose(); _captureTex = null;
@@ -1061,6 +1084,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         _sharedSurf9?.Dispose(); _sharedSurf9 = null;
         _sharedTex9?.Dispose(); _sharedTex9 = null;
+        _opticalRtv?.Dispose(); _opticalRtv = null;
+        _opticalTex?.Dispose(); _opticalTex = null;
         _outputRtv11?.Dispose(); _outputRtv11 = null;
         _outputTex11?.Dispose(); _outputTex11 = null;
         _stagingLumaTex?.Dispose(); _stagingLumaTex = null;

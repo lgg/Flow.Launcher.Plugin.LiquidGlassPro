@@ -79,13 +79,17 @@ internal sealed class BackgroundCaptureService : IDisposable
         _ = _worker.Submit(() =>
         {
             long generation = request.Generation;
+            bool initialized = false;
             try
             {
                 if (epoch != Volatile.Read(ref _epoch)) return false;
+                Marshal.ThrowExceptionForHR(Win32Interop.RoInitialize(1));
+                initialized = true;
+                using var waiter = new CaptureDeadlineWaiter();
                 _capture.Close();
                 _lastMode = true;
                 _dda.InvalidateComposition();
-                _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms");
+                _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms; high-resolution timer={waiter.HighResolution}");
                 long pendingSince = Environment.TickCount64;
                 double next = 0;
                 var clock = Stopwatch.StartNew();
@@ -103,11 +107,11 @@ internal sealed class BackgroundCaptureService : IDisposable
                     double now = clock.Elapsed.TotalMilliseconds;
                     if (now < next)
                     {
-                        Thread.Sleep(Math.Clamp((int)Math.Ceiling(next - now), 1, 8));
+                        waiter.Wait(next - now);
                         continue;
                     }
                     double interval = RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0);
-                    next = now + interval;
+                    next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
                     var started = Stopwatch.GetTimestamp();
                     var snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
                         current.Physical, null, out string detail, out bool failed, skipUnchanged: true);
@@ -126,8 +130,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     }
                     else if (elapsed > 50)
                         _journal.Write("DDA-STREAM", $"Slow capture {elapsed:F1}ms; {detail}");
-                    // Skip missed deadlines instead of emitting a catch-up burst.
-                    if (clock.Elapsed.TotalMilliseconds > next + interval) next = clock.Elapsed.TotalMilliseconds;
+                    // Absolute deadlines avoid accumulating timer rounding drift.
                 }
                 return true;
             }
@@ -138,10 +141,12 @@ internal sealed class BackgroundCaptureService : IDisposable
             }
             finally
             {
-                try { _dda.Close(); device.Dispose(); }
+                try { _dda.Close(); }
                 catch (Exception ex) { _journal.Write("DDA-STREAM", $"Cleanup failed: {ex.Message}"); }
                 finally
                 {
+                    device.Dispose();
+                    if (initialized) Win32Interop.RoUninitialize();
                     lock (_streamGate)
                     {
                         if (epoch == Volatile.Read(ref _epoch)) _streamRequest = null;
