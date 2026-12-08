@@ -6,7 +6,7 @@ Run on Windows 10 22H2 and Windows 11 with Flow Launcher 2.x. Compare against th
 |---|---|
 | 15/30/60/120 FPS with continuous sweep | Configured cap applies to animation; frame cadence bounded by display composition |
 | 0 FPS, any sweep setting | Static image; refresh after opening, geometry or settings changes; no continuous sweep |
-| Static desktop with no sweep | No optical draws after capture/contrast settle |
+| Static desktop with no sweep | No optical draws after capture/contrast settle, including updates outside the capture region |
 | Static desktop with animated sweep | Blur reused between desktop updates |
 | GPU adaptive contrast | Nonblocking staging read; no CPU wait for luminance |
 | CPU fallback | Max 15 FPS for regular refresh, unchanged pixels skip blur |

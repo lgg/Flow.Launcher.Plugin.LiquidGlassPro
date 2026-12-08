@@ -77,8 +77,6 @@ public sealed class BackdropCapture : IDisposable
         var pixels = new ReadOnlySpan<byte>((void*)_dibBits, byteCount);
         if (_lastBlur == blurPx && pixels.SequenceEqual(_lastPixels)) return true;
         if (_lastPixels.Length != byteCount) _lastPixels = new byte[byteCount];
-        pixels.CopyTo(_lastPixels);
-        _lastBlur = blurPx;
         _bitmap.Lock();
         try
         {
@@ -92,6 +90,8 @@ public sealed class BackdropCapture : IDisposable
                 ApplyGaussianLikeBlurBgra(ptr, _blurScratch, width, height, blurPx);
             }
             _bitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
+            pixels.CopyTo(_lastPixels);
+            _lastBlur = blurPx;
         }
         finally
         {

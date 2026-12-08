@@ -47,6 +47,7 @@ internal sealed class GlassController : IDisposable
     private double _lastRenderMs;
     private bool _renderingHooked;
     private bool _forceNextRender = true;
+    private bool _geometryDirty;
     private bool _excludeFromCaptureOk;
     private bool _attached;
     private bool _disposed;
@@ -214,10 +215,10 @@ internal sealed class GlassController : IDisposable
                     Attach();
 
                 ReassertTransparentSurface();
-                if (_hwnd != IntPtr.Zero && _excludeFromCaptureOk)
-                    Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
+                if (_hwnd != IntPtr.Zero)
+                    _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
 
-                if (!_usingGpuPath) { _gpuRenderer.Reset(); _usingGpuPath = true; }
+                if (!_usingGpuPath || _gpuRenderer.NeedsRecoveryOnOpen) { _gpuRenderer.Reset(); _usingGpuPath = true; }
                 _forceNextRender = true;
                 _openSweepClock.Restart();
                 HookRenderingLoop();
@@ -361,6 +362,7 @@ internal sealed class GlassController : IDisposable
             _gpuRenderer.Reset();
             _usingGpuPath = true;
             _lastMonitor = IntPtr.Zero;
+            if (_hwnd != IntPtr.Zero) _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
             _forceNextRender = true;
         }
         else if (msg == 0x02E0) // DPI changed
@@ -371,7 +373,7 @@ internal sealed class GlassController : IDisposable
     private void OnWindowGeometryChanged(object? sender, EventArgs e)
     {
         ReassertTransparentSurface();
-        _forceNextRender = true;
+        _geometryDirty = true;
     }
 
     private void HookRenderingLoop()
@@ -397,16 +399,8 @@ internal sealed class GlassController : IDisposable
         }
 
         // Apply the same frame limit to every animation. 0 means update on demand.
-        int fps = Math.Clamp(_settings.RefreshFps, 0, 120);
-        if (fps == 0 && !_forceNextRender)
-        {
-            if (!_usingGpuPath || !_gpuRenderer.HasPendingLuminance) return;
-            fps = 15; // deferred, non-blocking contrast sample
-        }
-        if (!_usingGpuPath && fps > 0) fps = Math.Min(fps, 15);
-        if (!_forceNextRender && fps > 0 &&
-            _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs < 1000.0 / fps - 0.5)
-            return;
+        int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
+        if (!RenderingPolicy.ShouldRender(fps, _forceNextRender || (fps == 0 && _geometryDirty), _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs)) return;
         RenderFrameNow();
     }
 
@@ -417,14 +411,18 @@ internal sealed class GlassController : IDisposable
 
         if (!_excludeFromCaptureOk)
         {
+            _forceNextRender = false;
+            _geometryDirty = false;
+            if (_window != null) EnableDwmFallback(_window);
             ApplyVisualProperties();
             return;
         }
 
         ReassertTransparentSurface();
         _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
-        bool force = _forceNextRender;
+        bool force = _forceNextRender || _geometryDirty;
         _forceNextRender = false;
+        _geometryDirty = false;
 
         if (_rootBorder.ActualWidth < 2 || _rootBorder.ActualHeight < 2)
             return;
@@ -487,7 +485,7 @@ internal sealed class GlassController : IDisposable
         }
 
         // Limit the expensive CPU blur independently of GPU animation settings.
-        if (!force && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15) return;
+        if (_settings.RefreshFps != 0 && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15 && _glassImage.Source == _fallbackCapture.Bitmap) return;
         _lastCpuRenderMs = _lastRenderMs;
         if (_fallbackCapture.CaptureBehindWindow(_rootBorder, _settings.BlurRadius) && _fallbackCapture.Bitmap != null)
         {

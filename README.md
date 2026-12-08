@@ -57,7 +57,7 @@ Standard Flow Launcher `.xaml` themes can only toggle Windows DWM Acrylic/Mica b
 
 | Capability | Implementation |
 | :--- | :--- |
-| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` crops the needed region directly (with `BitBlt` upload fallback for unsupported/spanning outputs); cached blur and optical passes run only when needed. Rendering pauses when hidden. |
+| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` crops the needed region directly (with `BitBlt` upload fallback for unsupported/spanning outputs); DXGI dirty/move rectangles avoid refreshing unchanged regions, and cached blur/optical passes run only when needed. Rendering pauses when hidden. |
 | **Quartic Squircle + Snell Refraction** | Models the glass bezel as $f(x) = (1 - (1 - x)^4)^{1/4}$ and ray-traces BK7 crown glass ($n_d = 1.5168$) weighted by $(1 - \text{Fresnel})$ with padded capture bounds (`u_PaddingPx`) so rim refraction never clips. |
 | **BK7 Cauchy Edge Dispersion** | Applies Fraunhofer spectral ratios ($656\text{nm}$ Red, $588\text{nm}$ Green, $486\text{nm}$ Blue) strictly inside the curved bezel while keeping the interior razor-sharp. |
 | **Adaptive Luminance Compression** | Uses Control Center-calibrated tone compression ($0.58L + 34/255$) plus live backdrop sampling so white or dark typography remains legible over bright apps or dark wallpapers. |
