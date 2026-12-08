@@ -35,6 +35,7 @@ internal sealed class GlassController : IDisposable
     private IntPtr _lastOpticalMonitor;
     private bool _holdingTransition;
     private double _lastWorkerMs;
+    private TimeSpan? _lastCompositionTime;
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
     private long _captureGeneration, _snapshotChanges;
@@ -544,6 +545,7 @@ internal sealed class GlassController : IDisposable
         _backgroundTimer.Tick -= OnBackgroundTimer;
         _backgroundTimer.Tick += OnBackgroundTimer;
         _backgroundTimer.Start();
+        _lastCompositionTime = null;
         CompositionTarget.Rendering += OnCompositionRendering;
         _renderingHooked = true;
     }
@@ -559,8 +561,16 @@ internal sealed class GlassController : IDisposable
     private void OnBackgroundTimer(object? sender, EventArgs e)
     {
         if (_disposed || !_logicalVisible || _window?.IsVisible != true) return;
-        if ((_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds))
-            RenderFrameNow();
+        // The timer schedules capture independently, not another WPF present.
+        // CompositionTarget.Rendering is the sole periodic optical presenter.
+        if (!CanCapture && !_snapshotOpenPending && SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds) &&
+            _pixelWidth > 1 && _pixelHeight > 1 && _lastMonitor != IntPtr.Zero)
+        {
+            var region = new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight);
+            string reason = _snapshotRefreshPending ? _snapshotRefreshReason : "live auto-refresh";
+            _snapshotRefreshPending = false;
+            BeginSnapshotCapture(_lastMonitor, region, reason);
+        }
     }
 
     private void OnCompositionRendering(object? sender, EventArgs e)
@@ -576,7 +586,12 @@ internal sealed class GlassController : IDisposable
 
         // Optical FPS is independent of the slower background refresh schedule.
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
-        if (!RenderingPolicy.ShouldRender(fps, refreshDue || _forceNextRender || (_settings.RefreshFps == 0 && _geometryDirty), _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs)) return;
+        if (e is RenderingEventArgs rendering)
+        {
+            if (_lastCompositionTime == rendering.RenderingTime) return;
+            _lastCompositionTime = rendering.RenderingTime;
+        }
+        if (!RenderingPolicy.ShouldRender(fps, _settings.RefreshFps == 0 && (refreshDue || _forceNextRender || _geometryDirty), _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs)) return;
         RenderFrameNow();
     }
 
@@ -700,7 +715,8 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
-        ReassertTransparentSurface();
+        // Keep the existing tint until an optical frame is actually presented.
+        if (_glassImage.Source != null) ReassertTransparentSurface();
         if (_usingGpuPath)
         {
             float sweepPos = _settings.RefreshFps == 0 ? -10.0f : ComputeSweepPosition();
@@ -722,11 +738,14 @@ internal sealed class GlassController : IDisposable
                 _forceNextRender = true;
                 if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
                     SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
+                else SetBackend("Awaiting GPU presentation", "WPF surface busy; retaining current backdrop.");
+                UpdateFpsSample();
                 return;
             }
             if (gpuOk && _gpuRenderer.ImageSource.IsFrontBufferAvailable)
             {
                 _nativeFallback.Clear();
+                ReassertTransparentSurface();
                 _glassImage.Opacity = 1;
                 SetBackend("Direct3D 11 Liquid Glass", _gpuRenderer.CaptureBackend);
                 _lastOpticalMonitor = monitor; _lastOpticalMs = _lastRenderMs;
@@ -775,6 +794,7 @@ internal sealed class GlassController : IDisposable
         if (fallbackOk && _fallbackCapture.Bitmap != null)
         {
             _nativeFallback.Clear();
+            ReassertTransparentSurface();
             EnsureFallbackEffect();
             _glassImage.Opacity = _fallbackEffect != null ? 1 : 0.65;
             if (_fallbackEffect == null) _rootBorder.Background = new SolidColorBrush(GetTint());
@@ -1102,7 +1122,7 @@ internal sealed class GlassController : IDisposable
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
-             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}",
+             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}; consecutive: {_gpuRenderer.ConsecutivePresentationDeferrals}; lock wait ms: {_gpuRenderer.LastPresentationWaitMs:F1}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
             $"Capture worker: {(_snapshotCaptureInProgress ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",

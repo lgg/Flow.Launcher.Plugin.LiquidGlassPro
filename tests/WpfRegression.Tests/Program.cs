@@ -61,6 +61,25 @@ internal static class Program
         attempts = 0;
         try { ClipboardRetry.CopyAsync(() => { attempts++; throw new COMException("busy", busy); }, cts.Token, (_, _) => { cts.Cancel(); return Task.CompletedTask; }).GetAwaiter().GetResult(); throw new Exception("Expected cancellation"); }
         catch (OperationCanceledException) { Check(attempts == 1, "Closing report cancels clipboard retry"); }
-        Console.WriteLine("WPF layout and clipboard checks passed.");
+        int lockDepth = 0;
+        bool available = false;
+        bool TryPresent() { lockDepth++; return available && lockDepth == 1; }
+        void Unlock() { lockDepth--; }
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            using var failed = PresentationLock.TryAcquire(TryPresent, Unlock);
+            Check(!failed.Acquired, "Contended presentation skips drawing");
+        }
+        Check(lockDepth == 0, "Failed WPF TryLock attempts never leak lock depth");
+        available = true;
+        using (var recovered = PresentationLock.TryAcquire(TryPresent, Unlock))
+            Check(recovered.Acquired, "Presentation recovers after contention");
+        Check(lockDepth == 0, "Successful presentation releases lock");
+        var realImage = new System.Windows.Interop.D3DImage();
+        using (var real = PresentationLock.TryAcquire(realImage, 3))
+            Check(real.Acquired, "Real WPF D3DImage lease acquires");
+        using (var real = PresentationLock.TryAcquire(realImage, 3))
+            Check(real.Acquired, "Real WPF lease reacquires after release");
+        Console.WriteLine("WPF layout, presentation and clipboard checks passed.");
     }
 }

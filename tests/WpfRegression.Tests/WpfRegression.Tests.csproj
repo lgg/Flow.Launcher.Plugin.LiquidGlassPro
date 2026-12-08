@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Core/PresentationLock.cs" Link="PresentationLock.cs" />
     <Compile Include="../../Core/BackdropImage.cs" Link="BackdropImage.cs" />
     <Compile Include="../../Core/ZeroLayoutBackdropLayer.cs" Link="ZeroLayoutBackdropLayer.cs" />
     <Compile Include="../../Core/ClipboardRetry.cs" Link="ClipboardRetry.cs" />

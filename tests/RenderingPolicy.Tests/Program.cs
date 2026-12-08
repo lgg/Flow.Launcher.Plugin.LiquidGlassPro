@@ -107,4 +107,6 @@ Check(!RenderingPolicy.CanHoldTransition(false, true, 200), "Do not retain a fra
 Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a completed frame");
 Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
 Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
+Check(RenderingPolicy.PresentationWaitMs(0) == 3, "Presentation initially uses a bounded wait");
+Check(RenderingPolicy.PresentationWaitMs(3) == 8, "Repeated contention increases bounded wait");
 Console.WriteLine("Rendering policy checks passed.");

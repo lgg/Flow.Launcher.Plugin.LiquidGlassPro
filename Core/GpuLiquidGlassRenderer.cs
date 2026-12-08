@@ -89,6 +89,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
     internal void InvalidatePresentation() { _presentedSurface = IntPtr.Zero; _outputValid = false; }
     internal long PresentationDeferrals { get; private set; }
+    internal int ConsecutivePresentationDeferrals { get; private set; }
+    internal double LastPresentationWaitMs { get; private set; }
     private bool _lumaPending;
     private bool _lumaDirty;
     private bool _duplicationLost;
@@ -406,7 +408,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop ||
             capW != _lastCapW || capH != _lastCapH;
         EnsureCaptureTargets(capW, capH);
-        EnsureOutputTargets(winPxW, winPxH);
+        bool resizeOutput = _outputTex11 == null || _outW != winPxW || _outH != winPxH;
         if (geometryChanged || (force && snapshot == null) || !ReferenceEquals(_uploadedSnapshot, snapshot))
         {
             _hasCapture = false;
@@ -459,18 +461,29 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
         bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
-        bool opticalChanged = !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
+        bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
         if (!opticalChanged) return true;
 
         var d3dImg = _d3dImage ??= new D3DImage();
-        if (!d3dImg.TryLock(new System.Windows.Duration(TimeSpan.Zero)))
+        var wait = System.Diagnostics.Stopwatch.StartNew();
+        using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals));
+        LastPresentationWaitMs = wait.Elapsed.TotalMilliseconds;
+        if (!lease.Acquired)
         {
-            RenderDeferred = true; PresentationDeferrals++;
+            RenderDeferred = true; PresentationDeferrals++; ConsecutivePresentationDeferrals++;
             _blurValid &= !blurChanged; _outputValid = false;
             return _presentedSurface != IntPtr.Zero;
         }
-        try
+        ConsecutivePresentationDeferrals = 0;
         {
+            // Resize only under an acquired lease, so a failed lock cannot
+            // detach the visible surface before the replacement is ready.
+            EnsureOutputTargets(winPxW, winPxH);
+            if (!_hasCapture)
+            {
+                _outputValid = false;
+                return false;
+            }
             RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
                 dpiScale, bezelPx, sweepPos, settings, blurChanged);
             // Publish the new shared surface only after its first complete frame.
@@ -481,7 +494,6 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             }
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
-        finally { d3dImg.Unlock(); }
         _presentedFrames++;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
@@ -845,16 +857,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     {
         if (_outputTex11 != null && _outW == winW && _outH == winH) return;
 
+        // RenderFrame holds the presentation lease. Detach and replace within
+        // that same lease, never publish an intermediate empty back buffer.
         var d3dImg = _d3dImage ??= new D3DImage();
-        d3dImg.Lock();
-        try
-        {
-            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
-        }
-        finally
-        {
-            d3dImg.Unlock();
-        }
+        d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
 
         _sharedSurf9?.Dispose(); _sharedSurf9 = null;
         _sharedTex9?.Dispose(); _sharedTex9 = null;
@@ -922,6 +928,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _dev11).CheckError();
             _ctx11 = _dev11!.ImmediateContext;
+            _windowCaptureProtection = false;
             UpdateAdapterName();
             if (!CompileShaders()) throw new InvalidOperationException("GPU fallback shader compilation failed.");
             _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
@@ -980,6 +987,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     {
         _presentedSurface = IntPtr.Zero;
         _windowCaptureProtection = false; RenderDeferred = false;
+        ConsecutivePresentationDeferrals = 0;
         ReleaseGdiBuffers();
 
         if (_d3dImage != null && _d3dImage.CheckAccess())
