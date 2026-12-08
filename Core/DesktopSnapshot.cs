@@ -16,11 +16,15 @@ internal sealed class DesktopSnapshot
     internal double AgeSeconds => Stopwatch.GetElapsedTime(CapturedAt).TotalSeconds;
     internal string Trigger { get; }
     internal IntPtr SourceWindow { get; }
-    internal string Backend => SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" : "Windows Graphics Capture (background window)";
+    internal int SourceCount { get; }
+    internal bool IsPartial { get; }
+    internal string Backend => SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
+        $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false)
     {
         Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
+        SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
     }
 
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)
