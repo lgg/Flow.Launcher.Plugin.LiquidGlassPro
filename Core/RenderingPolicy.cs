@@ -38,8 +38,7 @@ internal static class RenderingPolicy
     internal const double SnapshotAutoIntervalMs = 1000.0 / 30;
     internal const int MaximumCaptureWindows = 4;
     internal static double BackgroundCaptureInterval(int fps, int failures) =>
-        failures > 0 ? Math.Min(500, SnapshotAutoIntervalMs * (1 << Math.Min(failures, 4))) :
-        1000.0 / Math.Clamp(fps, 1, 30);
+        Math.Max(1000.0 / Math.Clamp(fps, 1, 30), failures > 0 ? Math.Min(500, SnapshotAutoIntervalMs * (1 << Math.Min(failures, 4))) : 0);
 
     // Non-overlapping rectangles remaining after the front window claims its pixels.
     internal static IEnumerable<PixelRegion> Subtract(PixelRegion area, PixelRegion cover)

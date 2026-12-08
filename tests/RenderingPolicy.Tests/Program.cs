@@ -62,6 +62,7 @@ Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0,
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 15, 0, 34), "Background respects lower optical FPS");
 Check(RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 15, 0, 67), "15 FPS background allowed");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 34, 3), "Repeated capture failure backs off");
+Check(RenderingPolicy.BackgroundCaptureInterval(1, 1) == 1000, "Retry never exceeds low FPS limit");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, true, 2200, true, 60, 0, 2000), "Movement debounce takes priority over periodic refresh");
 Check(RenderingPolicy.CanAcceptCapture(5, 5, true, false), "Current worker result accepted");
 Check(!RenderingPolicy.CanAcceptCapture(5, 6, true, false), "Superseded worker result rejected");

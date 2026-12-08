@@ -17,7 +17,7 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-internal readonly record struct CaptureTarget(IntPtr Hwnd, PixelRegion Visible, PixelRegion Window, PixelRegion Client, bool Supported);
+internal readonly record struct CaptureTarget(IntPtr Hwnd, PixelRegion Visible, PixelRegion Window, PixelRegion Client, uint ProcessId, bool Supported);
 
 // All calls are serialized on the capture worker. Keep one D3D11 device for
 // all window sessions and read only their intersecting rectangles to CPU.
@@ -26,6 +26,9 @@ internal sealed class WindowGraphicsCapture
     private sealed class Source : IDisposable
     {
         internal readonly IntPtr Hwnd;
+        internal readonly uint ProcessId;
+        private int _closed;
+        internal bool IsClosed => Volatile.Read(ref _closed) != 0;
         internal readonly GraphicsCaptureItem Item;
         internal readonly Direct3D11CaptureFramePool Pool;
         internal readonly GraphicsCaptureSession Session;
@@ -34,10 +37,11 @@ internal sealed class WindowGraphicsCapture
         internal ID3D11Texture2D? Staging;
         internal PixelRegion CachedCrop, CachedFrameBounds;
         internal bool SoftwareReadback;
+        internal string ReadbackFailure = "";
         internal DesktopSnapshot? Cached;
-        internal Source(IntPtr hwnd, IDirect3DDevice device)
+        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device)
         {
-            Hwnd = hwnd; Item = CreateItem(hwnd); Size = Item.Size;
+            Hwnd = hwnd; ProcessId = processId; Item = CreateItem(hwnd); Size = Item.Size;
             if (!RenderingPolicy.IsFrameSizeValid(Size.Width, Size.Height))
                 throw new InvalidOperationException("Window capture exceeds memory budget.");
             Pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, Size);
@@ -51,18 +55,22 @@ internal sealed class WindowGraphicsCapture
                         try { Session.IsCursorCaptureEnabled = false; }
                         catch (Exception ex) when (ex.HResult == unchecked((int)0x80004002)) { }
                     }
-                    Session.StartCapture();
+                    Item.Closed += OnItemClosed;
+                    try { Session.StartCapture(); }
+                    catch { Item.Closed -= OnItemClosed; throw; }
                 }
                 catch { Session.Dispose(); throw; }
             }
             catch { Pool.Dispose(); throw; }
         }
+        private void OnItemClosed(GraphicsCaptureItem sender, object args) => Interlocked.Exchange(ref _closed, 1);
         internal void Invalidate()
         {
             Frame?.Dispose(); Frame = null; Cached = null; CachedCrop = default; CachedFrameBounds = default;
         }
         public void Dispose()
         {
+            Item.Closed -= OnItemClosed;
             Invalidate();
             Staging?.Dispose(); Staging = null;
             try { Session.Dispose(); } finally { Pool.Dispose(); }
@@ -103,7 +111,7 @@ internal sealed class WindowGraphicsCapture
                 if (Win32Interop.ClientToScreen(hwnd, ref origin))
                     client = new PixelRegion(origin.X, origin.Y, origin.X + clientRect.Right, origin.Y + clientRect.Bottom);
             }
-            result.Add(new CaptureTarget(hwnd, visible, window, client, process != ownProcess && !Win32Interop.IsLayered(hwnd)));
+            result.Add(new CaptureTarget(hwnd, visible, window, client, process, process != 0 && process != ownProcess && !Win32Interop.IsLayered(hwnd)));
             if (remaining.Count == 0 || remaining.Count > 64) break;
         }
         return result;
@@ -173,7 +181,11 @@ internal sealed class WindowGraphicsCapture
                 if (painted)
                 {
                     count++;
-                    if (_sources[entry.Target.Hwnd].SoftwareReadback) softwareCount++;
+                    if (_sources[entry.Target.Hwnd].SoftwareReadback)
+                    {
+                        softwareCount++;
+                        errors.Add($"Software readback: {_sources[entry.Target.Hwnd].ReadbackFailure}");
+                    }
                     if (first == IntPtr.Zero) first = entry.Target.Hwnd;
                 }
             }
@@ -198,9 +210,11 @@ internal sealed class WindowGraphicsCapture
 
     private DesktopSnapshot? Capture(CaptureTarget target, PixelRegion wanted, string reason, out string detail)
     {
+        if (_sources.TryGetValue(target.Hwnd, out var existing) && (existing.IsClosed || existing.ProcessId != target.ProcessId))
+            RemoveSource(target.Hwnd);
         if (!_sources.TryGetValue(target.Hwnd, out var source))
         {
-            source = new Source(target.Hwnd, _device!);
+            source = new Source(target.Hwnd, target.ProcessId, _device!);
             _sources.Add(target.Hwnd, source);
         }
         // At most the pool capacity is drained. Retain one newest frame, never
@@ -237,11 +251,12 @@ internal sealed class WindowGraphicsCapture
         if (!source.SoftwareReadback)
         {
             try { pixels = ReadGpuCrop(source, crop, bounds); }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Older WGC drivers may reject native surface interop. Retain
                 // the previously working projected SoftwareBitmap path.
                 source.SoftwareReadback = true;
+                source.ReadbackFailure = $"0x{ex.HResult:X8}: {ex.Message}";
                 source.Staging?.Dispose(); source.Staging = null;
                 pixels = ReadSoftwareCrop(source, crop, bounds);
             }

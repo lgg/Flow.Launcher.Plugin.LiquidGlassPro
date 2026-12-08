@@ -1032,7 +1032,7 @@ internal sealed class GlassController : IDisposable
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
-            $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
+            $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}",
              $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, 30) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",

@@ -47,7 +47,7 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 - Open over a maximized browser, scroll without moving Flow Launcher, and check that capture/changed counters advance. No temporary DWM cloak is allowed while visible. Windows may display its capture border.
 - Move and resize repeatedly; check rounded layer clipping and no pixels outside the root. Close and reopen while a worker is busy; session must stop and outdated frames must not be published.
-- Place across overlapping application windows; verify the visible parts compose in Z-order. Across unsupported regions or monitor boundaries, verify explicit partial/static fallback. Test protected/black frames and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
+- Place across overlapping application windows; verify the visible parts compose in Z-order. Across unsupported regions or monitor boundaries, verify explicit partial/static fallback. Test protected/black frames (preserve OS-redacted black content) and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
 
 - Verify a new D3DImage shared surface is attached only after its first completed GPU pass. Check repeated resizing at mixed DPI and ensure no extra rectangular area appears outside the rounded backdrop.
 
