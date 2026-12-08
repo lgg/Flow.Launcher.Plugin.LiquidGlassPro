@@ -108,6 +108,12 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 
 ---
 
+## Rendering diagnostics and Windows compatibility
+
+Run `lg diagnostics` to open a copyable report of the active backend, capture exclusion result and Win32 error, GPU adapter, monitor/DPI, front buffer, image source, preset and measured GPU output update rate. Run `lg retry` to reset the renderer. The native fallback is a best-effort material request, not proof of optical refraction.
+
+Windows 10 2004+ supports WDA_EXCLUDEFROMCAPTURE, but layered WPF windows can reject it. In that case the plugin briefly displays two tiny colored test markers and verifies that GDI SRCCOPY omits them while CAPTUREBLT includes them. Only a successful probe permits GDI-only optical rendering on that display (no DXGI). Otherwise Windows 10 uses a dynamically resolved legacy Acrylic/Blur accent request, falling back to a translucent WPF tint or opaque high-contrast safety tint. Windows 11 build 22621+ can request the documented system backdrop on non-layered windows. Legacy accent policy is not a supported public contract; its visual success depends on OS and drivers. No capture is attempted without an exclusion path.
+
 ## Multiple displays and performance
 
 The GPU renderer rebinds when the launcher moves to another monitor or Windows reports a display change. Capture uses physical desktop coordinates, including negative monitor origins. A region crossing multiple outputs, a rotated display, or an unsupported duplication adapter uses desktop-region BitBlt with GPU upload. If the GPU path is unavailable, the WPF fallback caps CPU capture at 15 FPS and reuses the blurred image for unchanged pixels. DisplayLink and mixed-DPI configurations should be verified on actual hardware.

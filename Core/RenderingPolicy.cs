@@ -11,6 +11,23 @@ internal readonly record struct PixelRegion(int Left, int Top, int Right, int Bo
 
 internal static class RenderingPolicy
 {
+    internal static bool CanCapture(bool affinityAccepted, bool layeredGdiVerified, bool insideVerifiedMonitor) =>
+        affinityAccepted || (layeredGdiVerified && insideVerifiedMonitor);
+
+    internal static bool SupportsCaptureExclusion(int build) => build >= 19041;
+    internal static bool SupportsSystemBackdrop(int build, bool layered) => build >= 22621 && !layered;
+    internal static bool SupportsLegacyAcrylic(int build) => build >= 17134;
+
+    internal static bool MatchesColor(uint color, uint expected, int tolerance = 8)
+    {
+        for (int shift = 0; shift < 24; shift += 8)
+            if (Math.Abs((int)((color >> shift) & 255) - (int)((expected >> shift) & 255)) > tolerance) return false;
+        return true;
+    }
+
+    internal static bool ProbeMarkerMatches(uint inclusive, uint exclusive, uint expected) =>
+        MatchesColor(inclusive, expected) && !MatchesColor(exclusive, expected);
+
     internal static PixelRegion ClipCapture(int x, int y, int width, int height, int padding, PixelRegion desktop) =>
         new(Math.Max(desktop.Left, x - padding), Math.Max(desktop.Top, y - padding),
             Math.Min(desktop.Right, x + width + padding), Math.Min(desktop.Bottom, y + height + padding));

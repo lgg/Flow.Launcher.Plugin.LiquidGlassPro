@@ -40,4 +40,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v2.1.1-beta.1 ./Flow.Launcher.Plugin.LiquidGlassPro.zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false --title "v2.1.1-beta.1 - Rendering and multi-monitor preview" --notes "Test build for local hardware validation before upstream contribution. Includes FPS throttling, cropped DXGI capture, dirty-region and blur caching, nonblocking luminance readback, CPU fallback optimization, Eco preset and multi-monitor recovery. 19 rendering policy checks run before packaging. Hardware validation on Windows and DisplayLink is still required. Plugin manifest version: 2.1.1."
+          gh release create v2.1.2-beta.1 ./Flow.Launcher.Plugin.LiquidGlassPro.zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false --title "v2.1.2-beta.1 - Windows 10 compatibility and diagnostics" --notes "Adds lg diagnostics and lg retry, verified layered-window GDI capture when display affinity fails, OS-aware legacy Acrylic/Blur and translucent WPF fallback, and compatibility regression checks. Native accent acceptance does not guarantee visible blur. Hardware verification on Windows 10 and DisplayLink is required. Plugin manifest version: 2.1.2."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

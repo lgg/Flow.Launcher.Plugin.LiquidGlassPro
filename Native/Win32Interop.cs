@@ -65,6 +65,72 @@ internal static class Win32Interop
         return BitBlt(destination, sx - x, sy - y, ex - sx, ey - sy, screenDc, sx, sy, SRCCOPY);
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct MONITORINFOEX
+    {
+        public int Size;
+        public RECT Monitor, Work;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string Device;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+
+    internal static bool TryGetMonitorInfo(IntPtr monitor, out MONITORINFOEX info)
+    {
+        info = new MONITORINFOEX { Size = Marshal.SizeOf<MONITORINFOEX>(), Device = string.Empty };
+        return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    private static extern int GetWindowLong(IntPtr hwnd, int index);
+
+    internal static bool IsLayered(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && (GetWindowLong(hwnd, -20) & 0x00080000) != 0;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int width, int height);
+
+    [DllImport("gdi32.dll")]
+    private static extern uint GetPixel(IntPtr hdc, int x, int y);
+
+    internal static bool TryReadDesktopPixel(int x, int y, bool includeLayered, out uint color)
+    {
+        color = uint.MaxValue;
+        IntPtr screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) return false;
+        IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+        try
+        {
+            dc = CreateCompatibleDC(screen);
+            if (dc == IntPtr.Zero) return false;
+            bitmap = CreateCompatibleBitmap(screen, 1, 1);
+            if (bitmap == IntPtr.Zero) return false;
+            previous = SelectObject(dc, bitmap);
+            if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return false;
+            if (!BitBlt(dc, 0, 0, 1, 1, screen, x, y, SRCCOPY | (includeLayered ? CAPTUREBLT : 0))) return false;
+            color = GetPixel(dc, 0, 0);
+            return color != uint.MaxValue;
+        }
+        finally
+        {
+            if (previous != IntPtr.Zero && previous != new IntPtr(-1)) SelectObject(dc, previous);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
@@ -102,6 +168,41 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetCursorPos(out POINT lpPoint);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccentPolicy { public int State, Flags; public uint GradientColor; public int AnimationId; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CompositionAttributeData { public int Attribute; public IntPtr Data; public nuint Size; }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool SetCompositionAttribute(IntPtr hwnd, ref CompositionAttributeData data);
+
+    // The exported function is documented, but WCA_ACCENT_POLICY and its accent
+    // values are not a supported public contract. Resolve dynamically and fail closed.
+    internal static unsafe bool TrySetAccent(IntPtr hwnd, int state, uint abgr)
+    {
+        if (hwnd == IntPtr.Zero || !NativeLibrary.TryLoad("user32.dll", out var library)) return false;
+        try
+        {
+            if (!NativeLibrary.TryGetExport(library, "SetWindowCompositionAttribute", out var address)) return false;
+            var call = Marshal.GetDelegateForFunctionPointer<SetCompositionAttribute>(address);
+            var policy = new AccentPolicy { State = state, Flags = state == 4 ? 2 : 0, GradientColor = abgr };
+            var data = new CompositionAttributeData { Attribute = 19, Data = (IntPtr)(&policy), Size = (nuint)sizeof(AccentPolicy) };
+            return call(hwnd, ref data);
+        }
+        finally { NativeLibrary.Free(library); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MARGINS { public int Left, Right, Top, Bottom; }
+
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
+
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
