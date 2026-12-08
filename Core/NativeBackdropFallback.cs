@@ -27,6 +27,11 @@ internal sealed class NativeBackdropFallback
         Mode = "WPF translucent tint";
         Detail = "Native material unavailable or not requested.";
         if (hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
+        if (Win32Interop.IsLayered(hwnd))
+        {
+            Detail = "Native Acrylic disabled on layered WPF windows to avoid rectangular spill.";
+            return;
+        }
 
         if (RenderingPolicy.SupportsSystemBackdrop(Environment.OSVersion.Version.Build, Win32Interop.IsLayered(hwnd)))
         {
@@ -47,7 +52,7 @@ internal sealed class NativeBackdropFallback
             if (frame == 0) { margins = default; Win32Interop.DwmExtendFrameIntoClientArea(hwnd, ref margins); }
         }
 
-        // Windows 10 compatibility (and layered Windows 11 windows): best-effort
+        // Windows 10 compatibility for non-layered windows: best-effort
         // accent policy, not the Windows 11-only DWMWA_SYSTEMBACKDROP_TYPE.
         if (RenderingPolicy.SupportsLegacyAcrylic(Environment.OSVersion.Version.Build) && Win32Interop.TrySetAccent(hwnd, 4, abgr))
         {

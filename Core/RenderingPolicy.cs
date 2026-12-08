@@ -41,6 +41,17 @@ internal static class RenderingPolicy
         bool automatic, int fps, double lastAttemptMs, double nowMs) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= SnapshotAutoIntervalMs);
 
+    internal static bool IsFrameSizeValid(int width, int height) => width > 0 && height > 0 && (long)width * height <= 16_000_000;
+
+    internal static PixelRegion? ResolveFrameBounds(int width, int height, params PixelRegion[] candidates)
+    {
+        if (!IsFrameSizeValid(width, height)) return null;
+        foreach (var candidate in candidates)
+            if (!candidate.IsEmpty && candidate.Right - candidate.Left == width && candidate.Bottom - candidate.Top == height)
+                return candidate;
+        return null;
+    }
+
     internal static bool IsCaptureRegionCovered(PixelRegion target, PixelRegion required) => target.Contains(required);
 
     internal static PixelRegion Intersect(PixelRegion a, PixelRegion b) =>

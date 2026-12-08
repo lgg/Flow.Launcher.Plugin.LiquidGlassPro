@@ -28,6 +28,9 @@ internal sealed class GlassController : IDisposable
     private LayeredCaptureProbe? _captureProbe;
     private readonly BackgroundCaptureService _backgroundCapture = new();
     private DesktopSnapshot? _desktopSnapshot;
+    private DesktopSnapshot? _openingSnapshot;
+    private DesktopSnapshot? _displayedSnapshot;
+    private int _consecutiveCaptureFailures;
     private long _captureGeneration, _snapshotChanges;
     private DispatcherTimer? _backgroundTimer;
     private DateTimeOffset? _lastSnapshotChangedUtc;
@@ -281,6 +284,9 @@ internal sealed class GlassController : IDisposable
                 if (_snapshotActive) _gpuRenderer.Reset();
                 _snapshotActive = false;
                 _desktopSnapshot = null;
+                _openingSnapshot = null;
+                _displayedSnapshot = null;
+                _consecutiveCaptureFailures = 0;
                 _preShowCapture = false;
                 _snapshotOpenPending = false;
                 _snapshotRefreshPending = false;
@@ -313,6 +319,9 @@ internal sealed class GlassController : IDisposable
         _captureGeneration++;
         _backgroundCapture.Stop();
         _desktopSnapshot = null;
+        _openingSnapshot = null;
+        _displayedSnapshot = null;
+        _consecutiveCaptureFailures = 0;
         _snapshotActive = false;
         _logicalVisible = false;
         _snapshotOpenPending = _preShowCapture = _snapshotRefreshPending = false;
@@ -443,7 +452,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             _gpuRenderer.Reset();
             _usingGpuPath = true;
-            _desktopSnapshot = null; _snapshotActive = false; _preShowCapture = false;
+            _desktopSnapshot = null; _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
             InvalidateProbe();
@@ -463,13 +472,13 @@ internal sealed class GlassController : IDisposable
     private void OnWindowGeometryChanged(object? sender, EventArgs e)
     {
         _geometryDirty = true;
-        RequestSnapshotRefresh("window size changed", RenderingPolicy.SnapshotMoveDebounceMs);
+        // The physical bounds are checked in RenderFrameNow; repeated WPF layout notifications are not capture requests.
     }
 
     private void OnWindowLocationChanged(object? sender, EventArgs e)
     {
         _geometryDirty = true;
-        RequestSnapshotRefresh("window moved", RenderingPolicy.SnapshotMoveDebounceMs);
+        // The physical bounds are checked in RenderFrameNow.
     }
 
     private void OnWpfVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -586,7 +595,9 @@ internal sealed class GlassController : IDisposable
         int pxW = Math.Max(2, (int)Math.Round(br.X - tl.X));
         int pxH = Math.Max(2, (int)Math.Round(br.Y - tl.Y));
         double dpiScale = pxW / Math.Max(1.0, _rootBorder.ActualWidth);
+        bool geometryChanged = screenX != _screenX || screenY != _screenY || pxW != _pixelWidth || pxH != _pixelHeight;
         _screenX = screenX; _screenY = screenY; _pixelWidth = pxW; _pixelHeight = pxH; _dpiScale = dpiScale;
+        if (geometryChanged && !_snapshotOpenPending) RequestSnapshotRefresh("physical window bounds changed", RenderingPolicy.SnapshotMoveDebounceMs);
 
         var monitor = Win32Interop.MonitorAt(screenX + pxW / 2, screenY + pxH / 2);
         if (monitor != _lastMonitor)
@@ -611,6 +622,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             _snapshotOpenPending = _snapshotRefreshPending = _preShowCapture = false;
             _desktopSnapshot = null;
+            _openingSnapshot = null;
         }
         else if (!SystemParameters.HighContrast)
         {
@@ -623,6 +635,7 @@ internal sealed class GlassController : IDisposable
                 _snapshotOpenPending = false;
                 _preShowCapture = false;
                 if (!fresh) _desktopSnapshot = null;
+                _openingSnapshot = fresh ? _desktopSnapshot : null;
                 // Even with a valid pre-show frame, start a window capture so scrolling
                 // can be reflected without ever hiding the visible launcher.
                 BeginSnapshotCapture(monitor, windowRegion, "open refresh");
@@ -636,6 +649,8 @@ internal sealed class GlassController : IDisposable
             }
             if (_desktopSnapshot is { } candidate && candidate.Bounds.Contains(windowRegion))
                 snapshot = candidate;
+            else if (_openingSnapshot is { } initial && initial.Bounds.Contains(windowRegion))
+                snapshot = initial;
 
             // Do not skip the live GDI probe just because a snapshot exists.
             if (!_snapshotCaptureInProgress && (_desktopSnapshot == null || _desktopSnapshot.SourceWindow == IntPtr.Zero)) TryStartProbe(monitor);
@@ -646,8 +661,10 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             _snapshotOpenPending = _snapshotRefreshPending = _preShowCapture = false;
             _desktopSnapshot = null;
+            _openingSnapshot = null;
         }
         _snapshotActive = snapshot != null;
+        _displayedSnapshot = snapshot;
         if (!CanCapture && snapshot == null)
         {
             ApplySafeBackdrop(_affinityDetail + " " + _probeDetail + " " + _snapshotDetail +
@@ -814,17 +831,20 @@ internal sealed class GlassController : IDisposable
             }
             _snapshotDetail = result.Detail;
             if (result.Snapshot != null)
+            {
+                _consecutiveCaptureFailures = 0;
                 PublishSnapshot(result.Snapshot, result.Unchanged);
+            }
             else
             {
-                // Never keep a screenshot from a previous app indefinitely.
-                // A fresh pre-show frame may remain for at most one polling interval.
-                if (_desktopSnapshot == null || _desktopSnapshot.SourceWindow != IntPtr.Zero ||
-                    _desktopSnapshot.AgeSeconds > 1.5 || !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0)
-                {
-                    _desktopSnapshot = null;
-                    _snapshotActive = false;
-                }
+                _consecutiveCaptureFailures++;
+                // Preserve the last valid optical source during a resize/retry.
+                // It is confined to this opening and checked against screen bounds.
+                // Explicit source changes invalidate window frames, not the pre-show frame.
+                if (result.Detail.Contains("No single opaque", StringComparison.Ordinal) ||
+                    result.Detail.Contains("Background window changed", StringComparison.Ordinal))
+                    _desktopSnapshot = _openingSnapshot;
+                else if (_desktopSnapshot == null || _consecutiveCaptureFailures >= 3) _desktopSnapshot = _openingSnapshot;
                 _forceNextRender = true;
             }
         }, DispatcherPriority.Render);
@@ -835,11 +855,15 @@ internal sealed class GlassController : IDisposable
 
     private void ApplySafeBackdrop(string reason)
     {
+        _displayedSnapshot = null;
+        _snapshotActive = false;
         if (_glassImage != null) { _glassImage.Source = null; _glassImage.Effect = null; _glassImage.Opacity = 1; }
         if (_rootBorder == null) return;
         var tint = SystemParameters.HighContrast ? SystemColors.WindowColor : GetTint();
         byte alpha = (byte)Math.Round(Math.Clamp(_settings.TintOpacity, 0.35, 0.85) * 255);
         _nativeFallback.Apply(_hwnd, tint, alpha);
+        if (_backdropLayer != null) _backdropLayer.Radius = Math.Clamp(_settings.CornerRadius, 4, 30);
+        _rootBorder.CornerRadius = new CornerRadius(Math.Clamp(_settings.CornerRadius, 4, 30));
         if (_window != null) _window.Background = Brushes.Transparent;
         bool translucent = _window?.AllowsTransparency == true || _nativeFallback.Mode != "WPF translucent tint";
         tint.A = SystemParameters.HighContrast || !translucent ? (byte)255 : alpha;
@@ -988,7 +1012,8 @@ internal sealed class GlassController : IDisposable
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
-            $"Static snapshot: {_snapshotActive && _desktopSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_desktopSnapshot?.Backend ?? "None"}; age: {_desktopSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
+            $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
+            $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
             $"Capture worker: {(_snapshotCaptureInProgress ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
