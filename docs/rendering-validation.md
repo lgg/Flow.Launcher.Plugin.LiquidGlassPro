@@ -49,3 +49,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Move within a display and between displays; after the movement settles, snapshot must be replaced with a fresh one. An unavailable or spanning capture must show safe fallback, never stale pixels from another monitor.
 - Use `lg refresh background` while visible, then enable `lg live` and scroll a background window. Check update rate, possible flicker, focus and input. Disable periodic refresh if it is distracting. With FPS 0, periodic refresh is suppressed.
 - Verify no temporary cloak for verified live capture; close during a refresh and ensure the launcher remains usable.
+
+## Worker regression
+
+- Drag repeatedly; diagnostic generation advances and only the latest accepted snapshot is used. Change monitor or close/reopen during a worker capture; late frames must be discarded.
+- Turn on `lg live`; on a static desktop, captures increase while changed frames stop increasing after the capture bounds stabilize. Scroll behind the launcher and check that changed frames increase.
+- Check the 350 ms cloak watchdog, shutdown/disable while capturing, and the absence of a persistent hidden window. This must be validated on the actual Windows 10 desktop; unit tests cover request acceptance, not DWM behavior.

@@ -60,4 +60,10 @@ Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 0, 0, 
 Check(RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 1000), "Experimental snapshot refresh at 1 Hz");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 999), "Periodic refresh rate limited");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, true, 2200, true, 60, 0, 2000), "Movement debounce takes priority over periodic refresh");
+Check(RenderingPolicy.CanAcceptCapture(5, 5, true, false), "Current worker result accepted");
+Check(!RenderingPolicy.CanAcceptCapture(5, 6, true, false), "Superseded worker result rejected");
+Check(!RenderingPolicy.CanAcceptCapture(5, 5, false, false), "Closed launcher rejects worker result");
+Check(!RenderingPolicy.CanAcceptCapture(5, 5, true, true), "Verified live path rejects snapshot result");
+Check(RenderingPolicy.Intersect(primary, new PixelRegion(-10, 10, 100, 100)) == new PixelRegion(0, 10, 100, 100), "Worker region clips to monitor");
+Check(RenderingPolicy.Intersect(primary, new PixelRegion(-100, 10, -10, 100)).IsEmpty, "Off-monitor worker region is empty");
 Console.WriteLine("Rendering policy checks passed.");

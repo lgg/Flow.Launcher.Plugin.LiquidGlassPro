@@ -374,7 +374,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             capW != _lastCapW || capH != _lastCapH;
         EnsureCaptureTargets(capW, capH);
         EnsureOutputTargets(winPxW, winPxH);
-        if (geometryChanged || force || !ReferenceEquals(_uploadedSnapshot, snapshot))
+        if (geometryChanged || (force && snapshot == null) || !ReferenceEquals(_uploadedSnapshot, snapshot))
         {
             _hasCapture = false;
             _hasCapturedOnce = false;
@@ -452,7 +452,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
         _hasCapture = true;
         _hasCapturedOnce = false;
-        CaptureBackend = "Hidden-window desktop snapshot (static)";
+        CaptureBackend = "Background snapshot (GPU optical rendering)";
         return true;
     }
 

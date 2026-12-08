@@ -118,6 +118,7 @@ public sealed class PluginSettings
                 ApplyPreset(GlassPreset.CrystalDark);
                 Preset = GlassPreset.Eco;
                 RefreshFps = 15;
+                ExperimentalSnapshotAutoRefresh = false;
                 MirrorSweep = MirrorSweepMode.Off;
                 SmoothOpenAnimation = false;
                 BlurRadius = 8.0;

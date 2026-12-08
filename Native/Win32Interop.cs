@@ -48,6 +48,12 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsWindowVisible(IntPtr hwnd);
 
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetThreadDpiAwarenessContext();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
     internal const int DWMWA_CLOAK = 13;
     internal const int DWMWA_CLOAKED = 14;
 

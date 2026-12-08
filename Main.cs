@@ -71,7 +71,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
         AddResult(results, term,
             title: $"Experimental background auto-refresh: {(_settings.ExperimentalSnapshotAutoRefresh ? "ON" : "OFF")}",
-            subtitle: "Refresh snapshot once per second when live capture is unavailable; may flicker",
+            subtitle: "Refresh on background worker once per second if live capture is unavailable; may flicker",
             keywords: "live automatic snapshot auto-refresh",
             score: 115,
             action: () =>

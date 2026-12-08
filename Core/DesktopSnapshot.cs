@@ -21,40 +21,13 @@ internal sealed class DesktopSnapshot
         Bounds = bounds; Pixels = pixels; Trigger = trigger;
     }
 
-    internal static DesktopSnapshot? TryCaptureWithCloak(IntPtr hwnd, IntPtr monitor, string trigger, out string detail)
-    {
-        if (Win32Interop.IsWindowCaptureHidden(hwnd)) return TryCapture(hwnd, monitor, trigger, out detail);
-        detail = "Cannot cloak an unknown HWND.";
-        if (hwnd == IntPtr.Zero) return null;
-        int hr = Win32Interop.SetWindowCloaked(hwnd, true);
-        if (hr < 0) { detail = $"DWM cloak failed: 0x{hr:X8}."; return null; }
-        DesktopSnapshot? snapshot = null;
-        try
-        {
-            // TryCapture verifies the cloak before and after the synchronized capture.
-            int sync = Win32Interop.DwmFlush();
-            if (sync < 0) detail = $"DWM cloak sync failed: 0x{sync:X8}.";
-            else snapshot = TryCapture(hwnd, monitor, trigger, out detail);
-        }
-        finally
-        {
-            int restore = Win32Interop.SetWindowCloaked(hwnd, false);
-            if (restore < 0) restore = Win32Interop.SetWindowCloaked(hwnd, false);
-            if (restore < 0)
-            {
-                detail += $" DWM uncloak failed: 0x{restore:X8}; reopen launcher to recover.";
-                snapshot = null;
-            }
-        }
-        return snapshot;
-    }
-
-    internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail)
+    internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)
     {
         detail = "Snapshot unavailable: HWND is neither hidden nor DWM-cloaked, or display is unknown.";
         if (hwnd == IntPtr.Zero || !Win32Interop.IsWindowCaptureHidden(hwnd) ||
             !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
-        var bounds = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        var bounds = requested.HasValue ? RenderingPolicy.Intersect(display, requested.Value) : display;
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
         // Bound memory use, including unusual virtual-monitor resolutions.
         if (width <= 0 || height <= 0 || (long)width * height > 34_000_000)
@@ -88,9 +61,13 @@ internal sealed class DesktopSnapshot
             if (!ok) ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top, Win32Interop.SRCCOPY);
             if (!ok || !Win32Interop.IsWindowCaptureHidden(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
 
-            Win32Interop.GdiFlush();
+            if (!Win32Interop.GdiFlush() || !Win32Interop.IsWindowCaptureHidden(hwnd))
+            { detail = "GDI sync failed or launcher became visible."; return null; }
             var pixels = new byte[checked(width * height * 4)];
             Marshal.Copy(bits, pixels, 0, pixels.Length);
+            // BitBlt does not define the alpha bytes of a 32-bit desktop DIB.
+            // Normalize them so identical RGB captures compare identically.
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
             detail = $"Captured {info.Device} ({width}x{height}) while hidden/cloaked; trigger: {trigger}.";
             return new DesktopSnapshot(bounds, pixels, trigger);
         }
