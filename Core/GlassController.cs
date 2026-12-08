@@ -480,7 +480,11 @@ internal sealed class GlassController : IDisposable
             _forceNextRender = true;
             HookRenderingLoop();
         }
-        else if (_window?.IsVisible != true) UnhookRenderingLoop();
+        else if (_window?.IsVisible != true)
+        {
+            UnhookRenderingLoop();
+            _backgroundCapture.Stop();
+        }
     }
 
     private void RequestSnapshotRefresh(string reason, double delayMs)
@@ -634,7 +638,7 @@ internal sealed class GlassController : IDisposable
                 snapshot = candidate;
 
             // Do not skip the live GDI probe just because a snapshot exists.
-            if (!_snapshotCaptureInProgress && _desktopSnapshot?.SourceWindow == IntPtr.Zero) TryStartProbe(monitor);
+            if (!_snapshotCaptureInProgress && (_desktopSnapshot == null || _desktopSnapshot.SourceWindow == IntPtr.Zero)) TryStartProbe(monitor);
         }
         else
         {
@@ -816,7 +820,7 @@ internal sealed class GlassController : IDisposable
                 // Never keep a screenshot from a previous app indefinitely.
                 // A fresh pre-show frame may remain for at most one polling interval.
                 if (_desktopSnapshot == null || _desktopSnapshot.SourceWindow != IntPtr.Zero ||
-                    _desktopSnapshot.AgeSeconds > 1.5)
+                    _desktopSnapshot.AgeSeconds > 1.5 || !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0)
                 {
                     _desktopSnapshot = null;
                     _snapshotActive = false;

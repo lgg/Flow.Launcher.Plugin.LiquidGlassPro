@@ -136,8 +136,4 @@ dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publis
 
 Released under the [MIT License](LICENSE).
 
-When live exclusion fails, a hidden-window snapshot may be captured before the launcher opens. The snapshot is kept only in memory and cropped to the correct display region. GPU optical effects can run on a static backdrop without sampling the visible launcher. The background will not reflect desktop movement until a new snapshot is captured; stale snapshots are rejected on opening. A spanning window or unavailable snapshot falls back to native material/tint.
-
-Diagnostics reports can also be saved as a text file. Clipboard contention is retried asynchronously; if it persists, use Save report instead.
-
 When desktop exclusion fails, the plugin uses Windows Graphics Capture for the first opaque application window fully covering the launcher. It samples independently of optical FPS (default 1 Hz), updates after moves/resizes and supports `lg refresh background` and `lg live`. It never temporarily cloaks a visible launcher for capture. Windows may show its standard capture border. Window capture is a compatibility path, not a reconstruction of multiple overlapping windows; unsupported, partially overlapping, protected or black frames fall back safely. A pre-show desktop snapshot can provide an initial frame. Captured pixels stay in memory only. Eco disables periodic background capture. The worker reuses a session while open, crops the needed region and discards superseded requests. The GPU optical pipeline is unchanged.

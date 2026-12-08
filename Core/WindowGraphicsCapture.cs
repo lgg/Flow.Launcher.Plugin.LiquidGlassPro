@@ -9,6 +9,7 @@ using Windows.Graphics.DirectX.Direct3D11;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using WinRT;
+using Vortice;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -84,7 +85,9 @@ internal sealed class WindowGraphicsCapture
                 else if (latest != null || _pixels != null) break;
                 else Thread.Sleep(15);
             } while (clock.ElapsedMilliseconds < RenderingPolicy.WindowCaptureFirstFrameTimeoutMs && latest == null);
-            // Drain the bounded frame pool and use its newest frame.
+            // Release old queued frames first; give a full pool one compositor
+            // tick to deliver its latest image after we free a slot.
+            if (latest != null && _pixels != null) Thread.Sleep(20);
             for (int i = 0; i < 3; i++)
             {
                 var next = _pool!.TryGetNextFrame();
@@ -150,7 +153,10 @@ internal sealed class WindowGraphicsCapture
         _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(_device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _size);
         _session = _pool.CreateCaptureSession(item);
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
-            _session.IsCursorCaptureEnabled = false;
+        {
+            try { _session.IsCursorCaptureEnabled = false; }
+            catch (Exception ex) when (ex.HResult == unchecked((int)0x80004002)) { }
+        }
         // The Windows capture indicator is intentionally left to the OS.
         _session.StartCapture();
         _target = hwnd;
@@ -203,7 +209,7 @@ internal sealed class WindowGraphicsCapture
         }
     }
 
-    [DllImport("combase.dll", CharSet = CharSet.Unicode)]
+    [DllImport("combase.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int WindowsCreateString(string source, uint length, out IntPtr hstring);
     [DllImport("combase.dll")]
     private static extern int WindowsDeleteString(IntPtr hstring);

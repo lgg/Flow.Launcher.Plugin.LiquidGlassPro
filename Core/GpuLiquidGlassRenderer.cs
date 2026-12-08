@@ -435,6 +435,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
                 dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            // Publish the new shared surface only after its first complete frame.
+            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9!.NativePointer, true);
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         finally { d3dImg.Unlock(); }
@@ -825,7 +827,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         });
         _outputRtv11 = _dev11.CreateRenderTargetView(_outputTex11);
         // A newly shared texture must never be exposed with undefined pixels.
-        _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0, 0, 0, 0));
+        _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
         _ctx11.Flush();
 
         using var dxgiRes = _outputTex11.QueryInterface<IDXGIResource>();
@@ -877,15 +879,6 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             return;
         }
 
-        d3dImg.Lock();
-        try
-        {
-            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
-        }
-        finally
-        {
-            d3dImg.Unlock();
-        }
     }
 
     private void EnsureGdiBuffers(int w, int h)

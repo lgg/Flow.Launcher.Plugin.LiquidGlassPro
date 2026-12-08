@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
@@ -27,10 +28,14 @@ internal sealed class BackgroundCaptureService
             lock (_gate)
             {
                 IntPtr oldContext = IntPtr.Zero;
+                bool initialized = false;
                 try
                 {
                     if (epoch != Volatile.Read(ref _epoch))
                         return new BackgroundCaptureResult(null, false, "Capture canceled.");
+                    int hr = Win32Interop.RoInitialize(1); // RO_INIT_MULTITHREADED
+                    Marshal.ThrowExceptionForHR(hr);
+                    initialized = true;
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
                     var snapshot = _capture.TryCapture(hwnd, required, region, reason, out string detail);
                     if (snapshot != null && previous != null && snapshot.SourceWindow == previous.SourceWindow &&
@@ -47,6 +52,7 @@ internal sealed class BackgroundCaptureService
                 {
                     if (!keepSession || epoch != Volatile.Read(ref _epoch)) _capture.Close();
                     if (oldContext != IntPtr.Zero) Win32Interop.SetThreadDpiAwarenessContext(oldContext);
+                    if (initialized) Win32Interop.RoUninitialize();
                     Volatile.Write(ref _busy, 0);
                 }
             }
@@ -61,8 +67,10 @@ internal sealed class BackgroundCaptureService
         {
             lock (_gate)
             {
-                if (epoch == Volatile.Read(ref _epoch) && Volatile.Read(ref _stopRequested) != 0)
-                    _capture.Close();
+                if (epoch != Volatile.Read(ref _epoch) || Volatile.Read(ref _stopRequested) == 0) return;
+                int hr = Win32Interop.RoInitialize(1);
+                try { _capture.Close(); }
+                finally { if (hr >= 0) Win32Interop.RoUninitialize(); }
             }
         });
     }

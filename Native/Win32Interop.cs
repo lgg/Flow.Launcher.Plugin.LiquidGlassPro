@@ -55,6 +55,12 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     internal static extern IntPtr GetThreadDpiAwarenessContext();
 
+    [DllImport("combase.dll")]
+    internal static extern int RoInitialize(uint initType);
+
+    [DllImport("combase.dll")]
+    internal static extern void RoUninitialize();
+
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
