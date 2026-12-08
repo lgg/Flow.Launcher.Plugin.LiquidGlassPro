@@ -43,15 +43,10 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - With a 700×131 DIP launcher and a tall source image, the backdrop layer must arrange at 700×131 DIP, not at the natural image height. Verify the root DIP and image layout in diagnostics at several result counts and DPI scales.
 - If the system clipboard is busy, Copy report should retry without blocking the UI or opening a modal error. Save report must work independently of the clipboard. Close during a retry and confirm the operation is canceled.
 
-## Snapshot lifecycle / refresh
+## No-cloak window capture (Windows 10)
 
-- On Windows 10 with failed WDA, open over image A, close, scroll to image B, reopen without restarting. The new background capture counter/UTC must advance and the displayed image must be B.
-- Move within a display and between displays; after the movement settles, snapshot must be replaced with a fresh one. An unavailable or spanning capture must show safe fallback, never stale pixels from another monitor.
-- Use `lg refresh background` while visible, then enable `lg live` and scroll a background window. Check update rate, possible flicker, focus and input. Disable periodic refresh if it is distracting. With FPS 0, periodic refresh is suppressed.
-- Verify no temporary cloak for verified live capture; close during a refresh and ensure the launcher remains usable.
+- Open over a maximized browser, scroll without moving Flow Launcher, and check that capture/changed counters advance. No temporary DWM cloak is allowed while visible. Windows may display its capture border.
+- Move and resize repeatedly; check rounded layer clipping and no pixels outside the root. Close and reopen while a worker is busy; session must stop and outdated frames must not be published.
+- Place across overlapping application windows or monitor boundaries; verify a safe fallback instead of a wrong single-window image. Test protected/black frames and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
 
-## Worker regression
-
-- Drag repeatedly; diagnostic generation advances and only the latest accepted snapshot is used. Change monitor or close/reopen during a worker capture; late frames must be discarded.
-- Turn on `lg live`; on a static desktop, captures increase while changed frames stop increasing after the capture bounds stabilize. Scroll behind the launcher and check that changed frames increase.
-- Check the 350 ms cloak watchdog, shutdown/disable while capturing, and the absence of a persistent hidden window. This must be validated on the actual Windows 10 desktop; unit tests cover request acceptance, not DWM behavior.
+- Verify a new D3DImage shared surface is attached only after its first completed GPU pass. Check repeated resizing at mixed DPI and ensure no extra rectangular area appears outside the rounded backdrop.

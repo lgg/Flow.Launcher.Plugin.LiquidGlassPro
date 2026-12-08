@@ -30,6 +30,7 @@ internal static class Program
         Check(host.DesiredSize.Height == 131, "Tall source cannot inflate launcher desired height");
         host.Arrange(new Rect(0, 0, 700, 131));
         Check(image.ActualWidth == 700 && image.ActualHeight == 131, "Backdrop fits the launcher exactly");
+        Check(layer.Clip is RectangleGeometry clip && clip.Rect == new Rect(0, 0, 700, 131) && clip.RadiusX == 20, "Backdrop is clipped to rounded window bounds");
         content.Height = 479;
         // The test uses a disconnected visual tree without a Window layout manager.
         // Explicitly remeasure the parent, as WPF does during a live layout pass.
@@ -38,6 +39,7 @@ internal static class Program
         host.Arrange(new Rect(0, 0, 700, 479));
         Check(host.DesiredSize.Height == 479, $"Host follows content height (actual desired {host.DesiredSize.Height})");
         Check(image.ActualHeight == 479, $"Backdrop tracks changing result count (actual {image.ActualHeight})");
+        Check(layer.Clip is RectangleGeometry resized && resized.Rect == new Rect(0, 0, 700, 479), "Rounded clip follows resize");
         image.Source = new DrawingImage(new GeometryDrawing(Brushes.Red, null,
             new RectangleGeometry(new Rect(0, 0, 3840, 2160))));
         host.Measure(new Size(700, double.PositiveInfinity));

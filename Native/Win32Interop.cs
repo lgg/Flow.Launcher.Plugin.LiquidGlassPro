@@ -55,6 +55,12 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     internal static extern IntPtr GetThreadDpiAwarenessContext();
 
+    [DllImport("combase.dll")]
+    internal static extern int RoInitialize(uint initType);
+
+    [DllImport("combase.dll")]
+    internal static extern void RoUninitialize();
+
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
@@ -73,6 +79,19 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    internal static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    internal static extern int DwmGetWindowBounds(IntPtr hwnd, int attr, out RECT rect, int size);
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct WINDOWPOS

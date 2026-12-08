@@ -70,15 +70,15 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             action: () => { _controller?.RefreshBackground(); return false; });
 
         AddResult(results, term,
-            title: $"Experimental background auto-refresh: {(_settings.ExperimentalSnapshotAutoRefresh ? "ON" : "OFF")}",
-            subtitle: "Refresh on background worker once per second if live capture is unavailable; may flicker",
+            title: $"Background auto-refresh: {(_settings.LiveWindowBackgroundRefresh ? "ON" : "OFF")}",
+            subtitle: "Sample the underlying app window once per second without hiding Flow Launcher",
             keywords: "live automatic snapshot auto-refresh",
             score: 115,
             action: () =>
             {
-                _settings.ExperimentalSnapshotAutoRefresh = !_settings.ExperimentalSnapshotAutoRefresh;
+                _settings.LiveWindowBackgroundRefresh = !_settings.LiveWindowBackgroundRefresh;
                 ApplySettings(syncTheme: false);
-                if (_settings.ExperimentalSnapshotAutoRefresh) _controller?.RefreshBackground();
+                if (_settings.LiveWindowBackgroundRefresh) _controller?.RefreshBackground();
                 return false;
             });
 
