@@ -47,7 +47,7 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 - Open over a maximized browser, scroll without moving Flow Launcher, and check that capture/changed counters advance. No temporary DWM cloak is allowed while visible. Windows may display its capture border.
 - Move and resize repeatedly; check rounded layer clipping and no pixels outside the root. Close and reopen while a worker is busy; session must stop and outdated frames must not be published.
-- Place across overlapping application windows or monitor boundaries; verify a safe fallback instead of a wrong single-window image. Test protected/black frames and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
+- Place across overlapping application windows; verify the visible parts compose in Z-order. Across unsupported regions or monitor boundaries, verify explicit partial/static fallback. Test protected/black frames (preserve OS-redacted black content) and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
 
 - Verify a new D3DImage shared surface is attached only after its first completed GPU pass. Check repeated resizing at mixed DPI and ensure no extra rectangular area appears outside the rounded backdrop.
 
@@ -56,3 +56,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Test a maximized browser on a monitor at (3840,-3) with a 1920x1080 visible area and a larger invisible outer border. WGC ContentSize changes must recreate the existing pool, not restart the session from the old size. Verify diagnostics report the actual content dimensions.
 - Force WGC failure after a successful pre-show snapshot: optical rendering should remain on the same display with explicit static source diagnostics. On unsupported geometry with no valid snapshot, only a rounded WPF tint should remain on layered HWNDs (no native Acrylic rectangle).
 - Repeated identical layout events must not continually increment the capture generation or prevent a new frame from being accepted.
+
+## Multi-window real-time capture
+
+- Place the launcher across two adjacent browsers or overlapping Explorer/browser windows. Verify both visible parts, Z-order and no pixels from hidden parts of the back window. Diagnostics should report two source windows and full live coverage.
+- Scroll continuously with the launcher stationary; compare accepted/s, changed/s and optical GPU FPS. Target background rate is 30 FPS, not a guaranteed measured rate. Test 15 FPS and Eco, window resize, source replacement, and close/reopen.
+- Verify only cropped regions are copied from WGC GPU surfaces, frame pools and staging resources are reused, and capture indicators disappear when the launcher closes. Test the neutral/pre-show partial path on the desktop and unsupported layered windows.

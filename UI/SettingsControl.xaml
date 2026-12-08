@@ -151,8 +151,8 @@
                         Content="Smooth open animation on Alt+Space"
                         Unchecked="OnSettingChanged" />
                     <CheckBox x:Name="SnapshotAutoRefreshCheck" Margin="0,6,0,0"
-                        Content="Live background window refresh (1 Hz)"
-                        ToolTip="Capture an underlying application window without hiding the launcher. Windows may show a capture indicator."
+                        Content="Live background window refresh (up to 30 FPS)"
+                        ToolTip="Compose up to four underlying opaque application windows without hiding the launcher. Background capture is capped by optical FPS and 30 FPS. Windows may show capture indicators."
                         Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
                 </StackPanel>
             </Border>

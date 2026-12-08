@@ -17,7 +17,7 @@ internal sealed class BackgroundCaptureService
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
-        PixelRegion region, string reason, DesktopSnapshot? previous, bool keepSession)
+        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession)
     {
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return null;
         Volatile.Write(ref _stopRequested, 0);
@@ -37,9 +37,10 @@ internal sealed class BackgroundCaptureService
                     Marshal.ThrowExceptionForHR(hr);
                     initialized = true;
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
-                    var snapshot = _capture.TryCapture(hwnd, required, region, reason, out string detail);
+                    var snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, out string detail);
                     if (snapshot != null && previous != null && snapshot.SourceWindow == previous.SourceWindow &&
-                        snapshot.Bounds == previous.Bounds && snapshot.Pixels.AsSpan().SequenceEqual(previous.Pixels))
+                        snapshot.Bounds == previous.Bounds && snapshot.SourceCount == previous.SourceCount && snapshot.IsPartial == previous.IsPartial &&
+                        snapshot.Pixels.AsSpan().SequenceEqual(previous.Pixels))
                         return new BackgroundCaptureResult(snapshot, true, detail + " Pixels unchanged.");
                     return new BackgroundCaptureResult(snapshot, false, detail);
                 }
