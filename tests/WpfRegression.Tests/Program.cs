@@ -1,0 +1,60 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+internal static class Program
+{
+    private static void Check(bool ok, string description)
+    {
+        if (!ok) throw new Exception("FAIL: " + description);
+        Console.WriteLine("PASS: " + description);
+    }
+
+    [STAThread]
+    private static void Main()
+    {
+        var source = new DrawingImage(new GeometryDrawing(Brushes.Blue, null,
+            new RectangleGeometry(new Rect(0, 0, 700, 2145))));
+        var image = new BackdropImage { Source = source };
+        var layer = new ZeroLayoutBackdropLayer { Child = image, ClipToBounds = true };
+        var host = new Grid();
+        host.Children.Add(layer);
+        var content = new Border { Width = 700, Height = 131 };
+        host.Children.Add(content);
+        host.Measure(new Size(700, double.PositiveInfinity));
+        Check(host.DesiredSize.Height == 131, "Tall source cannot inflate launcher desired height");
+        host.Arrange(new Rect(0, 0, 700, 131));
+        Check(image.ActualWidth == 700 && image.ActualHeight == 131, "Backdrop fits the launcher exactly");
+        content.Height = 479;
+        host.Measure(new Size(700, double.PositiveInfinity));
+        host.Arrange(new Rect(0, 0, 700, 479));
+        Check(image.ActualHeight == 479 && host.DesiredSize.Height == 479, "Backdrop tracks changing result count");
+        image.Source = new DrawingImage(new GeometryDrawing(Brushes.Red, null,
+            new RectangleGeometry(new Rect(0, 0, 3840, 2160))));
+        host.Measure(new Size(700, double.PositiveInfinity));
+        host.Arrange(new Rect(0, 0, 700, 479));
+        Check(image.ActualHeight == 479 && host.DesiredSize.Height == 479, "Source replacement does not change layout");
+
+        const int busy = unchecked((int)0x800401D0);
+        int attempts = 0, waits = 0;
+        Task Wait(int _, CancellationToken token) { waits++; token.ThrowIfCancellationRequested(); return Task.CompletedTask; }
+        ClipboardRetry.CopyAsync(() => { if (++attempts < 3) throw new COMException("busy", busy); }, CancellationToken.None, Wait).GetAwaiter().GetResult();
+        Check(attempts == 3 && waits == 2, "Transient clipboard contention retries");
+        attempts = 0;
+        try { ClipboardRetry.CopyAsync(() => { attempts++; throw new COMException("busy", busy); }, CancellationToken.None, Wait).GetAwaiter().GetResult(); throw new Exception("Expected error"); }
+        catch (COMException ex) when (ex.HResult == busy) { Check(attempts == 8, "Persistent contention bounded to eight attempts"); }
+        attempts = 0;
+        try { ClipboardRetry.CopyAsync(() => { attempts++; throw new COMException("other error", unchecked((int)0x80004005)); }, CancellationToken.None, Wait).GetAwaiter().GetResult(); throw new Exception("Expected error"); }
+        catch (COMException) { Check(attempts == 1, "Unrelated clipboard errors are not retried"); }
+        using var cts = new CancellationTokenSource();
+        attempts = 0;
+        try { ClipboardRetry.CopyAsync(() => { attempts++; throw new COMException("busy", busy); }, cts.Token, (_, _) => { cts.Cancel(); return Task.CompletedTask; }).GetAwaiter().GetResult(); throw new Exception("Expected cancellation"); }
+        catch (OperationCanceledException) { Check(attempts == 1, "Closing report cancels clipboard retry"); }
+        Console.WriteLine("WPF layout and clipboard checks passed.");
+    }
+}

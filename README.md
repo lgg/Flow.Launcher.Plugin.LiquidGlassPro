@@ -137,3 +137,5 @@ dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publis
 Released under the [MIT License](LICENSE).
 
 When live exclusion fails, a hidden-window snapshot may be captured before the launcher opens (or immediately after it hides). The snapshot is kept only in memory and cropped to the correct display region. GPU optical effects can run on a static backdrop without sampling the visible launcher. The background will not reflect desktop movement until a new snapshot is captured; stale snapshots are rejected on opening. A spanning window or unavailable snapshot falls back to native material/tint.
+
+Diagnostics reports can also be saved as a text file. Clipboard contention is retried asynchronously; if it persists, use Save report instead.

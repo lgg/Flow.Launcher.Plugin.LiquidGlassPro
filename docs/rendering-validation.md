@@ -37,3 +37,8 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - On Windows 10 with failed WDA, open over a patterned desktop. Verify `Static snapshot: True` and `capture: Hidden-window desktop snapshot (static)` or inspect the diagnostic reason if unavailable.
 - Move between monitors and reopen after a long pause; verify no image from the wrong display or stale snapshot is used. Change presets while open and confirm optical settings apply to the static background.
 - Run diagnostics with dark and light presets, check text contrast, copy/close buttons and native title bar; also verify Windows high contrast.
+
+## Backdrop layout and clipboard regression
+
+- With a 700×131 DIP launcher and a tall source image, the backdrop layer must arrange at 700×131 DIP, not at the natural image height. Verify the root DIP and image layout in diagnostics at several result counts and DPI scales.
+- If the system clipboard is busy, Copy report should retry without blocking the UI or opening a modal error. Save report must work independently of the clipboard. Close during a retry and confirm the operation is canceled.
