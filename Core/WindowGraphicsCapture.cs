@@ -28,6 +28,7 @@ internal sealed class WindowGraphicsCapture
     private GraphicsCaptureSession? _session;
     private SizeInt32 _size;
     private SizeInt32 _pixelSize;
+    private SizeInt32 _initialSize;
     private byte[]? _pixels;
 
     private readonly record struct Target(IntPtr Hwnd, PixelRegion Visible, PixelRegion Window, PixelRegion Client);
@@ -154,7 +155,7 @@ internal sealed class WindowGraphicsCapture
             var resolved = RenderingPolicy.ResolveFrameBounds(_pixelSize.Width, _pixelSize.Height, target.Visible, target.Window, target.Client);
             if (resolved is not { } frameBounds)
             {
-                detail = $"WGC geometry mismatch: content {_pixelSize.Width}x{_pixelSize.Height}; visible {target.Visible}; window {target.Window}; client {target.Client}.";
+                detail = $"WGC geometry mismatch: initial {_initialSize.Width}x{_initialSize.Height}; content {_pixelSize.Width}x{_pixelSize.Height}; visible {target.Visible}; window {target.Window}; client {target.Client}.";
                 return null;
             }
             var crop = RenderingPolicy.Intersect(RenderingPolicy.Intersect(frameBounds, target.Visible), wanted);
@@ -184,6 +185,7 @@ internal sealed class WindowGraphicsCapture
     {
         var item = CreateItem(hwnd);
         _size = item.Size;
+        _initialSize = _size;
         if (_size.Width <= 0 || _size.Height <= 0 || (long)_size.Width * _size.Height > 16_000_000)
             throw new InvalidOperationException("Background window exceeds capture memory budget.");
         _device = CreateDevice();
@@ -202,7 +204,7 @@ internal sealed class WindowGraphicsCapture
     internal void Close()
     {
         var session = _session; var pool = _pool; var device = _device;
-        _session = null; _pool = null; _device = null; _target = IntPtr.Zero; _pixels = null; _size = default; _pixelSize = default;
+        _session = null; _pool = null; _device = null; _target = IntPtr.Zero; _pixels = null; _size = default; _pixelSize = default; _initialSize = default;
         try { session?.Dispose(); } catch { }
         try { pool?.Dispose(); } catch { }
         try { (device as IDisposable)?.Dispose(); } catch { }

@@ -50,3 +50,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Place across overlapping application windows or monitor boundaries; verify a safe fallback instead of a wrong single-window image. Test protected/black frames and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.
 
 - Verify a new D3DImage shared surface is attached only after its first completed GPU pass. Check repeated resizing at mixed DPI and ensure no extra rectangular area appears outside the rounded backdrop.
+
+## WGC size recovery and layered fallback
+
+- Test a maximized browser on a monitor at (3840,-3) with a 1920x1080 visible area and a larger invisible outer border. WGC ContentSize changes must recreate the existing pool, not restart the session from the old size. Verify diagnostics report the actual content dimensions.
+- Force WGC failure after a successful pre-show snapshot: optical rendering should remain on the same display with explicit static source diagnostics. On unsupported geometry with no valid snapshot, only a rounded WPF tint should remain on layered HWNDs (no native Acrylic rectangle).
+- Repeated identical layout events must not continually increment the capture generation or prevent a new frame from being accepted.
