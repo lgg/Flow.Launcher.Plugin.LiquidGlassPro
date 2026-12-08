@@ -15,10 +15,12 @@ internal sealed class DesktopSnapshot
     internal long CapturedAt { get; } = Stopwatch.GetTimestamp();
     internal double AgeSeconds => Stopwatch.GetElapsedTime(CapturedAt).TotalSeconds;
     internal string Trigger { get; }
+    internal IntPtr SourceWindow { get; }
+    internal string Backend => SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" : "Windows Graphics Capture (background window)";
 
-    private DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default)
     {
-        Bounds = bounds; Pixels = pixels; Trigger = trigger;
+        Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
     }
 
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)

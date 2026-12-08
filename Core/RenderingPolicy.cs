@@ -34,12 +34,14 @@ internal static class RenderingPolicy
     internal const double PreShowMaxAgeSeconds = 0.75;
     internal const double SnapshotMoveDebounceMs = 120;
     internal const int SnapshotPaddingPx = 128;
-    internal const int SnapshotCloakTimeoutMs = 350;
+    internal const int WindowCaptureFirstFrameTimeoutMs = 500;
     internal const double SnapshotAutoIntervalMs = 1000;
 
     internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
         bool automatic, int fps, double lastAttemptMs, double nowMs) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= SnapshotAutoIntervalMs);
+
+    internal static bool IsCaptureRegionCovered(PixelRegion target, PixelRegion required) => target.Contains(required);
 
     internal static PixelRegion Intersect(PixelRegion a, PixelRegion b) =>
         new(Math.Max(a.Left, b.Left), Math.Max(a.Top, b.Top), Math.Min(a.Right, b.Right), Math.Min(a.Bottom, b.Bottom));

@@ -55,3 +55,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Drag repeatedly; diagnostic generation advances and only the latest accepted snapshot is used. Change monitor or close/reopen during a worker capture; late frames must be discarded.
 - Turn on `lg live`; on a static desktop, captures increase while changed frames stop increasing after the capture bounds stabilize. Scroll behind the launcher and check that changed frames increase.
 - Check the 350 ms cloak watchdog, shutdown/disable while capturing, and the absence of a persistent hidden window. This must be validated on the actual Windows 10 desktop; unit tests cover request acceptance, not DWM behavior.
+
+## No-cloak window capture (Windows 10)
+
+- Open over a maximized browser, scroll without moving Flow Launcher, and check that capture/changed counters advance. No temporary DWM cloak is allowed while visible. Windows may display its capture border.
+- Move and resize repeatedly; check rounded layer clipping and no pixels outside the root. Close and reopen while a worker is busy; session must stop and outdated frames must not be published.
+- Place across overlapping application windows or monitor boundaries; verify a safe fallback instead of a wrong single-window image. Test protected/black frames and capture unavailable. Disable `lg live` and verify the session stops, then use manual refresh.

@@ -452,7 +452,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
         _hasCapture = true;
         _hasCapturedOnce = false;
-        CaptureBackend = "Background snapshot (GPU optical rendering)";
+        CaptureBackend = snapshot.Backend;
         return true;
     }
 
@@ -824,6 +824,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             MiscFlags = ResourceOptionFlags.Shared
         });
         _outputRtv11 = _dev11.CreateRenderTargetView(_outputTex11);
+        // A newly shared texture must never be exposed with undefined pixels.
+        _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0, 0, 0, 0));
+        _ctx11.Flush();
 
         using var dxgiRes = _outputTex11.QueryInterface<IDXGIResource>();
         IntPtr sharedHandle = dxgiRes.SharedHandle;

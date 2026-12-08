@@ -66,4 +66,6 @@ Check(!RenderingPolicy.CanAcceptCapture(5, 5, false, false), "Closed launcher re
 Check(!RenderingPolicy.CanAcceptCapture(5, 5, true, true), "Verified live path rejects snapshot result");
 Check(RenderingPolicy.Intersect(primary, new PixelRegion(-10, 10, 100, 100)) == new PixelRegion(0, 10, 100, 100), "Worker region clips to monitor");
 Check(RenderingPolicy.Intersect(primary, new PixelRegion(-100, 10, -10, 100)).IsEmpty, "Off-monitor worker region is empty");
+Check(RenderingPolicy.IsCaptureRegionCovered(primary, new PixelRegion(10, 10, 100, 100)), "Single opaque window covers launcher");
+Check(!RenderingPolicy.IsCaptureRegionCovered(primary, new PixelRegion(-10, 10, 100, 100)), "Partial window overlap is not accepted as a backdrop");
 Console.WriteLine("Rendering policy checks passed.");
