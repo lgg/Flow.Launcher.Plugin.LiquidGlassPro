@@ -82,3 +82,5 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Close or disable the launcher during either probe phase and verify the marker is removed and the attribute restored. Toggle `lg dda` off to return to WGC; `lg retry` retries. Check movement, resizing and monitor changes while a capture worker is busy. No physical hardware result is assumed from CI.
 
 - With a bright moving test page, verify the underlying pattern actually moves through the glass. If the output is black or incorrect, disable the experiment with `lg dda`. Repeat over a dark page to ensure a genuine dark background does not cause a false rejection.
+
+- Retry over a bright moving test page with the launcher stationary. Confirm the probe ignores initial black frames until both positive controls appear, skips pointer-only frames and reports sample counts. Verify a missing positive control still preserves WGC; the isolated diagnostic device should not map the renderer's context.

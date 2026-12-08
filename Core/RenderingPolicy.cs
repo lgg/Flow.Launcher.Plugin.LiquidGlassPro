@@ -51,6 +51,13 @@ internal static class RenderingPolicy
     internal static bool DdaMarkerExcluded(uint baseline, uint excluded, uint expected) =>
         MatchesColor(baseline, expected) && !MatchesColor(excluded, expected);
 
+    internal static bool DdaProbeSampleMatches(uint a, uint b, uint expectedA, uint expectedB, bool exclusionPhase) =>
+        exclusionPhase ? !MatchesColor(a, expectedA) && !MatchesColor(b, expectedB) :
+            MatchesColor(a, expectedA) && MatchesColor(b, expectedB);
+
+    internal const int DdaProbeMaxFrames = 12;
+    internal const int DdaProbeTimeoutMs = 1200;
+
     internal static bool SupportsSystemBackdrop(int build, bool layered) => build >= 22621 && !layered;
     internal static bool SupportsLegacyAcrylic(int build) => build >= 17134;
 

@@ -1,5 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Diagnostics;
+using Vortice.Direct3D;
 using Vortice;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -162,40 +164,60 @@ internal sealed class DdaDesktopCapture
         _hasFrame = false; _bounds = default;
     }
 
-    // One small synchronous readback for the diagnostic, never part of the
-    // normal per-frame path. A fresh duplication session is opened per phase.
-    internal static (uint A, uint B) ReadMarkerPair(ID3D11Device device, int ax, int ay, int bx, int by)
+    // The diagnostic uses a separate device on the same adapter. Its staging
+    // readback never maps the renderer's immediate context.
+    internal static (uint A, uint B, int Samples, bool Matched) ReadMarkerPair(
+        ID3D11Device renderer, int ax, int ay, int bx, int by, uint expectedA, uint expectedB, bool exclusionPhase)
     {
+        using var dxgi = renderer.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgi.GetAdapter();
+        D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+            new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out var native).CheckError();
+        using var device = native!;
         var required = new PixelRegion(Math.Min(ax, bx), Math.Min(ay, by), Math.Max(ax, bx) + 1, Math.Max(ay, by) + 1);
         using var duplication = OpenOutput(device, required, out var bounds);
         using var context = device.ImmediateContext;
-        var res = duplication.AcquireNextFrame(350, out _, out var resource);
-        if (!res.Success) throw new InvalidOperationException($"DXGI probe acquire failed: {res}");
-        try
+        using var staging = device.CreateTexture2D(new Texture2DDescription
         {
-            if (resource == null) throw new InvalidOperationException("DXGI probe returned no desktop resource.");
-            using var frame = resource.QueryInterface<ID3D11Texture2D>();
-            if (frame.Description.Width != (uint)(bounds.Right - bounds.Left) || frame.Description.Height != (uint)(bounds.Bottom - bounds.Top))
-                throw new InvalidOperationException("DXGI probe output geometry mismatch.");
-            using var staging = device.CreateTexture2D(new Texture2DDescription
-            {
-                Width = 2, Height = 1, MipLevels = 1, ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
-            });
-            int x = ax - bounds.Left, y = ay - bounds.Top;
-            context.CopySubresourceRegion(staging, 0, 0, 0, 0, frame, 0, new Box(x, y, 0, x + 1, y + 1, 1));
-            x = bx - bounds.Left; y = by - bounds.Top;
-            context.CopySubresourceRegion(staging, 0, 1, 0, 0, frame, 0, new Box(x, y, 0, x + 1, y + 1, 1));
-            var map = context.Map(staging, 0, MapMode.Read);
+            Width = 2, Height = 1, MipLevels = 1, ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
+        });
+        var clock = Stopwatch.StartNew();
+        int samples = 0;
+        uint a = 0, b = 0;
+        while (samples < RenderingPolicy.DdaProbeMaxFrames && clock.ElapsedMilliseconds < RenderingPolicy.DdaProbeTimeoutMs)
+        {
+            var res = duplication.AcquireNextFrame(80, out var info, out var resource);
+            if (res == Vortice.DXGI.ResultCode.WaitTimeout) { resource?.Dispose(); continue; }
+            if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI probe acquire failed: {res}"); }
             try
             {
-                uint Read(int offset) => (uint)(Marshal.ReadByte(map.DataPointer, offset + 2) |
-                    Marshal.ReadByte(map.DataPointer, offset + 1) << 8 | Marshal.ReadByte(map.DataPointer, offset) << 16);
-                return (Read(0), Read(4));
+                if (resource == null) throw new InvalidOperationException("DXGI probe returned no desktop resource.");
+                if (info.LastPresentTime == 0) continue; // pointer-only update
+                using var frame = resource.QueryInterface<ID3D11Texture2D>();
+                if (frame.Description.Width != (uint)(bounds.Right - bounds.Left) ||
+                    frame.Description.Height != (uint)(bounds.Bottom - bounds.Top) ||
+                    frame.Description.Format != Format.B8G8R8A8_UNorm)
+                    throw new InvalidOperationException("DXGI probe output geometry or format mismatch.");
+                int x = ax - bounds.Left, y = ay - bounds.Top;
+                context.CopySubresourceRegion(staging, 0, 0, 0, 0, frame, 0, new Box(x, y, 0, x + 1, y + 1, 1));
+                x = bx - bounds.Left; y = by - bounds.Top;
+                context.CopySubresourceRegion(staging, 0, 1, 0, 0, frame, 0, new Box(x, y, 0, x + 1, y + 1, 1));
+                var map = context.Map(staging, 0, MapMode.Read);
+                try
+                {
+                    uint Read(int offset) => (uint)(Marshal.ReadByte(map.DataPointer, offset + 2) |
+                        Marshal.ReadByte(map.DataPointer, offset + 1) << 8 | Marshal.ReadByte(map.DataPointer, offset) << 16);
+                    a = Read(0); b = Read(4);
+                }
+                finally { context.Unmap(staging, 0); }
+                samples++;
+                if (RenderingPolicy.DdaProbeSampleMatches(a, b, expectedA, expectedB, exclusionPhase))
+                    return (a, b, samples, true);
             }
-            finally { context.Unmap(staging, 0); }
+            finally { resource?.Dispose(); duplication.ReleaseFrame().CheckError(); }
         }
-        finally { resource?.Dispose(); duplication.ReleaseFrame().CheckError(); }
+        return (a, b, samples, false);
     }
 }
