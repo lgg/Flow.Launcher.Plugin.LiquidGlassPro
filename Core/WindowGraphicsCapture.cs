@@ -140,10 +140,10 @@ internal sealed class WindowGraphicsCapture
                 using var reader = DataReader.FromBuffer(buffer);
                 var raw = new byte[checked(surfaceStride * bitmap.PixelHeight)];
                 reader.ReadBytes(raw);
-                int stride = checked(content.Width * 4);
-                _pixels = new byte[checked(stride * content.Height)];
+                int contentStride = checked(content.Width * 4);
+                _pixels = new byte[checked(contentStride * content.Height)];
                 for (int y = 0; y < content.Height; y++)
-                    raw.AsSpan(y * surfaceStride, stride).CopyTo(_pixels.AsSpan(y * stride, stride));
+                    raw.AsSpan(y * surfaceStride, contentStride).CopyTo(_pixels.AsSpan(y * contentStride, contentStride));
                 _pixelSize = content;
                 received = true;
                 break;
