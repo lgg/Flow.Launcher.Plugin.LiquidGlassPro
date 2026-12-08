@@ -51,7 +51,7 @@ internal sealed class DiagnosticsWindow : Window
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var label = new TextBlock { Text = "Snapshot taken before this dialog opened. Copy the report to share diagnostics.",
+        var label = new TextBlock { Text = "Snapshot taken before this dialog opened. Includes startup, rendering transitions, performance and previous session events. Copy or save the complete report.",
             Foreground = foreground, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
         grid.Children.Add(label);
         var text = new TextBox { Text = report, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,

@@ -21,6 +21,7 @@ internal sealed class GlassController : IDisposable
     private const string GlassImageName = "LiquidGlassProBackdropImage";
 
     private readonly IPublicAPI _api;
+    private readonly DiagnosticJournal _journal;
     private PluginSettings _settings;
     private readonly GpuLiquidGlassRenderer _gpuRenderer;
     private readonly BackdropCapture _fallbackCapture = new();
@@ -29,7 +30,11 @@ internal sealed class GlassController : IDisposable
     private DdaExclusionProbe? _ddaProbe;
     private bool _ddaAttempted, _ddaVerified;
     private string _ddaDetail = "Not tested for this output.";
-    private readonly BackgroundCaptureService _backgroundCapture = new();
+    private readonly BackgroundCaptureService _backgroundCapture;
+    private string _lastLoggedSnapshotBackend = "None", _lastDdaBlocked = "";
+    private double _lastCaptureWarningMs = double.NegativeInfinity, _lastDiscardMs = double.NegativeInfinity;
+    private int _sampleWorkerCount, _sampleSlowCount;
+    private double _sampleWorkerSum, _sampleWorkerMax;
     private DesktopSnapshot? _desktopSnapshot;
     private DesktopSnapshot? _openingSnapshot;
     private DesktopSnapshot? _displayedSnapshot;
@@ -96,12 +101,26 @@ internal sealed class GlassController : IDisposable
     private bool _attached;
     private bool _disposed;
 
-    public GlassController(IPublicAPI api, PluginSettings settings)
+    public GlassController(IPublicAPI api, PluginSettings settings, DiagnosticJournal journal)
     {
         _api = api;
         _settings = settings;
-        _gpuRenderer = new GpuLiquidGlassRenderer(api);
+        _journal = journal;
+        _gpuRenderer = new GpuLiquidGlassRenderer(api, journal);
+        _backgroundCapture = new BackgroundCaptureService(journal);
+        LogSettings("Initial");
     }
+
+    private void Trace(string category, string detail) =>
+        _journal.Write(category, $"g={_captureGeneration} hwnd=0x{_hwnd.ToInt64():X} {detail}");
+
+    private void LogSettings(string reason) =>
+        Trace("SETTINGS", $"{reason}: enabled={_settings.Enabled}; dda={_settings.ExperimentalDdaExclusion}; auto={_settings.LiveWindowBackgroundRefresh}; fps={_settings.RefreshFps}; preset={_settings.Preset}; mode={_settings.StyleMode}; blur={_settings.BlurRadius}; refraction={_settings.RefractionStrength}; dispersion={_settings.EdgeDispersion}; sweep={_settings.MirrorSweep}; adaptive={_settings.AdaptiveContrast}");
+
+    private static string DescribeMonitor(IntPtr monitor) =>
+        Win32Interop.TryGetMonitorInfo(monitor, out var info)
+            ? $"{info.Device} [0x{monitor.ToInt64():X}] {info.Monitor.Left},{info.Monitor.Top}–{info.Monitor.Right},{info.Monitor.Bottom}"
+            : $"unknown [0x{monitor.ToInt64():X}]";
 
     public bool IsAttached => _attached;
     private bool CanCapture => RenderingPolicy.CanCapture(_excludeFromCaptureOk, _gdiExclusionVerified, _insideVerifiedMonitor);
@@ -113,6 +132,7 @@ internal sealed class GlassController : IDisposable
         _forceNextRender = true;
         RunOnUi(() =>
         {
+            LogSettings("Updated");
             if (!_settings.Enabled)
             {
                 Detach();
@@ -125,7 +145,7 @@ internal sealed class GlassController : IDisposable
             if (!_settings.ExperimentalDdaExclusion || !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0)
             {
                 bool wasActive = _ddaVerified || _ddaProbe != null;
-                ResetDda(retry: true);
+                ResetDda(retry: true, reason: "settings disabled live/experimental capture");
                 if (wasActive) RequestSnapshotRefresh("DXGI disabled; restore WGC", 0);
             }
             ApplyVisualProperties();
@@ -161,6 +181,7 @@ internal sealed class GlassController : IDisposable
             _logicalVisible = _api.IsMainWindowVisible();
             _snapshotOpenPending = _logicalVisible;
             _hwnd = new WindowInteropHelper(win).Handle;
+            Trace("ATTACH", $"WPF visible={win.IsVisible}; logical={_logicalVisible}; layered={Win32Interop.IsLayered(_hwnd)}; transparency={win.AllowsTransparency}; renderTier={RenderCapability.Tier >> 16}");
 
             if (win.Content is not Border rootBorder)
             {
@@ -260,6 +281,7 @@ internal sealed class GlassController : IDisposable
                 return;
             }
 
+            Trace("VISIBILITY", $"Host visible={isVisible}; nativeHidden={Win32Interop.IsWindowCaptureHidden(_hwnd)}; WPF={_window?.IsVisible}; ddaAttempted={_ddaAttempted}; ddaActive={_ddaVerified}");
             if (isVisible)
             {
                 if (!_attached || _window?.Content != _rootBorder || _rootBorder?.Child != _hostGrid)
@@ -272,6 +294,7 @@ internal sealed class GlassController : IDisposable
                 _snapshotOpenPending = true;
                 _snapshotRefreshPending = false;
                 _fpsStart = _frameClock.Elapsed.TotalMilliseconds;
+                _sampleWorkerCount = _sampleSlowCount = 0; _sampleWorkerSum = _sampleWorkerMax = 0;
                 _fpsFrames = 0;
                 _presentedFps = 0;
                 _lastPresentedFrames = _gpuRenderer.PresentedFrames;
@@ -294,7 +317,7 @@ internal sealed class GlassController : IDisposable
             else
             {
                 _logicalVisible = false;
-                ResetDda(retry: _ddaVerified || _ddaProbe != null);
+                ResetDda(retry: _ddaVerified || _ddaProbe != null, reason: "host window hidden");
                 _captureGeneration++;
                 _backgroundCapture.Stop();
                 UnhookRenderingLoop();
@@ -335,6 +358,7 @@ internal sealed class GlassController : IDisposable
 
     private void DetachInternal()
     {
+        Trace("DETACH", $"attached={_attached}; renderer={_activeBackend}; source={_desktopSnapshot?.Backend ?? "None"}");
         UnhookRenderingLoop();
         _captureGeneration++;
         _backgroundCapture.Stop();
@@ -347,7 +371,7 @@ internal sealed class GlassController : IDisposable
         _snapshotActive = false;
         _logicalVisible = false;
         _snapshotOpenPending = _preShowCapture = _snapshotRefreshPending = false;
-        InvalidateProbe();
+        InvalidateProbe("detach");
         _nativeFallback.Clear();
         if (_attached) _gpuRenderer.ImageSource.IsFrontBufferAvailableChanged -= OnFrontBufferChanged;
         _windowSource?.RemoveHook(OnDisplayMessage);
@@ -439,6 +463,7 @@ internal sealed class GlassController : IDisposable
 
     private void OnFrontBufferChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
+        Trace("PRESENT", $"D3DImage front buffer {e.OldValue} -> {e.NewValue}");
         _gpuRenderer.InvalidatePresentation();
         _forceNextRender = true;
     }
@@ -472,6 +497,7 @@ internal sealed class GlassController : IDisposable
         }
         if (msg == 0x007E || (msg == 0x0219 && wParam.ToInt64() == 7)) // display change / device nodes changed
         {
+            Trace("DISPLAY", $"WM 0x{msg:X4}; wParam=0x{wParam.ToInt64():X}; monitor={DescribeMonitor(_lastMonitor)}; reset GPU and probes");
             _captureGeneration++;
             _backgroundCapture.Stop();
             _gpuRenderer.Reset();
@@ -480,14 +506,15 @@ internal sealed class GlassController : IDisposable
             ReplaceSnapshot(null); _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
-            InvalidateProbe();
+            InvalidateProbe("display topology/device changed");
             _nativeFallback.Clear();
             RefreshCaptureAffinity();
             _forceNextRender = true;
         }
         else if (msg == 0x02E0) // DPI changed
         {
-            InvalidateProbe();
+            Trace("DISPLAY", $"WM_DPICHANGED wParam=0x{wParam.ToInt64():X}; oldScale={_dpiScale:F2}");
+            InvalidateProbe("DPI changed");
             RequestSnapshotRefresh("DPI change", RenderingPolicy.SnapshotMoveDebounceMs);
             _forceNextRender = true;
         }
@@ -509,6 +536,7 @@ internal sealed class GlassController : IDisposable
     private void OnWpfVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
         if (_disposed || !_attached) return;
+        Trace("VISIBILITY", $"WPF visible={_window?.IsVisible}; logical={_logicalVisible}; nativeHidden={Win32Interop.IsWindowCaptureHidden(_hwnd)}");
         if (_window?.IsVisible == true && _logicalVisible)
         {
             _forceNextRender = true;
@@ -516,7 +544,7 @@ internal sealed class GlassController : IDisposable
         }
         else if (_window?.IsVisible != true)
         {
-            ResetDda(retry: _ddaVerified || _ddaProbe != null);
+            ResetDda(retry: _ddaVerified || _ddaProbe != null, reason: "WPF window hidden");
             UnhookRenderingLoop();
             _backgroundCapture.Stop();
         }
@@ -537,6 +565,7 @@ internal sealed class GlassController : IDisposable
         RunOnUi(() =>
         {
             if (_disposed || !_settings.Enabled || !_logicalVisible) return;
+            Trace("COMMAND", "Manual background refresh");
             RequestSnapshotRefresh("manual refresh", 0);
             _forceNextRender = true;
             RenderFrameNow();
@@ -572,6 +601,8 @@ internal sealed class GlassController : IDisposable
     private void OnBackgroundTimer(object? sender, EventArgs e)
     {
         if (_disposed || !_logicalVisible || _window?.IsVisible != true) return;
+        // Keep reporting zero FPS and pending worker age even when no frame is presented.
+        UpdateFpsSample();
         // The timer schedules capture independently, not another WPF present.
         // CompositionTarget.Rendering is the sole periodic optical presenter.
         if (!CanCapture && !_snapshotOpenPending && SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds) &&
@@ -639,23 +670,26 @@ internal sealed class GlassController : IDisposable
         var monitor = Win32Interop.MonitorAt(screenX + pxW / 2, screenY + pxH / 2);
         if (monitor != _lastMonitor)
         {
+            Trace("MONITOR", $"{DescribeMonitor(_lastMonitor)} -> {DescribeMonitor(monitor)}; window={screenX},{screenY} {pxW}x{pxH}; DPI={dpiScale*96:F0}; dda={_ddaVerified}; probe={_ddaProbe != null}");
             _captureGeneration++;
             if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
             _allowDirectCapture = true;
             _lastMonitor = monitor;
-            InvalidateProbe();
+            InvalidateProbe("monitor changed");
             _nativeFallback.Clear();
             _usingGpuPath = true;
             if (!_snapshotOpenPending && !_excludeFromCaptureOk) RequestSnapshotRefresh("monitor changed", 0);
             force = true;
         }
 
+        bool wasInside = _insideVerifiedMonitor;
         _insideVerifiedMonitor = Win32Interop.TryGetMonitorInfo(monitor, out var info) &&
             screenX >= info.Monitor.Left && screenY >= info.Monitor.Top &&
             screenX + pxW <= info.Monitor.Right && screenY + pxH <= info.Monitor.Bottom;
         var windowRegion = new PixelRegion(screenX, screenY, screenX + pxW, screenY + pxH);
+        if (wasInside != _insideVerifiedMonitor) Trace("MONITOR", $"Single-output containment={_insideVerifiedMonitor}; window={windowRegion}");
         if ((!_insideVerifiedMonitor || SystemParameters.HighContrast || CanCapture) && (_ddaVerified || _ddaProbe != null))
-            ResetDda(retry: true);
+            ResetDda(retry: true, reason: $"containment={_insideVerifiedMonitor}; highContrast={SystemParameters.HighContrast}; otherCapture={CanCapture}");
         DesktopSnapshot? snapshot = null;
         if (CanCapture)
         {
@@ -740,6 +774,7 @@ internal sealed class GlassController : IDisposable
             catch (Exception ex)
             {
                 _gpuError = $"GPU render exception: {ex.Message} (0x{ex.HResult:X8})";
+                Trace("GPU", _gpuError);
                 _api.LogError(nameof(GlassController), _gpuError);
                 _gpuRenderer.Reset();
                 _usingGpuPath = false;
@@ -783,7 +818,8 @@ internal sealed class GlassController : IDisposable
         // path instead of passing an empty array to the software blur.
         if (snapshot?.IsGpu == true)
         {
-            if (snapshot.IsDda) { ResetDda(retry: false); _ddaDetail = "DXGI optical presentation unavailable; reverted to WGC."; }
+            if (snapshot.IsDda) { ResetDda(retry: false, reason: "DXGI optical presentation unavailable: " + _gpuError); _ddaDetail = "DXGI optical presentation unavailable; reverted to WGC."; }
+            Trace("FALLBACK", $"GPU snapshot render failed; source={snapshot.Backend}; error={_gpuError}; ready={_gpuRenderer.IsReady}");
             _captureGeneration++;
             _backgroundCapture.Stop();
             ReplaceSnapshot(null);
@@ -851,6 +887,7 @@ internal sealed class GlassController : IDisposable
         catch (Exception ex) { _snapshotDetail = $"Pre-show capture failed: {ex.Message}"; }
         finally { _snapshotCaptureInProgress = false; }
         _preShowCapture = _desktopSnapshot != null;
+        Trace("PRE-SHOW", $"{trigger}; captured={_preShowCapture}; {_snapshotDetail}");
     }
 
     private void ReplaceSnapshot(DesktopSnapshot? snapshot)
@@ -865,6 +902,11 @@ internal sealed class GlassController : IDisposable
     {
         _snapshotCount++;
         _lastSnapshotUtc = DateTimeOffset.UtcNow;
+        if (_lastLoggedSnapshotBackend != snapshot.Backend)
+        {
+            Trace("SOURCE", $"{_lastLoggedSnapshotBackend} -> {snapshot.Backend}; bounds={snapshot.Bounds}; partial={snapshot.IsPartial}");
+            _lastLoggedSnapshotBackend = snapshot.Backend;
+        }
         if (snapshot.IsLive)
         {
             double now = _frameClock.Elapsed.TotalMilliseconds;
@@ -934,19 +976,37 @@ internal sealed class GlassController : IDisposable
                 !RenderingPolicy.CanAcceptCapture(generation, _captureGeneration, _logicalVisible, CanCapture))
             {
                 if (!result.Unchanged) result.Snapshot?.ReleaseGpu();
+                if (_frameClock.Elapsed.TotalMilliseconds - _lastDiscardMs >= 250)
+                {
+                    _lastDiscardMs = _frameClock.Elapsed.TotalMilliseconds;
+                    Trace("CAPTURE", $"Discarded stale result; requested generation={generation}; requested hwnd=0x{hwnd.ToInt64():X}; visible={_logicalVisible}; CanCapture={CanCapture}; {result.Detail}");
+                }
                 if (_logicalVisible && !_disposed) _forceNextRender = true;
                 return;
             }
             if (result.Snapshot is { } incoming && !incoming.Bounds.Contains(new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight)))
             {
                 if (!result.Unchanged) incoming.ReleaseGpu();
+                if (_frameClock.Elapsed.TotalMilliseconds - _lastDiscardMs >= 250)
+                {
+                    _lastDiscardMs = _frameClock.Elapsed.TotalMilliseconds;
+                    Trace("CAPTURE", $"Discarded geometry mismatch; snapshot={incoming.Bounds}; window={_screenX},{_screenY} {_pixelWidth}x{_pixelHeight}");
+                }
                 RequestSnapshotRefresh("latest window bounds", 0);
                 return;
             }
             _snapshotDetail = result.Detail;
+            _sampleWorkerCount++; _sampleWorkerSum += result.ElapsedMs; _sampleWorkerMax = Math.Max(_sampleWorkerMax, result.ElapsedMs);
+            if (result.ElapsedMs > 33) _sampleSlowCount++;
+            if ((result.DdaFailed || result.ElapsedMs > 50 || result.Snapshot == null) &&
+                (_frameClock.Elapsed.TotalMilliseconds - _lastCaptureWarningMs >= 500 || result.DdaFailed))
+            {
+                _lastCaptureWarningMs = _frameClock.Elapsed.TotalMilliseconds;
+                Trace("CAPTURE", $"result={(result.Snapshot == null ? "missing" : "ready")}; ddaFailed={result.DdaFailed}; elapsed={result.ElapsedMs:F1}ms; failures={_consecutiveCaptureFailures}; {result.Detail}");
+            }
             if (_ddaVerified && (result.DdaFailed || (result.Snapshot == null && _consecutiveCaptureFailures >= 4)))
             {
-                ResetDda(retry: false);
+                ResetDda(retry: false, reason: "capture failure: " + result.Detail);
                 _ddaDetail = "DXGI unavailable; WGC restored. " + result.Detail;
                 _consecutiveCaptureFailures = 0;
                 _captureFailureSinceMs = double.NaN;
@@ -1024,34 +1084,51 @@ internal sealed class GlassController : IDisposable
             else _affinityDetail = "WDA_EXCLUDEFROMCAPTURE accepted.";
         }
         else _affinityDetail = $"SetWindowDisplayAffinity failed: Win32 {error} (0x{error:X8}).";
-        if (_excludeFromCaptureOk) InvalidateProbe();
-        else if (previouslyExcluded) InvalidateProbe();
+        Trace("AFFINITY", $"accepted={_excludeFromCaptureOk}; {_affinityDetail}");
+        if (_excludeFromCaptureOk) InvalidateProbe("display affinity accepted");
+        else if (previouslyExcluded) InvalidateProbe("display affinity lost");
     }
 
     private void TryStartDdaProbe(IntPtr monitor, PixelRegion region)
     {
-        if (!_settings.ExperimentalDdaExclusion || !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0 ||
-            _ddaAttempted || _ddaProbe != null || _ddaVerified || _captureProbe != null || _hostGrid == null ||
-            !_insideVerifiedMonitor || !_logicalVisible || !_usingGpuPath || !_allowDirectCapture ||
-            _window?.IsVisible != true || Win32Interop.IsWindowCaptureHidden(_hwnd) || SystemParameters.HighContrast || CanCapture)
+        string blocked = !_settings.ExperimentalDdaExclusion ? "disabled by settings" :
+            !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0 ? "live capture disabled" :
+            _ddaVerified ? "already active" : _ddaProbe != null ? "probe in progress" :
+            _ddaAttempted ? "attempt already completed; retry or monitor change required" :
+            _captureProbe != null ? "GDI probe in progress" : _hostGrid == null ? "no host grid" :
+            !_insideVerifiedMonitor ? "window spans outputs" : !_logicalVisible ? "logically hidden" :
+            !_usingGpuPath ? "GPU renderer unavailable" : !_allowDirectCapture ? "GPU-direct disabled" :
+            _window?.IsVisible != true ? "WPF hidden" : Win32Interop.IsWindowCaptureHidden(_hwnd) ? "native hidden/cloaked" :
+            SystemParameters.HighContrast ? "high contrast" : CanCapture ? "other capture exclusion available" : "";
+        if (blocked != "")
+        {
+            if (_lastDdaBlocked != blocked)
+            {
+                _lastDdaBlocked = blocked;
+                Trace("DDA-GATE", $"Probe not started: {blocked}; attempted={_ddaAttempted}; active={_ddaVerified}; last={_ddaDetail}");
+            }
             return;
+        }
+        _lastDdaBlocked = "";
         _ddaAttempted = true;
+        Trace("DDA", $"Probe starting; monitor={DescribeMonitor(monitor)}; bounds={region}");
         if (!RenderingPolicy.SupportsDdaExclusion(Environment.OSVersion.Version.Build))
-        { _ddaDetail = "WCA_EXCLUDED_FROM_DDA requires Windows 10 build 16299 or later."; return; }
+        { _ddaDetail = "WCA_EXCLUDED_FROM_DDA requires Windows 10 build 16299 or later."; Trace("DDA", _ddaDetail); return; }
         var device = _gpuRenderer.AcquireWindowCaptureDevice((region.Left + region.Right) / 2, (region.Top + region.Bottom) / 2);
-        if (device == null) { _ddaDetail = "No shared GPU device for the DXGI probe."; return; }
+        if (device == null) { _ddaDetail = "No shared GPU device for the DXGI probe."; Trace("DDA", _ddaDetail); return; }
         _ddaDetail = "Testing DXGI positive control and exclusion on the actual launcher.";
         try
         {
-            _ddaProbe = new DdaExclusionProbe(_hostGrid, _hwnd, device, (verified, detail) =>
+            _ddaProbe = new DdaExclusionProbe(_hostGrid, _hwnd, device, _journal, (verified, detail) =>
             {
                 _ddaProbe = null;
                 _ddaDetail = detail;
                 _ddaVerified = verified;
+                Trace("DDA", $"Probe completed; passed={verified}; {detail}");
                 if (verified)
                 {
                     if (monitor != _lastMonitor || !_logicalVisible || !_settings.ExperimentalDdaExclusion || CanCapture)
-                    { ResetDda(retry: true); return; }
+                    { ResetDda(retry: true, reason: "probe completed for obsolete window/monitor/settings"); return; }
                     _captureGeneration++;
                     _backgroundCapture.Stop();
                     _consecutiveCaptureFailures = 0;
@@ -1062,21 +1139,26 @@ internal sealed class GlassController : IDisposable
                 _forceNextRender = true;
             });
         }
-        catch (Exception ex) { device.Dispose(); _ddaDetail = "DXGI probe startup failed: " + ex.Message; }
+        catch (Exception ex) { device.Dispose(); _ddaDetail = "DXGI probe startup failed: " + ex.Message; Trace("DDA", _ddaDetail); }
     }
 
-    private void ResetDda(bool retry)
+    private void ResetDda(bool retry, string reason = "state invalidated")
     {
+        if (_ddaAttempted || _ddaVerified || _ddaProbe != null)
+            Trace("DDA", $"Reset; reason={reason}; retry={retry}; attempted={_ddaAttempted}; active={_ddaVerified}; probing={_ddaProbe != null}; last={_ddaDetail}");
         _ddaProbe?.Dispose(); _ddaProbe = null;
         if (_ddaVerified)
         {
             _ddaVerified = false;
-            if (!Win32Interop.TrySetDdaExclusion(_hwnd, false))
+            bool cleared = Win32Interop.TrySetDdaExclusion(_hwnd, false);
+            Trace("DDA", $"Clear WCA_EXCLUDED_FROM_DDA accepted={cleared}");
+            if (!cleared)
                 _api.LogWarn(nameof(GlassController), "Could not clear experimental DXGI exclusion on the launcher HWND.");
             _captureGeneration++;
             _backgroundCapture.Stop();
         }
         if (retry) _ddaAttempted = false;
+        _lastDdaBlocked = "";
     }
 
     private void TryStartProbe(IntPtr monitor)
@@ -1092,6 +1174,7 @@ internal sealed class GlassController : IDisposable
             _captureProbe = null;
             _gdiExclusionVerified = verified && _probeMonitor == _lastMonitor;
             _probeDetail = detail;
+            Trace("GDI", $"verified={_gdiExclusionVerified}; {detail}");
             _api.LogInfo(nameof(GlassController), "Layered GDI probe: " + detail);
             if (_gdiExclusionVerified)
             {
@@ -1114,9 +1197,9 @@ internal sealed class GlassController : IDisposable
         if (resetAttempt) { _probeAttempted = false; _probeDetail = "Probe canceled; will retry on next open."; }
     }
 
-    private void InvalidateProbe()
+    private void InvalidateProbe(string reason = "state invalidated")
     {
-        ResetDda(retry: true);
+        ResetDda(retry: true, reason: reason);
         CancelProbe(resetAttempt: false);
         _probeAttempted = false;
         _gdiExclusionVerified = false;
@@ -1128,7 +1211,10 @@ internal sealed class GlassController : IDisposable
     private void SetBackend(string mode, string detail)
     {
         if (!string.Equals(_activeBackend, mode, StringComparison.Ordinal))
+        {
+            Trace("RENDERER", $"{_activeBackend} -> {mode}; {detail}");
             _api.LogInfo(nameof(GlassController), $"Renderer: {mode}; {detail}");
+        }
         _activeBackend = mode;
         _backendDetail = detail;
     }
@@ -1152,6 +1238,9 @@ internal sealed class GlassController : IDisposable
         _presentedFps = _fpsFrames * 1000.0 / (now - _fpsStart);
         _fpsFrames = 0;
         _fpsStart = now;
+        TrimBackgroundRate(_backgroundUpdates, now); TrimBackgroundRate(_backgroundChanges, now);
+        Trace("PERF", $"optical={_presentedFps:F1}fps; accepted={_backgroundUpdates.Count}/s; changed={_backgroundChanges.Count}/s; worker samples={_sampleWorkerCount}; avg={(_sampleWorkerCount == 0 ? 0 : _sampleWorkerSum / _sampleWorkerCount):F1}ms; max={_sampleWorkerMax:F1}ms; slow={_sampleSlowCount}; busy={_snapshotCaptureInProgress}; pendingAge={(_snapshotCaptureInProgress ? now - _lastSnapshotAttemptMs : 0):F1}ms; failures={_consecutiveCaptureFailures}; present deferrals={_gpuRenderer.PresentationDeferrals}; lock={_gpuRenderer.LastPresentationWaitMs:F1}ms; backend={_activeBackend}; source={_desktopSnapshot?.Backend ?? "None"}; ddaAttempted={_ddaAttempted}; ddaActive={_ddaVerified}");
+        _sampleWorkerCount = _sampleSlowCount = 0; _sampleWorkerSum = _sampleWorkerMax = 0;
     }
 
     public void RetryRenderer()
@@ -1159,8 +1248,9 @@ internal sealed class GlassController : IDisposable
         RunOnUi(() =>
         {
             if (!_settings.Enabled) return;
+            Trace("COMMAND", "Manual renderer retry");
             Attach();
-            InvalidateProbe();
+            InvalidateProbe("manual retry");
             _nativeFallback.Clear();
             _captureGeneration++;
             _backgroundCapture.Stop();
@@ -1372,11 +1462,24 @@ internal sealed class GlassController : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        RunOnUi(() =>
+        var dispatcher = Application.Current?.Dispatcher;
+        void Cleanup()
         {
-            DetachInternal();
-            _gpuRenderer.Dispose();
-            _fallbackCapture.Dispose();
-        });
+            try
+            {
+                DetachInternal();
+                _gpuRenderer.Dispose();
+                _fallbackCapture.Dispose();
+                Trace("STOP", "Controller disposed.");
+            }
+            finally { _journal.Dispose(); }
+        }
+        if (dispatcher == null || dispatcher.HasShutdownStarted)
+        {
+            Trace("STOP", "Dispatcher unavailable for controller cleanup.");
+            _journal.Dispose();
+        }
+        else if (dispatcher.CheckAccess()) Cleanup();
+        else dispatcher.BeginInvoke((Action)Cleanup);
     }
 }

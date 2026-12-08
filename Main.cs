@@ -15,31 +15,54 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private PluginSettings _settings = new();
     private GlassController? _controller;
     private bool _disposed;
+    private DiagnosticJournal? _journal;
 
     public void Init(PluginInitContext context)
     {
+        _journal = new DiagnosticJournal();
+        _journal.Write("START", $"Liquid Glass Pro {typeof(Main).Assembly.GetName().Version}; OS {Environment.OSVersion.Version}; process {Environment.ProcessId}; architecture {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}; CPU threads {Environment.ProcessorCount}");
         _context = context;
-        _settings = context.API.LoadSettingJsonStorage<PluginSettings>() ?? new PluginSettings();
-
-        _controller = new GlassController(context.API, _settings);
+        try
+        {
+            _settings = context.API.LoadSettingJsonStorage<PluginSettings>() ?? new PluginSettings();
+            _controller = new GlassController(context.API, _settings, _journal);
+        }
+        catch (Exception ex)
+        {
+            _journal.Write("INIT", $"Initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+            _journal.Dispose();
+            throw;
+        }
 
         context.API.VisibilityChanged += OnVisibilityChanged;
 
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (_settings.Enabled)
+            _journal?.Write("INIT", $"Dispatcher initialization; enabled={_settings.Enabled}; autoTheme={_settings.AutoSyncTheme}");
+            try
             {
-                if (_settings.AutoSyncTheme)
+                if (_settings.Enabled)
                 {
-                    ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    if (_settings.AutoSyncTheme)
+                    {
+                        _journal?.Write("INIT", "Applying configured theme.");
+                        ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    }
+                    _controller?.Attach();
+                    _journal?.Write("INIT", $"Attach completed; attached={_controller?.IsAttached}");
                 }
-                _controller.Attach();
+            }
+            catch (Exception ex)
+            {
+                _journal?.Write("INIT", $"Dispatcher initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+                throw;
             }
         }));
     }
 
     private void OnVisibilityChanged(object? sender, VisibilityChangedEventArgs args)
     {
+        _journal?.Write("HOST", $"VisibilityChanged={args.IsVisible}");
         _controller?.OnMainWindowVisibilityChanged(args.IsVisible);
     }
 
@@ -215,7 +238,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     {
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
-            string report = _controller?.GetDiagnostics() ?? "Renderer is not initialized.";
+            _journal?.Write("REPORT", "Diagnostics snapshot requested.");
+            string report = (_controller?.GetDiagnostics() ?? "Renderer is not initialized.") + Environment.NewLine + Environment.NewLine + (_journal?.Snapshot() ?? "Journal unavailable.");
             var dialog = new DiagnosticsWindow(report, _settings.StyleMode == GlassStyleMode.DarkGlass);
             dialog.Show();
             dialog.Activate();
@@ -284,6 +308,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         _disposed = true;
         if (_context != null)
             _context.API.VisibilityChanged -= OnVisibilityChanged;
-        _controller?.Dispose();
+        _journal?.Write("STOP", "Plugin disposal requested.");
+        if (_controller != null) _controller.Dispose();
+        else _journal?.Dispose();
     }
 }

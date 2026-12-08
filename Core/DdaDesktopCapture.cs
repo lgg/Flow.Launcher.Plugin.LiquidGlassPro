@@ -14,6 +14,8 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 // All frame operations are serialized by BackgroundCaptureService.
 internal sealed class DdaDesktopCapture
 {
+    private readonly DiagnosticJournal _journal;
+    internal DdaDesktopCapture(DiagnosticJournal journal) => _journal = journal;
     private IDXGIOutputDuplication? _duplication;
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
@@ -53,6 +55,7 @@ internal sealed class DdaDesktopCapture
             _device = device.QueryInterface<ID3D11Device>();
             _context = _device.ImmediateContext;
             _duplication = OpenOutput(_device, required, out _bounds);
+            _journal.Write("DDA-CAPTURE", $"Duplication opened; output={_bounds}; required={required}");
             if (!RenderingPolicy.IsFrameSizeValid(_bounds.Right - _bounds.Left, _bounds.Bottom - _bounds.Top))
                 throw new InvalidOperationException("DXGI output exceeds capture memory budget.");
         }
@@ -117,6 +120,7 @@ internal sealed class DdaDesktopCapture
             newSnapshot?.ReleaseGpu();
             failed = true;
             detail = $"DXGI capture unavailable: {ex.Message} (0x{ex.HResult:X8}).";
+            _journal.Write("DDA-CAPTURE", detail);
             Close();
             return null;
         }
@@ -152,6 +156,7 @@ internal sealed class DdaDesktopCapture
     internal void Close()
     {
         if (_duplication == null && _context == null && _device == null) return;
+        _journal.Write("DDA-CAPTURE", $"Close duplication; output={_bounds}; revision={_revision}; hasFrame={_hasFrame}");
         lock (_poolGate)
         {
             _poolGeneration++;
