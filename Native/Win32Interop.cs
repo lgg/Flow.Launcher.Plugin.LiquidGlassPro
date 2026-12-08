@@ -154,6 +154,29 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
 
+    private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+
+    internal static Flow.Launcher.Plugin.LiquidGlassPro.Core.PixelRegion[] GetDisplayRegions()
+    {
+        var regions = new List<Flow.Launcher.Plugin.LiquidGlassPro.Core.PixelRegion>();
+        bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero,
+            (IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data) =>
+            {
+                if (TryGetMonitorInfo(monitor, out var info))
+                {
+                    var r = info.Monitor;
+                    regions.Add(new(r.Left, r.Top, r.Right, r.Bottom));
+                }
+                else return false;
+                return true;
+            }, IntPtr.Zero);
+        return ok ? regions.Distinct().ToArray() : Array.Empty<Flow.Launcher.Plugin.LiquidGlassPro.Core.PixelRegion>();
+    }
+
     internal static bool TryGetMonitorInfo(IntPtr monitor, out MONITORINFOEX info)
     {
         info = new MONITORINFOEX { Size = Marshal.SizeOf<MONITORINFOEX>(), Device = string.Empty };

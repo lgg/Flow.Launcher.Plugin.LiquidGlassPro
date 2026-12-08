@@ -9,5 +9,6 @@
     <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
     <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
     <Compile Include="../../Core/CaptureWorker.cs" Link="CaptureWorker.cs" />
+    <Compile Include="../../Core/LatestFrameMailbox.cs" Link="LatestFrameMailbox.cs" />
   </ItemGroup>
 </Project>

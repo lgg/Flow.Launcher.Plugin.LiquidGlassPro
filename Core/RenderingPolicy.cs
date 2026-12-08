@@ -30,9 +30,11 @@ internal sealed class CompositionFramePacer
         if (fps <= 0) return requested;
         double interval = 1000.0 / fps;
         if (double.IsNaN(_nextMs)) _nextMs = timeMs;
-        if (timeMs + 0.5 < _nextMs) return false;
-        // Never catch up by presenting multiple frames at the same timestamp.
-        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + 0.5) / interval) + 1);
+        // A compositor timestamp slightly early relative to the fractional
+        // deadline still represents the same refresh opportunity.
+        double tolerance = Math.Min(1.5, interval * 0.1);
+        if (timeMs + tolerance < _nextMs) return false;
+        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + tolerance) / interval) + 1);
         return true;
     }
 }
@@ -102,6 +104,38 @@ internal static class RenderingPolicy
             if (remaining.Count > 64) return false;
         }
         return false;
+    }
+
+    internal const int MaximumMonitorGapPx = 4;
+
+    // Only fill small holes in the physical desktop, never pixels belonging
+    // to an unverified output. Require at least two verified displays.
+    internal static bool CoversDdaRegion(PixelRegion required, IEnumerable<PixelRegion> verified,
+        IReadOnlyList<PixelRegion> physical, out bool hasGap)
+    {
+        hasGap = false;
+        var outputs = verified.Where(x => x.Intersects(required)).Distinct().ToArray();
+        if (CoversRegion(required, outputs)) return true;
+        if (physical.Count == 0 || outputs.Length < 2 ||
+            physical.Any(x => x.Intersects(required) && !outputs.Contains(x))) return false;
+        var envelope = outputs.Aggregate(Union);
+        if (!envelope.Contains(required)) return false;
+        var remaining = new List<PixelRegion> { required };
+        foreach (var output in outputs)
+        {
+            remaining = remaining.SelectMany(piece => Subtract(piece, output)).ToList();
+            if (remaining.Count > 64) return false;
+        }
+        long area = 0;
+        foreach (var gap in remaining)
+        {
+            int w = gap.Right - gap.Left, h = gap.Bottom - gap.Top;
+            if (Math.Min(w, h) > MaximumMonitorGapPx || physical.Any(x => x.Intersects(gap))) return false;
+            area += (long)w * h;
+        }
+        if (area > (long)MaximumMonitorGapPx * ((required.Right - required.Left) + (required.Bottom - required.Top))) return false;
+        hasGap = remaining.Count > 0;
+        return true;
     }
 
     internal static int BlurTargetSize(int size, float radius) =>
@@ -184,7 +218,13 @@ internal static class RenderingPolicy
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
 
-    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 8 : 3;
+    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 3 : 0;
+
+    internal static double NextCaptureDeadline(double previous, double now, double interval) =>
+        previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
+
+    internal static bool DeferWgc(bool nativeHidden, bool ddaEligible, double now, double deadline) =>
+        nativeHidden || (ddaEligible && now < deadline);
 
     internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
         sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;
