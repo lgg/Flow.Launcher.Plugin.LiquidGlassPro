@@ -115,7 +115,7 @@ The plugin selects a capture path based on the capabilities of the launcher wind
 | Backend | Behavior |
 | --- | --- |
 | Desktop Duplication with display affinity | Uses the supported Windows exclusion path when the launcher accepts it. |
-| Experimental DXGI exclusion | Uses `WCA_EXCLUDED_FROM_DDA` after the launcher passes a two-phase marker probe. Successful checks are cached for the current attachment and display topology. Adjacent verified outputs on the same renderer adapter can be composed directly on the GPU. |
+| Experimental DXGI exclusion | Uses `WCA_EXCLUDED_FROM_DDA` after the launcher passes a two-phase marker probe. Successful checks are cached for the current attachment and display topology. Adjacent verified outputs on the same renderer adapter can be composed directly on the GPU, including narrow physical gaps (up to four pixels, filled with neutral pixels only where no monitor exists). |
 | Windows Graphics Capture | Composes up to four opaque background windows; GPU-direct where possible, CPU transfer otherwise. Windows 10 may show the system capture indicator. |
 | GDI and static snapshot | Verified layered GDI capture or a clean pre-show image, when available. |
 | Safe tint | Rounded translucent fallback when no trustworthy optical source is available. |
@@ -125,13 +125,13 @@ Experimental DXGI is enabled by default and can be toggled with `lg dda`. The tw
 ## Performance and multiple displays
 
 - The default D3D11/D3D9 snapshot device is retained across monitor movement and hidden launcher periods; capture sessions stop while hidden. Device failures and display topology changes invalidate resources. Shader bytecode is cached within the plugin session.
-- Verified DXGI outputs retain desktop textures for movement over stationary content. Dirty and move rectangles update cached textures when reliable; the composition copies only the required region (with padding where available). A dedicated serial capture worker avoids per-frame thread-pool scheduling. Native calls can still stall in a driver.
-- Optical rendering and background capture have independent frame pacing. WPF presentation retains the last valid frame during short contention. Large blur radii use half-resolution intermediate textures; refraction and output retain full resolution.
+- Verified DXGI outputs retain desktop textures for movement over stationary content. Dirty and move rectangles update cached textures when reliable; the composition copies only the required region (with padding where available). DXGI uses a long-lived serial worker with absolute deadlines and a high-resolution waitable timer when available. A one-frame mailbox transfers only the latest completed texture; older queued textures are recycled. Native calls can still stall in a driver. Successful verification survives a DPI-only change; topology changes, explicit retry and device failures invalidate it.
+- Optical rendering and background capture have independent frame pacing. The optical pass draws into a private GPU target and only the final copy to the shared surface requires the WPF presentation lease on steady-size frames. WPF retains the last valid frame during short contention. Initial DXGI probing takes precedence over WGC for a bounded grace period after geometry settles; unsupported outputs still fall back. Large blur radii use half-resolution intermediate textures; refraction and output retain full resolution.
 - The configured FPS is a target, not a hardware guarantee. DisplayLink, mixed DPI, different adapters and protected windows require real-machine validation. Uncovered WGC regions use an opening snapshot or neutral tint; diagnostics report partial coverage.
 
 ## Diagnostics
 
-Use `lg diagnostics` to copy or save the active backend, GPU adapter, monitor/DPI, marker verification and cached outputs, retry state, capture and presentation rates, CPU submission time, and sampled GPU pass time. GPU timestamp queries are nonblocking; unavailable measurements are reported as such. Use `lg retry` to reset the renderer and probe cache, or `lg live` to toggle background refresh.
+Use `lg diagnostics` to copy or save the active backend, GPU adapter, monitor/DPI, marker verification and cached outputs, retry state, capture and presentation rates, CPU submission time, sampled GPU pass time, unique compositor callbacks and skip reasons, UI render duration, independent DXGI poll/production rates and superseded mailbox frames. GPU timestamp queries are nonblocking; unavailable measurements are reported as such. Use `lg retry` to reset the renderer and probe cache, or `lg live` to toggle background refresh.
 
 The startup and rendering journal is enabled by default. Local rotating files under `%LOCALAPPDATA%\\FlowLauncher\\LiquidGlassPro\\Diagnostics` retain five sessions (about 3 MiB each). The report includes the first 100 and latest 1,400 current events and an excerpt of the previous session. No screenshots, search queries or window titles are logged; only two marker sample colors are recorded. Disk errors do not disable rendering.
 
