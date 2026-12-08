@@ -30,6 +30,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         catch (Exception ex)
         {
             _journal.Write("INIT", $"Initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+            _journal.Dispose();
             throw;
         }
 
@@ -38,13 +39,23 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             _journal?.Write("INIT", $"Dispatcher initialization; enabled={_settings.Enabled}; autoTheme={_settings.AutoSyncTheme}");
-            if (_settings.Enabled)
+            try
             {
-                if (_settings.AutoSyncTheme)
+                if (_settings.Enabled)
                 {
-                    ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    if (_settings.AutoSyncTheme)
+                    {
+                        _journal?.Write("INIT", "Applying configured theme.");
+                        ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    }
+                    _controller?.Attach();
+                    _journal?.Write("INIT", $"Attach completed; attached={_controller?.IsAttached}");
                 }
-                _controller.Attach();
+            }
+            catch (Exception ex)
+            {
+                _journal?.Write("INIT", $"Dispatcher initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+                throw;
             }
         }));
     }
@@ -298,7 +309,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (_context != null)
             _context.API.VisibilityChanged -= OnVisibilityChanged;
         _journal?.Write("STOP", "Plugin disposal requested.");
-        try { _controller?.Dispose(); }
-        finally { _journal?.Dispose(); }
+        if (_controller != null) _controller.Dispose();
+        else _journal?.Dispose();
     }
 }

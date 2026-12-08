@@ -130,4 +130,39 @@ Check(!RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, false), "
 Check(RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0x65DB27, 0xB135F1, 0x65DB27, false), "Later desktop frame may pass positive control");
 Check(RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, true), "Black exclusion samples allowed for visual trial");
 Check(!RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0, 0xB135F1, 0x65DB27, true), "Retained control marker blocks trial");
-Console.WriteLine("Rendering policy checks passed.");
+var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
+try
+{
+    string firstPath;
+    using (var journal = new DiagnosticJournal(journalRoot))
+    {
+        firstPath = journal.SessionPath;
+        journal.Write("START", "startup-test");
+        journal.Write("DDA", "probe failure test");
+        journal.Write("PERF", "worker stall test");
+        Check(journal.Snapshot().Contains("startup-test") && journal.Snapshot().Contains("probe failure test"), "Journal includes startup and transitions");
+    }
+    var logPath = Path.Combine(firstPath, "startup.log");
+    Check(SpinWait.SpinUntil(() => File.Exists(logPath) && File.ReadAllText(logPath).Contains("worker stall test"), 5000), "Journal persists across process sessions");
+    using (var journal = new DiagnosticJournal(journalRoot))
+    {
+        Check(SpinWait.SpinUntil(() => journal.Snapshot().Contains("worker stall test"), 5000), "New session includes previous diagnostics");
+        journal.Write("START", "preserved-startup");
+        for (int i = 0; i < 1600; i++) journal.Write("TEST", $"event-{i:D4}");
+        var report = journal.Snapshot();
+        Check(report.Contains("preserved-startup") && report.Contains("event-1599") && report.Contains("middle events omitted"), "Bounded report preserves startup and newest events");
+        Check(!report.Contains("event-0100"), "Old middle events are omitted");
+        journal.Write("TEST", "single\\r\\nline".Replace("\\r", "\r").Replace("\\n", "\n"));
+        Check(journal.Snapshot().Contains("single  line"), "Journal escapes multiline records");
+    }
+    string invalidRoot = Path.Combine(journalRoot, "not-a-directory");
+    File.WriteAllText(invalidRoot, "test");
+    using (var journal = new DiagnosticJournal(invalidRoot))
+    {
+        journal.Write("START", "memory-only-test");
+        Check(SpinWait.SpinUntil(() => journal.Snapshot().Contains("Disk journal unavailable"), 5000), "Disk errors degrade to memory logging");
+        Check(journal.Snapshot().Contains("memory-only-test"), "Memory journal survives storage failure");
+    }
+}
+finally { try { Directory.Delete(journalRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

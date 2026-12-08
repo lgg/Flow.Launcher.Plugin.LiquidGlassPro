@@ -94,8 +94,10 @@ internal sealed class DiagnosticJournal : IDisposable
                         string path = Path.Combine(prior[0], name);
                         if (File.Exists(path)) lines.AddRange(File.ReadLines(path));
                     }
+                    var previousLines = lines.Count <= 230 ? lines :
+                        lines.Take(50).Concat(new[] { "... previous session middle events omitted ..." }).Concat(lines.TakeLast(180));
                     Volatile.Write(ref _previous, Path.GetFileName(prior[0]) + Environment.NewLine +
-                        string.Join(Environment.NewLine, lines.TakeLast(180)));
+                        string.Join(Environment.NewLine, previousLines));
                 }
                 catch (Exception ex) { Volatile.Write(ref _previous, "Previous session read failed: " + ex.GetType().Name); }
             }
@@ -140,7 +142,11 @@ internal sealed class DiagnosticJournal : IDisposable
             Volatile.Write(ref _storage, $"Disk journal unavailable ({ex.GetType().Name}, 0x{ex.HResult:X8}); memory journal remains active.");
             _pending.Writer.TryComplete();
         }
-        finally { sink?.Dispose(); }
+        finally
+        {
+            try { sink?.Dispose(); }
+            catch (IOException ex) { Volatile.Write(ref _storage, $"Disk journal close failed (0x{ex.HResult:X8})."); }
+        }
     }
 
     private StreamWriter Open(string name) => new(Path.Combine(SessionPath, name), false, new UTF8Encoding(false));

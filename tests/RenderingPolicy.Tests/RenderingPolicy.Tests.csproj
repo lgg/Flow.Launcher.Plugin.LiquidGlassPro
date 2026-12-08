@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
+    <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
   </ItemGroup>
 </Project>

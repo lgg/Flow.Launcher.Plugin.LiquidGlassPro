@@ -84,3 +84,8 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - With a bright moving test page, verify the underlying pattern actually moves through the glass. If the output is black or incorrect, disable the experiment with `lg dda`. Repeat over a dark page to ensure a genuine dark background does not cause a false rejection.
 
 - Retry over a bright moving test page with the launcher stationary. Confirm the probe ignores initial black frames until both positive controls appear, skips pointer-only frames and reports sample counts. Verify a missing positive control still preserves WGC; the isolated diagnostic device should not map the renderer's context.
+
+## Persistent diagnostics
+
+- Start Flow Launcher, open the test page and confirm the startup journal starts at plugin initialization. Move the launcher between outputs, reproduce fallback or yellow borders, and copy `lg diagnostics` before retrying. Check monitor IDs/bounds, DDA-GATE, DDA-PROBE, WGC session start/stop, GPU resets, worker results and PERF events.
+- Restart Flow Launcher and verify previous startup/recent events appear. Check local files persist, bounded memory and rotating disk segments, and graceful degradation if the log directory is inaccessible. Confirm no captured image content or launcher queries enter logs.
