@@ -48,6 +48,18 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsWindowVisible(IntPtr hwnd);
 
+    internal const int DWMWA_CLOAK = 13;
+    internal const int DWMWA_CLOAKED = 14;
+
+    internal static bool IsWindowCaptureHidden(IntPtr hwnd) => hwnd != IntPtr.Zero &&
+        (!IsWindowVisible(hwnd) || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int flags, sizeof(int)) == 0 && flags != 0));
+
+    internal static int SetWindowCloaked(IntPtr hwnd, bool cloaked)
+    {
+        int value = cloaked ? 1 : 0;
+        return DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref value, sizeof(int));
+    }
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);

@@ -63,6 +63,26 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             action: () => { _controller?.RetryRenderer(); return false; });
 
         AddResult(results, term,
+            title: "Refresh background now",
+            subtitle: "Capture a fresh backdrop without restarting Flow Launcher",
+            keywords: "refresh background recapture snapshot",
+            score: 125,
+            action: () => { _controller?.RefreshBackground(); return false; });
+
+        AddResult(results, term,
+            title: $"Experimental background auto-refresh: {(_settings.ExperimentalSnapshotAutoRefresh ? "ON" : "OFF")}",
+            subtitle: "Refresh snapshot once per second when live capture is unavailable; may flicker",
+            keywords: "live automatic snapshot auto-refresh",
+            score: 115,
+            action: () =>
+            {
+                _settings.ExperimentalSnapshotAutoRefresh = !_settings.ExperimentalSnapshotAutoRefresh;
+                ApplySettings(syncTheme: false);
+                if (_settings.ExperimentalSnapshotAutoRefresh) _controller?.RefreshBackground();
+                return false;
+            });
+
+        AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
             subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
             keywords: "toggle enable disable on off",

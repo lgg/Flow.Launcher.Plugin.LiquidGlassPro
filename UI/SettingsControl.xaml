@@ -150,6 +150,10 @@
                         Checked="OnSettingChanged"
                         Content="Smooth open animation on Alt+Space"
                         Unchecked="OnSettingChanged" />
+                    <CheckBox x:Name="SnapshotAutoRefreshCheck" Margin="0,6,0,0"
+                        Content="Experimental snapshot auto-refresh (1 Hz; may flicker)"
+                        ToolTip="Only used when live desktop capture is unavailable. The launcher is briefly DWM-cloaked to capture a clean background."
+                        Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
                 </StackPanel>
             </Border>
 

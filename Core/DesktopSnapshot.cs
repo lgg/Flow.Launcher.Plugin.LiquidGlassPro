@@ -5,8 +5,8 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-// A one-time capture of a single monitor, only while the launcher HWND is
-// genuinely hidden. Pixels stay in memory and are never logged or saved.
+// A capture of a single monitor only while the launcher HWND is hidden or
+// confirmed DWM-cloaked. Pixels stay in memory; no capture of our visible window.
 internal sealed class DesktopSnapshot
 {
     internal PixelRegion Bounds { get; }
@@ -21,10 +21,38 @@ internal sealed class DesktopSnapshot
         Bounds = bounds; Pixels = pixels; Trigger = trigger;
     }
 
+    internal static DesktopSnapshot? TryCaptureWithCloak(IntPtr hwnd, IntPtr monitor, string trigger, out string detail)
+    {
+        if (Win32Interop.IsWindowCaptureHidden(hwnd)) return TryCapture(hwnd, monitor, trigger, out detail);
+        detail = "Cannot cloak an unknown HWND.";
+        if (hwnd == IntPtr.Zero) return null;
+        int hr = Win32Interop.SetWindowCloaked(hwnd, true);
+        if (hr < 0) { detail = $"DWM cloak failed: 0x{hr:X8}."; return null; }
+        DesktopSnapshot? snapshot = null;
+        try
+        {
+            // TryCapture verifies the cloak before and after the synchronized capture.
+            int sync = Win32Interop.DwmFlush();
+            if (sync < 0) detail = $"DWM cloak sync failed: 0x{sync:X8}.";
+            else snapshot = TryCapture(hwnd, monitor, trigger, out detail);
+        }
+        finally
+        {
+            int restore = Win32Interop.SetWindowCloaked(hwnd, false);
+            if (restore < 0) restore = Win32Interop.SetWindowCloaked(hwnd, false);
+            if (restore < 0)
+            {
+                detail += $" DWM uncloak failed: 0x{restore:X8}; reopen launcher to recover.";
+                snapshot = null;
+            }
+        }
+        return snapshot;
+    }
+
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail)
     {
-        detail = "Snapshot unavailable: HWND is visible or display is unknown.";
-        if (hwnd == IntPtr.Zero || Win32Interop.IsWindowVisible(hwnd) ||
+        detail = "Snapshot unavailable: HWND is neither hidden nor DWM-cloaked, or display is unknown.";
+        if (hwnd == IntPtr.Zero || !Win32Interop.IsWindowCaptureHidden(hwnd) ||
             !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
         var bounds = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
@@ -35,10 +63,9 @@ internal sealed class DesktopSnapshot
             return null;
         }
 
-        // Wait for composition to finish hiding the launcher. Never toggle its
-        // visibility or steal focus to obtain a capture.
+        // Wait for DWM to finish hiding/cloaking the launcher before reading pixels.
         if (Win32Interop.DwmFlush() < 0) { detail = "DWM composition sync failed."; return null; }
-        if (Win32Interop.IsWindowVisible(hwnd)) return null;
+        if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
 
         IntPtr screen = Win32Interop.GetDC(IntPtr.Zero), dc = IntPtr.Zero;
         IntPtr bitmap = IntPtr.Zero, old = IntPtr.Zero;
@@ -55,16 +82,16 @@ internal sealed class DesktopSnapshot
             if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) { detail = "CreateDIBSection failed."; return null; }
             old = Win32Interop.SelectObject(dc, bitmap);
             if (old == IntPtr.Zero || old == new IntPtr(-1)) { detail = "SelectObject failed."; return null; }
-            if (Win32Interop.IsWindowVisible(hwnd)) return null;
+            if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
             bool ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top,
                 Win32Interop.SRCCOPY | Win32Interop.CAPTUREBLT);
             if (!ok) ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top, Win32Interop.SRCCOPY);
-            if (!ok || Win32Interop.IsWindowVisible(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
+            if (!ok || !Win32Interop.IsWindowCaptureHidden(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
 
             Win32Interop.GdiFlush();
             var pixels = new byte[checked(width * height * 4)];
             Marshal.Copy(bits, pixels, 0, pixels.Length);
-            detail = $"Captured {info.Device} ({width}x{height}) while hidden; trigger: {trigger}.";
+            detail = $"Captured {info.Device} ({width}x{height}) while hidden/cloaked; trigger: {trigger}.";
             return new DesktopSnapshot(bounds, pixels, trigger);
         }
         finally

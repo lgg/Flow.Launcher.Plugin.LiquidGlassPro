@@ -31,6 +31,14 @@ internal static class RenderingPolicy
     internal static bool CanUseSnapshot(PixelRegion snapshot, PixelRegion window, double ageSeconds, double maxAgeSeconds) =>
         ageSeconds >= 0 && ageSeconds <= maxAgeSeconds && snapshot.Contains(window);
 
+    internal const double PreShowMaxAgeSeconds = 0.75;
+    internal const double SnapshotMoveDebounceMs = 180;
+    internal const double SnapshotAutoIntervalMs = 1000;
+
+    internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
+        bool automatic, int fps, double lastAttemptMs, double nowMs) =>
+        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= SnapshotAutoIntervalMs);
+
     internal static PixelRegion ClipCapture(int x, int y, int width, int height, int padding, PixelRegion desktop) =>
         new(Math.Max(desktop.Left, x - padding), Math.Max(desktop.Top, y - padding),
             Math.Min(desktop.Right, x + width + padding), Math.Min(desktop.Bottom, y + height + padding));
