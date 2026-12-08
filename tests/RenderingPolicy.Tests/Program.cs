@@ -160,6 +160,8 @@ Check(!RenderingPolicy.CanReuseSnapshotDevice(true, true, true, true, true), "Fa
 Check(RenderingPolicy.BlurTargetSize(701, 12) == 351 && RenderingPolicy.BlurTargetSize(701, 2) == 701, "Large blur uses half-resolution intermediate with odd sizes");
 Check(RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new PixelRegion(-20, 0, 0, 10), new PixelRegion(0, 0, 20, 10) }), "Adjacent outputs cover spanning region");
 Check(!RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new PixelRegion(-20, 0, -1, 10), new PixelRegion(0, 0, 20, 10) }), "Uncovered monitor gap rejected");
+Check(RenderingPolicy.CoversRegion(new PixelRegion(-10, -5, 10, 5), new[] { new PixelRegion(-20, -10, 0, 10), new PixelRegion(0, -10, 20, 10) }), "Negative-coordinate spanning coverage");
+Check(!RenderingPolicy.CoversRegion(new PixelRegion(-10, -5, 10, 5), new[] { new PixelRegion(-20, -10, 0, 10), new PixelRegion(0, 0, 20, 10) }), "Staggered outputs cannot fill uncovered corner");
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {
