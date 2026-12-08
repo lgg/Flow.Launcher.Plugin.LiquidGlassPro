@@ -139,7 +139,8 @@ internal sealed class DdaDesktopCapture
     }
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
-        PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed)
+        PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
+        bool skipUnchanged = false)
     {
         failed = false;
         detail = "DXGI frame pending.";
@@ -186,11 +187,11 @@ internal sealed class DdaDesktopCapture
             }
             if (!ready) return null;
             var key = bounds.ToString() + ":" + string.Join("|", selected.Select(x => $"{x}:{_outputs[x].Revision}"));
-            if (previous is { IsDda: true, GpuTexture: not null } && previous.GpuDevice == device.NativePointer &&
-                previous.GpuRevision == _revision && _lastKey == key)
+            if (_lastKey == key && (skipUnchanged || (previous is { IsDda: true, GpuTexture: not null } &&
+                previous.GpuDevice == device.NativePointer && previous.GpuRevision == _revision)))
             {
                 detail = $"DXGI experimental GPU-direct unchanged; {selected.Length} output(s).";
-                return previous;
+                return skipUnchanged ? null : previous;
             }
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
             long generation = _poolGeneration;
@@ -228,6 +229,9 @@ internal sealed class DdaDesktopCapture
             return null;
         }
     }
+
+    internal void InvalidateComposition() => _lastKey = "";
+    internal bool HasComposition => _lastKey.Length != 0;
 
     private ID3D11Texture2D Rent(int width, int height)
     {

@@ -10,6 +10,10 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
+internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps);
+internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
+
 internal sealed class BackgroundCaptureService : IDisposable
 {
     private readonly CaptureWorker _worker = new();
@@ -18,6 +22,137 @@ internal sealed class BackgroundCaptureService : IDisposable
     private readonly DdaDesktopCapture _dda;
     private readonly DiagnosticJournal _journal;
     private bool? _lastMode;
+    private readonly object _streamGate = new();
+    private DdaStreamRequest? _streamRequest;
+    private DdaStreamPacket? _streamPacket;
+    private long _streamSamples, _streamProduced, _streamDropped;
+    internal long StreamSamples => Interlocked.Read(ref _streamSamples);
+    internal long StreamProduced => Interlocked.Read(ref _streamProduced);
+    internal long StreamDropped => Interlocked.Read(ref _streamDropped);
+    internal bool DdaStreamActive { get { lock (_streamGate) return _streamRequest != null; } }
+
+    internal bool UpdateDdaStream(DdaStreamRequest request)
+    {
+        lock (_streamGate)
+        {
+            if (_streamRequest == null) return false;
+            _streamRequest = request;
+            return true;
+        }
+    }
+
+    internal DdaStreamPacket? TakeDdaPacket()
+    {
+        lock (_streamGate)
+        {
+            var packet = _streamPacket;
+            _streamPacket = null;
+            return packet;
+        }
+    }
+
+    private void PublishDdaPacket(long epoch, DdaStreamPacket packet)
+    {
+        lock (_streamGate)
+        {
+            if (epoch != Volatile.Read(ref _epoch) || _streamRequest?.Generation != packet.Generation)
+            { packet.Result.Snapshot?.ReleaseGpu(); return; }
+            if (_streamPacket != null)
+            {
+                _streamPacket.Result.Snapshot?.ReleaseGpu();
+                Interlocked.Increment(ref _streamDropped);
+            }
+            _streamPacket = packet;
+        }
+    }
+
+    // One long-lived job owns the duplication sessions. The UI only updates
+    // geometry/settings and consumes the latest completed immutable texture.
+    internal bool StartDdaStream(DdaStreamRequest request, ID3D11Device device)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+        { device.Dispose(); return false; }
+        Volatile.Write(ref _stopRequested, 0);
+        long epoch = Volatile.Read(ref _epoch);
+        lock (_streamGate) _streamRequest = request;
+        long queued = Stopwatch.GetTimestamp();
+        _ = _worker.Submit(() =>
+        {
+            long generation = request.Generation;
+            try
+            {
+                if (epoch != Volatile.Read(ref _epoch)) return false;
+                _capture.Close();
+                _lastMode = true;
+                _dda.InvalidateComposition();
+                _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms");
+                long pendingSince = Environment.TickCount64;
+                double next = 0;
+                var clock = Stopwatch.StartNew();
+                while (epoch == Volatile.Read(ref _epoch))
+                {
+                    DdaStreamRequest? current;
+                    lock (_streamGate) current = _streamRequest;
+                    if (current == null) break;
+                    if (current.Generation != generation)
+                    {
+                        generation = current.Generation;
+                        _dda.InvalidateComposition();
+                        pendingSince = Environment.TickCount64;
+                    }
+                    double now = clock.Elapsed.TotalMilliseconds;
+                    if (now < next)
+                    {
+                        Thread.Sleep(Math.Clamp((int)Math.Ceiling(next - now), 1, 8));
+                        continue;
+                    }
+                    double interval = RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0);
+                    next = now + interval;
+                    var started = Stopwatch.GetTimestamp();
+                    var snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
+                        current.Physical, null, out string detail, out bool failed, skipUnchanged: true);
+                    double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    Interlocked.Increment(ref _streamSamples);
+                    if (snapshot != null)
+                    {
+                        pendingSince = Environment.TickCount64;
+                        Interlocked.Increment(ref _streamProduced);
+                        PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed)));
+                    }
+                    else if (failed || (!_dda.HasComposition && Environment.TickCount64 - pendingSince >= 750))
+                    {
+                        PublishDdaPacket(epoch, new(current.Generation, new(null, false, detail, elapsed, true)));
+                        break;
+                    }
+                    else if (elapsed > 50)
+                        _journal.Write("DDA-STREAM", $"Slow capture {elapsed:F1}ms; {detail}");
+                    // Skip missed deadlines instead of emitting a catch-up burst.
+                    if (clock.Elapsed.TotalMilliseconds > next + interval) next = clock.Elapsed.TotalMilliseconds;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                PublishDdaPacket(epoch, new(generation, new(null, false, $"DXGI stream failed: {ex.Message} (0x{ex.HResult:X8}).", 0, true)));
+                return false;
+            }
+            finally
+            {
+                try { _dda.Close(); device.Dispose(); }
+                catch (Exception ex) { _journal.Write("DDA-STREAM", $"Cleanup failed: {ex.Message}"); }
+                finally
+                {
+                    lock (_streamGate)
+                    {
+                        if (epoch == Volatile.Read(ref _epoch)) _streamRequest = null;
+                    }
+                    _journal.Write("DDA-STREAM", $"Stopped epoch={epoch}");
+                    Volatile.Write(ref _busy, 0);
+                }
+            }
+        });
+        return true;
+    }
     internal BackgroundCaptureService(DiagnosticJournal journal)
     {
         _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal);
@@ -108,6 +243,12 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
         long epoch = Interlocked.Increment(ref _epoch);
+        lock (_streamGate)
+        {
+            _streamRequest = null;
+            _streamPacket?.Result.Snapshot?.ReleaseGpu();
+            _streamPacket = null;
+        }
         _journal.Write("WORKER", $"Stop requested; epoch={epoch}; busy={IsBusy}");
         _ = _worker.Submit(() =>
         {

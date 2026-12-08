@@ -159,6 +159,7 @@ internal sealed class GlassController : IDisposable
                 ResetDda(retry: true, reason: "settings disabled live/experimental capture");
                 if (wasActive) RequestSnapshotRefresh("DXGI disabled; restore WGC", 0);
             }
+            RequestSnapshotRefresh("settings updated", 0);
             ApplyVisualProperties();
             RenderFrameNow();
         });
@@ -597,7 +598,7 @@ internal sealed class GlassController : IDisposable
     }
 
     private bool SnapshotRefreshDue(double now) =>
-        !_snapshotCaptureInProgress && RenderingPolicy.ShouldRefreshSnapshot(CanCapture, _logicalVisible, _snapshotRefreshPending,
+        !_snapshotCaptureInProgress && (!_backgroundCapture.DdaStreamActive || _snapshotRefreshPending) && RenderingPolicy.ShouldRefreshSnapshot(CanCapture, _logicalVisible, _snapshotRefreshPending,
             _snapshotRefreshDueMs, _settings.LiveWindowBackgroundRefresh && !SystemParameters.HighContrast,
             _settings.RefreshFps, _lastSnapshotAttemptMs, now, _consecutiveCaptureFailures);
 
@@ -625,6 +626,7 @@ internal sealed class GlassController : IDisposable
     private void OnBackgroundTimer(object? sender, EventArgs e)
     {
         if (_disposed || !_logicalVisible || _window?.IsVisible != true) return;
+        DrainDdaStream();
         // Keep reporting zero FPS and pending worker age even when no frame is presented.
         UpdateFpsSample();
         // The timer schedules capture independently, not another WPF present.
@@ -647,6 +649,7 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
+        DrainDdaStream();
         bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds);
         bool ddaDue = !_ddaAttempted && _ddaProbe == null && !_ddaVerified && _settings.ExperimentalDdaExclusion &&
             _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 && _insideVerifiedMonitor &&
@@ -976,7 +979,7 @@ internal sealed class GlassController : IDisposable
 
     private void BeginSnapshotCapture(IntPtr monitor, PixelRegion windowRegion, string trigger)
     {
-        if (_snapshotCaptureInProgress || _backgroundCapture.IsBusy || _hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
+        if (_snapshotCaptureInProgress || _hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
         // Do not start a yellow-border WGC session during the short native
         // cloak period when an already-verified output can use cached DDA.
         TryActivateCachedDda(windowRegion);
@@ -995,6 +998,24 @@ internal sealed class GlassController : IDisposable
         var region = RenderingPolicy.ClipCapture(windowRegion.Left, windowRegion.Top,
             windowRegion.Right - windowRegion.Left, windowRegion.Bottom - windowRegion.Top,
             RenderingPolicy.SnapshotPaddingPx, display);
+        if (_ddaVerified)
+        {
+            var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
+                _verifiedDdaOutputs.ToArray(), _physicalOutputs, _settings.RefreshFps);
+            if (_backgroundCapture.UpdateDdaStream(request)) return;
+            if (_backgroundCapture.IsBusy) { RequestSnapshotRefresh("waiting for capture worker", 16); return; }
+            var ddaDevice = _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
+                (windowRegion.Top + windowRegion.Bottom) / 2);
+            if (ddaDevice == null)
+            {
+                HandleSnapshotResult(new(null, false, "DXGI renderer device unavailable.", 0, true), _captureGeneration, _hwnd);
+                return;
+            }
+            if (!_backgroundCapture.StartDdaStream(request, ddaDevice))
+                RequestSnapshotRefresh("waiting for DXGI stream", 16);
+            return;
+        }
+        if (_backgroundCapture.IsBusy) { RequestSnapshotRefresh("waiting for capture worker", 16); return; }
         _snapshotCaptureInProgress = true;
         long generation = _captureGeneration;
         IntPtr hwnd = _hwnd;
@@ -1003,7 +1024,7 @@ internal sealed class GlassController : IDisposable
             var device = _usingGpuPath && _allowDirectCapture ? _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
                 (windowRegion.Top + windowRegion.Bottom) / 2) : null;
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
-                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device, _ddaVerified, _ddaVerified ? _verifiedDdaOutputs.ToArray() : null, _physicalOutputs);
+                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device);
             if (task == null) { _snapshotCaptureInProgress = false; return; }
             _ = CompleteSnapshotCaptureAsync(task, generation, hwnd, _window!.Dispatcher);
         }
@@ -1024,6 +1045,18 @@ internal sealed class GlassController : IDisposable
         await dispatcher.InvokeAsync(() =>
         {
             _snapshotCaptureInProgress = false;
+            HandleSnapshotResult(result, generation, hwnd);
+        }, DispatcherPriority.Render);
+    }
+
+    private void DrainDdaStream()
+    {
+        var packet = _backgroundCapture.TakeDdaPacket();
+        if (packet != null) HandleSnapshotResult(packet.Result, packet.Generation, _hwnd);
+    }
+
+    private void HandleSnapshotResult(BackgroundCaptureResult result, long generation, IntPtr hwnd)
+    {
             if (_logicalVisible && !_disposed) HookRenderingLoop();
             if (_disposed || _hwnd != hwnd ||
                 !RenderingPolicy.CanAcceptCapture(generation, _captureGeneration, _logicalVisible, CanCapture))
@@ -1086,7 +1119,6 @@ internal sealed class GlassController : IDisposable
                     ReplaceSnapshot(_openingSnapshot);
                 _forceNextRender = true;
             }
-        }, DispatcherPriority.Render);
     }
 
     private Color GetTint() => _settings.StyleMode == GlassStyleMode.LightFrost
@@ -1402,7 +1434,8 @@ internal sealed class GlassController : IDisposable
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
              $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}; consecutive: {_gpuRenderer.ConsecutivePresentationDeferrals}; lock wait ms: {_gpuRenderer.LastPresentationWaitMs:F1}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
-            $"Capture worker: {(_snapshotCaptureInProgress ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
+            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}",
+            $"Capture worker: {(_backgroundCapture.IsBusy ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
