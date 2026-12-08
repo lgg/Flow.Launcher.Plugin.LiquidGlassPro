@@ -89,6 +89,13 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             action: () => ApplyPreset(GlassPreset.PrismEdge));
 
         AddResult(results, term,
+            title: "Preset: Eco (15 FPS)",
+            subtitle: "Lower refresh rate, static highlights and lighter blur",
+            keywords: "preset eco battery performance low power",
+            score: 89,
+            action: () => ApplyPreset(GlassPreset.Eco));
+
+        AddResult(results, term,
             title: $"Mirror Light Sweep: {_settings.MirrorSweep}",
             subtitle: "Cycle sweeping mirror beam (Continuous → Once on Open → Off)",
             keywords: "mirror sweep shine beam gloss animation",

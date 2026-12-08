@@ -1,0 +1,25 @@
+# Rendering regression checklist
+
+Run on Windows 10 22H2 and Windows 11 with Flow Launcher 2.x. Compare against the upstream build using identical window size and presets. In Task Manager observe CPU, GPU 3D/Copy and dedicated/shared memory; record actual values instead of assuming a speedup.
+
+| Scenario | Expected result |
+|---|---|
+| 15/30/60/120 FPS with continuous sweep | Configured cap applies to animation; frame cadence bounded by display composition |
+| 0 FPS, any sweep setting | Static image; refresh after opening, geometry or settings changes; no continuous sweep |
+| Static desktop with no sweep | No optical draws after capture/contrast settle |
+| Static desktop with animated sweep | Blur reused between desktop updates |
+| GPU adaptive contrast | Nonblocking staging read; no CPU wait for luminance |
+| CPU fallback | Max 15 FPS for regular refresh, unchanged pixels skip blur |
+| Eco preset | 15 FPS, no sweep, no open animation, 8 px blur |
+| Hide/reopen repeatedly | No background capture while hidden; new backdrop on open |
+| Secondary display to left/above primary | Correct background with negative origin |
+| Different DPI (100/150/200%) | Correct region, radius and position after moving |
+| Window spans two outputs | GDI region upload, no clipped/wrong-monitor image |
+| Portrait monitor | GDI path, correct orientation |
+| DisplayLink dock or hybrid GPU | GPU upload fallback or WPF fallback; no crash or stale image |
+| Disconnect/reconnect monitor, resolution change | Reinitialize capture; next visible frame uses current topology |
+| Lock/unlock and sleep/resume | No dead renderer; reopen recovers |
+| Desktop gap/offscreen padding | No out-of-bounds GPU copies; no stale uninitialized pixels |
+| Change theme/blur/contrast settings | Current visual settings take effect; no stale cached blur |
+
+Manual hardware results are required before claiming DisplayLink compatibility.

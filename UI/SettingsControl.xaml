@@ -63,6 +63,7 @@
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetFrostedObsidian" Content="Clear Dark (Crystal)" />
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetArcticFrost" Content="Regular Light (Arctic Frost)" />
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetPrismEdge" Content="Prism Edge (Hero)" />
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetEco" Content="Eco (15 FPS)" />
             </WrapPanel>
 
             <!-- Style Mode & Mirror Sweep -->

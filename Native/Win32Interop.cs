@@ -44,6 +44,15 @@ internal static class Win32Interop
         public BITMAPINFOHEADER bmiHeader;
     }
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int index);
+
+    public static IntPtr MonitorAt(int x, int y) =>
+        MonitorFromPoint(new POINT { X = x, Y = y }, 2);
+
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);

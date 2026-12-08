@@ -67,7 +67,7 @@ public partial class SettingsControl : UserControl
         TintOpacityVal.Text = $"{_settings.TintOpacity:0.00}";
         RimVal.Text = $"{_settings.RimHighlight:0.00}";
         VibrancyVal.Text = $"{_settings.Vibrancy:0.00}";
-        FpsVal.Text = _settings.RefreshFps == 0 ? "Open" : (_settings.RefreshFps >= 60 ? "VSync" : $"{_settings.RefreshFps}");
+        FpsVal.Text = _settings.RefreshFps == 0 ? "Open" : (_settings.RefreshFps.ToString());
     }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)
@@ -133,6 +133,7 @@ public partial class SettingsControl : UserControl
     private void OnPresetCrystalDark(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.CrystalDark);
     private void OnPresetFrostedObsidian(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.FrostedObsidian);
     private void OnPresetArcticFrost(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.ArcticFrost);
+    private void OnPresetEco(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.Eco);
     private void OnPresetPrismEdge(object sender, RoutedEventArgs e) => ApplyPreset(GlassPreset.PrismEdge);
 
     private void OnSyncThemeClick(object sender, RoutedEventArgs e)

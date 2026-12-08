@@ -57,7 +57,7 @@ Standard Flow Launcher `.xaml` themes can only toggle Windows DWM Acrylic/Mica b
 
 | Capability | Implementation |
 | :--- | :--- |
-| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` (with automatic `BitBlt` GPU upload fallback) → 2-pass bilinear-merged separable Gaussian blur (`BlurH` → `BlurV`) → `ps_5_0` optical shader → `D3DImage` at VSync (0% GPU/CPU when hidden). |
+| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` crops the needed region directly (with `BitBlt` upload fallback for unsupported/spanning outputs); cached blur and optical passes run only when needed. Rendering pauses when hidden. |
 | **Quartic Squircle + Snell Refraction** | Models the glass bezel as $f(x) = (1 - (1 - x)^4)^{1/4}$ and ray-traces BK7 crown glass ($n_d = 1.5168$) weighted by $(1 - \text{Fresnel})$ with padded capture bounds (`u_PaddingPx`) so rim refraction never clips. |
 | **BK7 Cauchy Edge Dispersion** | Applies Fraunhofer spectral ratios ($656\text{nm}$ Red, $588\text{nm}$ Green, $486\text{nm}$ Blue) strictly inside the curved bezel while keeping the interior razor-sharp. |
 | **Adaptive Luminance Compression** | Uses Control Center-calibrated tone compression ($0.58L + 34/255$) plus live backdrop sampling so white or dark typography remains legible over bright apps or dark wallpapers. |
@@ -76,9 +76,10 @@ Press **`Alt+Space`** and type **`lg`** to control everything on the fly:
 - **Preset: Clear Dark (Crystal)** — Crisp low-blur crystal lens (`3.5px`) with luminous rim highlight
 - **Preset: Regular Light (Arctic Frost)** — Airy `#F8F8FA` frosted glass with dark typography
 - **Preset: Prism Edge (Hero)** — Exaggerated BK7 Cauchy RGB edge dispersion & deep convex lens
+- **Preset: Eco (15 FPS)** — lower refresh rate, static highlights and lighter blur for integrated GPUs
 - **Toggle Liquid Glass On / Off**, **Switch Dark ↔ Light Frost**, **Toggle Adaptive Contrast**, or **Open Settings**
 
-You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell Refraction**, **Cauchy Dispersion**, **Neutral Scrim Opacity**, **Specular Rim**, **Backdrop Saturation**, and **GPU Refresh Rate (VSync / FPS)** in **Flow Launcher Settings → Plugins → Liquid Glass Pro**.
+You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell Refraction**, **Cauchy Dispersion**, **Neutral Scrim Opacity**, **Specular Rim**, **Backdrop Saturation**, and **GPU Refresh Rate (FPS; 0 = update on open/geometry/settings only)** in **Flow Launcher Settings → Plugins → Liquid Glass Pro**.
 
 ---
 
@@ -106,6 +107,10 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 - **GPU:** Direct3D 11-compatible GPU *(automatically falls back to `ps_2_0` WPF `ShaderEffect` if D3D11/D3D9Ex is unavailable)*
 
 ---
+
+## Multiple displays and performance
+
+The GPU renderer rebinds when the launcher moves to another monitor or Windows reports a display change. Capture uses physical desktop coordinates, including negative monitor origins. A region crossing multiple outputs, a rotated display, or an unsupported duplication adapter uses desktop-region BitBlt with GPU upload. If the GPU path is unavailable, the WPF fallback caps CPU capture at 15 FPS and reuses the blurred image for unchanged pixels. DisplayLink and mixed-DPI configurations should be verified on actual hardware.
 
 ## Building from Source
 

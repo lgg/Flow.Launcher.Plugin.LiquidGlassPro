@@ -14,7 +14,8 @@ public enum GlassPreset
     CrystalDark = 1,
     FrostedObsidian = 2,
     ArcticFrost = 3,
-    PrismEdge = 4
+    PrismEdge = 4,
+    Eco = 5
 }
 
 public enum MirrorSweepMode
@@ -110,6 +111,15 @@ public sealed class PluginSettings
                 SweepIntensity = 0.18;
                 AdaptiveContrast = true;
                 LightTintHex = "#F8F8FA";
+                break;
+
+            case GlassPreset.Eco:
+                ApplyPreset(GlassPreset.CrystalDark);
+                Preset = GlassPreset.Eco;
+                RefreshFps = 15;
+                MirrorSweep = MirrorSweepMode.Off;
+                SmoothOpenAnimation = false;
+                BlurRadius = 8.0;
                 break;
 
             case GlassPreset.PrismEdge:

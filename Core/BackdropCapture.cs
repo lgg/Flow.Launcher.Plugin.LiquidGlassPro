@@ -17,6 +17,8 @@ public sealed class BackdropCapture : IDisposable
     private IntPtr _dibBits;
     private IntPtr _oldBitmap;
     private byte[] _blurScratch = [];
+    private byte[] _lastPixels = [];
+    private int _lastBlur = -1;
     private bool _disposed;
 
     public WriteableBitmap? Bitmap => _bitmap;
@@ -54,6 +56,7 @@ public sealed class BackdropCapture : IDisposable
 
         try
         {
+            new Span<byte>((void*)_dibBits, checked(width * height * 4)).Clear();
             bool ok = Win32Interop.BitBlt(
                 _memDc, 0, 0, width, height,
                 screenDc, srcX, srcY,
@@ -70,7 +73,12 @@ public sealed class BackdropCapture : IDisposable
         double dpiScale = width / Math.Max(1.0, target.ActualWidth);
         int blurPx = (int)Math.Round(Math.Clamp(blurRadiusDip * dpiScale, 0, 40));
 
-        int byteCount = width * height * 4;
+        int byteCount = checked(width * height * 4);
+        var pixels = new ReadOnlySpan<byte>((void*)_dibBits, byteCount);
+        if (_lastBlur == blurPx && pixels.SequenceEqual(_lastPixels)) return true;
+        if (_lastPixels.Length != byteCount) _lastPixels = new byte[byteCount];
+        pixels.CopyTo(_lastPixels);
+        _lastBlur = blurPx;
         _bitmap.Lock();
         try
         {
@@ -209,13 +217,15 @@ public sealed class BackdropCapture : IDisposable
 
     private void EnsureBuffers(int width, int height)
     {
-        if (_bitmap != null && _width == width && _height == height)
+        if (_bitmap != null && _dibBits != IntPtr.Zero && _width == width && _height == height)
             return;
 
         ReleaseGdiBuffers();
 
         _width = width;
         _height = height;
+        _lastPixels = [];
+        _lastBlur = -1;
 
         IntPtr screenDc = Win32Interop.GetDC(IntPtr.Zero);
         try

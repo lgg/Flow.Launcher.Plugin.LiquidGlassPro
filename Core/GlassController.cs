@@ -38,6 +38,9 @@ internal sealed class GlassController : IDisposable
     private LiquidGlassEffect? _fallbackEffect;
     private PixelShader? _fallbackPixelShader;
     private bool _usingGpuPath = true;
+    private IntPtr _lastMonitor;
+    private HwndSource? _windowSource;
+    private double _lastCpuRenderMs = double.NegativeInfinity;
 
     private readonly Stopwatch _frameClock = Stopwatch.StartNew();
     private readonly Stopwatch _openSweepClock = new();
@@ -109,6 +112,7 @@ internal sealed class GlassController : IDisposable
                 return;
             }
 
+            HookDisplayMessages();
             _rootBorder = rootBorder;
             _originalBorderBackground = rootBorder.Background;
             _originalBorderThickness = rootBorder.BorderThickness;
@@ -213,6 +217,7 @@ internal sealed class GlassController : IDisposable
                 if (_hwnd != IntPtr.Zero && _excludeFromCaptureOk)
                     Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
 
+                if (!_usingGpuPath) { _gpuRenderer.Reset(); _usingGpuPath = true; }
                 _forceNextRender = true;
                 _openSweepClock.Restart();
                 HookRenderingLoop();
@@ -256,6 +261,10 @@ internal sealed class GlassController : IDisposable
     private void DetachInternal()
     {
         UnhookRenderingLoop();
+        _windowSource?.RemoveHook(OnDisplayMessage);
+        _windowSource = null;
+        _gpuRenderer.Reset();
+        _lastMonitor = IntPtr.Zero;
 
         if (_window != null)
         {
@@ -333,15 +342,36 @@ internal sealed class GlassController : IDisposable
     {
         if (_window is null) return;
         _hwnd = new WindowInteropHelper(_window).Handle;
+        HookDisplayMessages();
         if (_hwnd != IntPtr.Zero)
             _excludeFromCaptureOk = Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_EXCLUDEFROMCAPTURE);
+    }
+
+    private void HookDisplayMessages()
+    {
+        if (_hwnd == IntPtr.Zero || _windowSource != null) return;
+        _windowSource = HwndSource.FromHwnd(_hwnd);
+        _windowSource?.AddHook(OnDisplayMessage);
+    }
+
+    private IntPtr OnDisplayMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == 0x007E || (msg == 0x0219 && wParam.ToInt64() == 7)) // display change / device nodes changed
+        {
+            _gpuRenderer.Reset();
+            _usingGpuPath = true;
+            _lastMonitor = IntPtr.Zero;
+            _forceNextRender = true;
+        }
+        else if (msg == 0x02E0) // DPI changed
+            _forceNextRender = true;
+        return IntPtr.Zero;
     }
 
     private void OnWindowGeometryChanged(object? sender, EventArgs e)
     {
         ReassertTransparentSurface();
         _forceNextRender = true;
-        RenderFrameNow();
     }
 
     private void HookRenderingLoop()
@@ -366,20 +396,17 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
-        if (_settings.RefreshFps <= 0 && !_forceNextRender && _settings.MirrorSweep != MirrorSweepMode.Continuous)
-            return;
-
-        bool isAnimatingSweep = _settings.MirrorSweep == MirrorSweepMode.Continuous
-            || (_settings.MirrorSweep == MirrorSweepMode.OnOpen && _openSweepClock.IsRunning && _openSweepClock.Elapsed.TotalSeconds < 1.15);
-
-        if (!isAnimatingSweep && _settings.RefreshFps is > 0 and < 60 && !_forceNextRender)
+        // Apply the same frame limit to every animation. 0 means update on demand.
+        int fps = Math.Clamp(_settings.RefreshFps, 0, 120);
+        if (fps == 0 && !_forceNextRender)
         {
-            double minIntervalMs = 1000.0 / Math.Clamp(_settings.RefreshFps, 5, 59);
-            double nowMs = _frameClock.Elapsed.TotalMilliseconds;
-            if (nowMs - _lastRenderMs < minIntervalMs)
-                return;
+            if (!_usingGpuPath || !_gpuRenderer.HasPendingLuminance) return;
+            fps = 15; // deferred, non-blocking contrast sample
         }
-
+        if (!_usingGpuPath && fps > 0) fps = Math.Min(fps, 15);
+        if (!_forceNextRender && fps > 0 &&
+            _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs < 1000.0 / fps - 0.5)
+            return;
         RenderFrameNow();
     }
 
@@ -396,6 +423,7 @@ internal sealed class GlassController : IDisposable
 
         ReassertTransparentSurface();
         _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
+        bool force = _forceNextRender;
         _forceNextRender = false;
 
         if (_rootBorder.ActualWidth < 2 || _rootBorder.ActualHeight < 2)
@@ -418,17 +446,26 @@ internal sealed class GlassController : IDisposable
         int pxH = Math.Max(2, (int)Math.Round(br.Y - tl.Y));
         double dpiScale = pxW / Math.Max(1.0, _rootBorder.ActualWidth);
 
+        var monitor = Win32Interop.MonitorAt(screenX + pxW / 2, screenY + pxH / 2);
+        if (monitor != _lastMonitor)
+        {
+            _lastMonitor = monitor;
+            _usingGpuPath = true;
+            force = true;
+        }
+
         if (_usingGpuPath)
         {
-            float sweepPos = ComputeSweepPosition();
+            float sweepPos = _settings.RefreshFps == 0 ? -10.0f : ComputeSweepPosition();
             bool gpuOk = false;
             try
             {
-                gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, sweepPos, _settings);
+                gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, sweepPos, _settings, force);
             }
             catch (Exception ex)
             {
                 _api.LogError(nameof(GlassController), $"GPU render exception: {ex.Message}");
+                _gpuRenderer.Reset();
                 _usingGpuPath = false;
             }
 
@@ -446,13 +483,12 @@ internal sealed class GlassController : IDisposable
                 _usingGpuPath = false;
                 _api.LogWarn(nameof(GlassController), "Switching to ps_2_0 ShaderEffect fallback.");
             }
-            else if (_usingGpuPath)
-            {
-                return;
-            }
+            // A missing first frame must not leave the launcher blank.
         }
 
-        // Graceful fallback if GPU D3D11/D3D9Ex is unavailable
+        // Limit the expensive CPU blur independently of GPU animation settings.
+        if (!force && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15) return;
+        _lastCpuRenderMs = _lastRenderMs;
         if (_fallbackCapture.CaptureBehindWindow(_rootBorder, _settings.BlurRadius) && _fallbackCapture.Bitmap != null)
         {
             EnsureFallbackEffect();
