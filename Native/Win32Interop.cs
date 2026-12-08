@@ -63,6 +63,10 @@ internal static class Win32Interop
     [DllImport("dwmapi.dll")]
     internal static extern int DwmFlush();
 
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GdiFlush();
+
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
 

@@ -260,6 +260,7 @@ internal sealed class GlassController : IDisposable
             {
                 UnhookRenderingLoop();
                 CancelProbe(resetAttempt: true);
+                if (_snapshotActive) _gpuRenderer.Reset();
                 _snapshotActive = false;
                 _desktopSnapshot = null;
                 _presentedFps = 0;
@@ -517,7 +518,7 @@ internal sealed class GlassController : IDisposable
             screenX + pxW <= info.Monitor.Right && screenY + pxH <= info.Monitor.Bottom;
         var windowRegion = new PixelRegion(screenX, screenY, screenX + pxW, screenY + pxH);
         DesktopSnapshot? snapshot = null;
-        if (!CanCapture && _desktopSnapshot is { } candidate &&
+        if (!CanCapture && !SystemParameters.HighContrast && _desktopSnapshot is { } candidate &&
             (_snapshotActive ? candidate.Bounds.Contains(windowRegion) :
                 RenderingPolicy.CanUseSnapshot(candidate.Bounds, windowRegion, candidate.AgeSeconds, MaxSnapshotAgeOnOpenSeconds)))
             snapshot = candidate;
@@ -601,7 +602,7 @@ internal sealed class GlassController : IDisposable
 
     private void CaptureHiddenSnapshot(IntPtr preferredMonitor, string trigger)
     {
-        if (_disposed || !_settings.Enabled || _hwnd == IntPtr.Zero || Win32Interop.IsWindowVisible(_hwnd)) return;
+        if (_disposed || !_settings.Enabled || SystemParameters.HighContrast || _hwnd == IntPtr.Zero || Win32Interop.IsWindowVisible(_hwnd)) return;
         IntPtr monitor = preferredMonitor;
         if (monitor == IntPtr.Zero && Win32Interop.GetWindowRect(_hwnd, out var rect))
             monitor = Win32Interop.MonitorAt(rect.Left + (rect.Right - rect.Left) / 2, rect.Top + (rect.Bottom - rect.Top) / 2);

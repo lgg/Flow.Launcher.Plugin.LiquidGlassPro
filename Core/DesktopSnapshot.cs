@@ -37,7 +37,7 @@ internal sealed class DesktopSnapshot
 
         // Wait for composition to finish hiding the launcher. Never toggle its
         // visibility or steal focus to obtain a capture.
-        Win32Interop.DwmFlush();
+        if (Win32Interop.DwmFlush() < 0) { detail = "DWM composition sync failed."; return null; }
         if (Win32Interop.IsWindowVisible(hwnd)) return null;
 
         IntPtr screen = Win32Interop.GetDC(IntPtr.Zero), dc = IntPtr.Zero;
@@ -61,6 +61,7 @@ internal sealed class DesktopSnapshot
             if (!ok) ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top, Win32Interop.SRCCOPY);
             if (!ok || Win32Interop.IsWindowVisible(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
 
+            Win32Interop.GdiFlush();
             var pixels = new byte[checked(width * height * 4)];
             Marshal.Copy(bits, pixels, 0, pixels.Length);
             detail = $"Captured {info.Device} ({width}x{height}) while hidden; trigger: {trigger}.";
