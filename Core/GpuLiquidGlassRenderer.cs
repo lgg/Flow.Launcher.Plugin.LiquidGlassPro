@@ -73,6 +73,12 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private RawRect _outputBounds;
     private IntPtr _monitor;
     private bool _usingDefaultAdapter;
+    private byte[]? _vsBytecode, _blurBytecode, _glassBytecode;
+    private int _blurW, _blurH;
+    private double _lastSubmitMs;
+    internal double LastSubmitMs => _lastSubmitMs;
+    internal int DeviceInitializations { get; private set; }
+    internal int DeviceReuses { get; private set; }
     private bool _gdiOnly;
     private DesktopSnapshot? _uploadedSnapshot;
     private long _presentedFrames;
@@ -180,6 +186,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             _initialized = true;
+            DeviceInitializations++;
             _journal.Write("GPU", $"Initialized adapter={AdapterName}; DXGI={_dxgiSupported}; defaultAdapter={_usingDefaultAdapter}; D3DImage front={_d3dImage.IsFrontBufferAvailable}");
             return true;
         }
@@ -295,7 +302,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private bool CompileShaders()
     {
         const string res = "Flow.Launcher.Plugin.LiquidGlassPro.Shaders.LiquidGlassGpu.hlsl";
-        byte[]? vsBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "FullscreenVS", "vs_5_0", out string? vsErr);
+        string? vsErr = null;
+        byte[]? vsBytes = _vsBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "FullscreenVS", "vs_5_0", out vsErr);
         if (vsBytes is null)
         {
             LastFailure = $"VS compile failed: {vsErr}";
@@ -304,7 +312,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             return false;
         }
 
-        byte[]? blurBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "SeparableBlurPS", "ps_5_0", out string? blurErr);
+        string? blurErr = null;
+        byte[]? blurBytes = _blurBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "SeparableBlurPS", "ps_5_0", out blurErr);
         if (blurBytes is null)
         {
             LastFailure = $"BlurPS compile failed: {blurErr}";
@@ -313,7 +322,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             return false;
         }
 
-        byte[]? glassBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassPS", "ps_5_0", out string? glassErr);
+        string? glassErr = null;
+        byte[]? glassBytes = _glassBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassPS", "ps_5_0", out glassErr);
         if (glassBytes is null)
         {
             LastFailure = $"LiquidGlassPS compile failed: {glassErr}";
@@ -340,10 +350,38 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _uploadedSnapshot = null;
     }
 
+    private void SelectOutput(IntPtr monitor, bool snapshotMode)
+    {
+        if (monitor == _monitor && snapshotMode == _gdiOnly) return;
+        if (RenderingPolicy.CanReuseSnapshotDevice(_initialized, _failedPermanently, _usingDefaultAdapter, _gdiOnly, snapshotMode))
+        {
+            DeviceReuses++;
+            _journal.Write("GPU", $"Reuse default snapshot device across outputs 0x{_monitor.ToInt64():X} -> 0x{monitor.ToInt64():X}; adapter={AdapterName}");
+            _hasCapture = false; _hasCapturedOnce = false; _uploadedSnapshot = null;
+            _blurValid = false; _outputValid = false;
+        }
+        else Reset();
+        _monitor = monitor; _gdiOnly = snapshotMode;
+    }
+
+    // Drop the previous opening's contents without destroying the device,
+    // compiled shaders or shared presentation allocation. Capture is stopped
+    // separately by the controller; no frames are produced while hidden.
+    internal void SuspendSnapshot()
+    {
+        if (!_gdiOnly) { Reset(); return; }
+        _uploadedSnapshot = null;
+        _hasCapture = false; _hasCapturedOnce = false;
+        _blurValid = false; _outputValid = false;
+        _lumaDirty = true; _sampledLuminance = 0.2;
+        CaptureBackend = "Suspended";
+        _journal.Write("GPU", "Snapshot rendering suspended; device retained.");
+    }
+
     internal unsafe ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
     {
         var monitor = Win32Interop.MonitorAt(x, y);
-        if (monitor != _monitor || !_gdiOnly) { Reset(); _monitor = monitor; _gdiOnly = true; }
+        SelectOutput(monitor, true);
         if (!EnsureInitialized(x, y)) return null;
         try
         {
@@ -380,12 +418,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (winPxW < 2 || winPxH < 2) return false;
 
         var monitor = Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
-        if (monitor != _monitor || gdiOnly != _gdiOnly)
-        {
-            Reset();
-            _monitor = monitor;
-            _gdiOnly = gdiOnly;
-        }
+        SelectOutput(monitor, gdiOnly);
         if (_failedPermanently || (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2)))
             return false;
 
@@ -417,7 +450,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int actualPadLeft = winScreenX - capLeft, actualPadTop = winScreenY - capTop;
         bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop ||
             capW != _lastCapW || capH != _lastCapH;
-        EnsureCaptureTargets(capW, capH);
+        float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
+        EnsureCaptureTargets(capW, capH, blurPx);
         bool resizeOutput = _outputTex11 == null || _outW != winPxW || _outH != winPxH;
         if (geometryChanged || (force && snapshot == null) || !ReferenceEquals(_uploadedSnapshot, snapshot))
         {
@@ -469,7 +503,6 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
         else _lumaDirty = false;
 
-        float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
         bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
         bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
         if (!opticalChanged) return true;
@@ -494,8 +527,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 _outputValid = false;
                 return false;
             }
+            var submission = System.Diagnostics.Stopwatch.StartNew();
             RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
                 dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
             // Publish the new shared surface only after its first complete frame.
             if (_presentedSurface != _sharedSurf9!.NativePointer)
             {
@@ -672,7 +707,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             // Pass 1: Horizontal Gaussian Blur -> _blurHRtv
             UpdateBlurCB(1.0f / capW, 1.0f / capH, 1.0f, 0.0f, blurPx);
-            ctx.RSSetViewport(0, 0, capW, capH);
+            ctx.RSSetViewport(0, 0, _blurW, _blurH);
             ctx.OMSetRenderTargets(_blurHRtv!);
             ctx.PSSetShader(_blurPS);
             ctx.PSSetConstantBuffer(0, _blurCB);
@@ -811,9 +846,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
     }
 
-    private void EnsureCaptureTargets(int capW, int capH)
+    private void EnsureCaptureTargets(int capW, int capH, float blurPx)
     {
-        if (_captureTex != null && _capW == capW && _capH == capH) return;
+        int blurW = RenderingPolicy.BlurTargetSize(capW, blurPx), blurH = RenderingPolicy.BlurTargetSize(capH, blurPx);
+        if (_captureTex != null && _capW == capW && _capH == capH && _blurW == blurW && _blurH == blurH) return;
 
         _captureSrv?.Dispose(); _captureTex?.Dispose();
         _blurHSrv?.Dispose(); _blurHRtv?.Dispose(); _blurHTex?.Dispose();
@@ -821,6 +857,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         _capW = capW;
         _capH = capH;
+        _blurW = blurW; _blurH = blurH;
         _hasCapture = false; _hasCapturedOnce = false;
         _blurValid = false; _outputValid = false;
 
@@ -839,6 +876,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _captureTex = _dev11!.CreateTexture2D(desc);
         _captureSrv = _dev11.CreateShaderResourceView(_captureTex);
 
+        desc.Width = (uint)blurW; desc.Height = (uint)blurH;
         _blurHTex = _dev11.CreateTexture2D(desc);
         _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
         _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
@@ -946,7 +984,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
             _blurCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<BlurParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
             _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
-            EnsureCaptureTargets(_capW, _capH);
+            EnsureCaptureTargets(_capW, _capH, _blurW < _capW ? 8f : 0f);
             EnsureOutputTargets(winW, winH);
             return;
         }

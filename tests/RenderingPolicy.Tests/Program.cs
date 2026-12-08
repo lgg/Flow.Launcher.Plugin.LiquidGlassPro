@@ -153,6 +153,13 @@ retry.Reset(6000);
 retry.Complete(DdaProbeOutcome.Inconclusive, 6400);
 retry.Complete(DdaProbeOutcome.Passed, 7200);
 Check(retry.Failures == 0 && !retry.Exhausted, "Successful probe clears transient failure count");
+Check(RenderingPolicy.CanReuseSnapshotDevice(true, false, true, true, true), "Default snapshot device can survive monitor transition");
+Check(!RenderingPolicy.CanReuseSnapshotDevice(true, false, false, true, true), "Non-default device cannot be assumed reusable");
+Check(!RenderingPolicy.CanReuseSnapshotDevice(true, false, true, true, false), "Direct output mode must reselect device");
+Check(!RenderingPolicy.CanReuseSnapshotDevice(true, true, true, true, true), "Failed device must not be reused");
+Check(RenderingPolicy.BlurTargetSize(701, 12) == 351 && RenderingPolicy.BlurTargetSize(701, 2) == 701, "Large blur uses half-resolution intermediate with odd sizes");
+Check(RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new PixelRegion(-20, 0, 0, 10), new PixelRegion(0, 0, 20, 10) }), "Adjacent outputs cover spanning region");
+Check(!RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new PixelRegion(-20, 0, -1, 10), new PixelRegion(0, 0, 20, 10) }), "Uncovered monitor gap rejected");
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {

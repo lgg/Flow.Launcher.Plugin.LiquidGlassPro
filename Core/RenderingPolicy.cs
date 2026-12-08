@@ -86,6 +86,27 @@ internal static class RenderingPolicy
     internal static bool CanCapture(bool affinityAccepted, bool layeredGdiVerified, bool insideVerifiedMonitor) =>
         affinityAccepted || (layeredGdiVerified && insideVerifiedMonitor);
 
+    // External snapshots already use the default D3D11/D3D9 adapter pair.
+    // Moving to a different output does not change that device selection.
+    internal static bool CanReuseSnapshotDevice(bool initialized, bool failed, bool defaultAdapter, bool previousSnapshotMode, bool nextSnapshotMode) =>
+        initialized && !failed && defaultAdapter && previousSnapshotMode && nextSnapshotMode;
+
+    internal static bool CoversRegion(PixelRegion required, IEnumerable<PixelRegion> outputs)
+    {
+        if (required.IsEmpty) return false;
+        var remaining = new List<PixelRegion> { required };
+        foreach (var output in outputs)
+        {
+            remaining = remaining.SelectMany(piece => Subtract(piece, output)).ToList();
+            if (remaining.Count == 0) return true;
+            if (remaining.Count > 64) return false;
+        }
+        return false;
+    }
+
+    internal static int BlurTargetSize(int size, float radius) =>
+        radius >= 8f ? Math.Max(1, (size + 1) / 2) : size;
+
     internal static bool SupportsCaptureExclusion(int build) => build >= 19041;
     internal static bool SupportsDdaExclusion(int build) => build >= 16299;
 
