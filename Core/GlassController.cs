@@ -462,6 +462,7 @@ internal sealed class GlassController : IDisposable
     private void OnWindowGeometryChanged(object? sender, EventArgs e)
     {
         _geometryDirty = true;
+        RequestSnapshotRefresh("window size changed", RenderingPolicy.SnapshotMoveDebounceMs);
     }
 
     private void OnWindowLocationChanged(object? sender, EventArgs e)
@@ -614,7 +615,6 @@ internal sealed class GlassController : IDisposable
                 string reason = _snapshotRefreshPending ? _snapshotRefreshReason : "experimental auto-refresh";
                 _snapshotRefreshPending = false;
                 BeginSnapshotCapture(monitor, windowRegion, reason);
-                force = true;
             }
             if (_desktopSnapshot is { } candidate && candidate.Bounds.Contains(windowRegion))
                 snapshot = candidate;
@@ -720,6 +720,7 @@ internal sealed class GlassController : IDisposable
         // visible refreshes use the worker instead.
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
         _desktopSnapshot = null;
+        _snapshotCaptureInProgress = true;
         try
         {
             var captured = DesktopSnapshot.TryCapture(_hwnd, monitor, trigger, out string detail);
@@ -727,6 +728,7 @@ internal sealed class GlassController : IDisposable
             if (captured != null) PublishSnapshot(captured, false);
         }
         catch (Exception ex) { _snapshotDetail = $"Pre-show capture failed: {ex.Message}"; }
+        finally { _snapshotCaptureInProgress = false; }
         _preShowCapture = _desktopSnapshot != null;
     }
 
@@ -816,14 +818,17 @@ internal sealed class GlassController : IDisposable
             {
                 RestoreSnapshotCloak();
                 _snapshotCaptureInProgress = false;
+                if (_logicalVisible && !_disposed) HookRenderingLoop();
                 if (_disposed || _hwnd != hwnd ||
                     !RenderingPolicy.CanAcceptCapture(generation, _captureGeneration, _logicalVisible, CanCapture))
+                {
+                    if (_logicalVisible && !_disposed) _forceNextRender = true;
                     return;
+                }
                 _snapshotDetail = result.Detail;
                 if (!timedOut && result.Snapshot != null)
                     PublishSnapshot(result.Snapshot, result.Unchanged);
                 else _forceNextRender = true;
-                if (_logicalVisible) HookRenderingLoop();
             }, DispatcherPriority.Render);
         }
         catch (Exception ex)

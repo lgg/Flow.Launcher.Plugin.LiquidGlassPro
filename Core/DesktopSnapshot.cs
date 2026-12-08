@@ -24,8 +24,7 @@ internal sealed class DesktopSnapshot
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)
     {
         detail = "Snapshot unavailable: HWND is neither hidden nor DWM-cloaked, or display is unknown.";
-        if (hwnd == IntPtr.Zero || !Win32Interop.IsWindowCaptureHidden(hwnd) ||
-            !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
+        if (hwnd == IntPtr.Zero || !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
         var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
         var bounds = requested.HasValue ? RenderingPolicy.Intersect(display, requested.Value) : display;
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
