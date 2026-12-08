@@ -5,8 +5,8 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-// A one-time capture of a single monitor, only while the launcher HWND is
-// genuinely hidden. Pixels stay in memory and are never logged or saved.
+// A capture of a single monitor only while the launcher HWND is hidden or
+// confirmed DWM-cloaked. Pixels stay in memory; no capture of our visible window.
 internal sealed class DesktopSnapshot
 {
     internal PixelRegion Bounds { get; }
@@ -21,12 +21,12 @@ internal sealed class DesktopSnapshot
         Bounds = bounds; Pixels = pixels; Trigger = trigger;
     }
 
-    internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail)
+    internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)
     {
-        detail = "Snapshot unavailable: HWND is visible or display is unknown.";
-        if (hwnd == IntPtr.Zero || Win32Interop.IsWindowVisible(hwnd) ||
-            !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
-        var bounds = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        detail = "Snapshot unavailable: HWND is neither hidden nor DWM-cloaked, or display is unknown.";
+        if (hwnd == IntPtr.Zero || !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
+        var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        var bounds = requested.HasValue ? RenderingPolicy.Intersect(display, requested.Value) : display;
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
         // Bound memory use, including unusual virtual-monitor resolutions.
         if (width <= 0 || height <= 0 || (long)width * height > 34_000_000)
@@ -35,10 +35,9 @@ internal sealed class DesktopSnapshot
             return null;
         }
 
-        // Wait for composition to finish hiding the launcher. Never toggle its
-        // visibility or steal focus to obtain a capture.
+        // Wait for DWM to finish hiding/cloaking the launcher before reading pixels.
         if (Win32Interop.DwmFlush() < 0) { detail = "DWM composition sync failed."; return null; }
-        if (Win32Interop.IsWindowVisible(hwnd)) return null;
+        if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
 
         IntPtr screen = Win32Interop.GetDC(IntPtr.Zero), dc = IntPtr.Zero;
         IntPtr bitmap = IntPtr.Zero, old = IntPtr.Zero;
@@ -55,16 +54,20 @@ internal sealed class DesktopSnapshot
             if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) { detail = "CreateDIBSection failed."; return null; }
             old = Win32Interop.SelectObject(dc, bitmap);
             if (old == IntPtr.Zero || old == new IntPtr(-1)) { detail = "SelectObject failed."; return null; }
-            if (Win32Interop.IsWindowVisible(hwnd)) return null;
+            if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
             bool ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top,
                 Win32Interop.SRCCOPY | Win32Interop.CAPTUREBLT);
             if (!ok) ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top, Win32Interop.SRCCOPY);
-            if (!ok || Win32Interop.IsWindowVisible(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
+            if (!ok || !Win32Interop.IsWindowCaptureHidden(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
 
-            Win32Interop.GdiFlush();
+            if (!Win32Interop.GdiFlush() || !Win32Interop.IsWindowCaptureHidden(hwnd))
+            { detail = "GDI sync failed or launcher became visible."; return null; }
             var pixels = new byte[checked(width * height * 4)];
             Marshal.Copy(bits, pixels, 0, pixels.Length);
-            detail = $"Captured {info.Device} ({width}x{height}) while hidden; trigger: {trigger}.";
+            // BitBlt does not define the alpha bytes of a 32-bit desktop DIB.
+            // Normalize them so identical RGB captures compare identically.
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            detail = $"Captured {info.Device} ({width}x{height}) while hidden/cloaked; trigger: {trigger}.";
             return new DesktopSnapshot(bounds, pixels, trigger);
         }
         finally

@@ -51,6 +51,7 @@ public sealed class PluginSettings
     public bool AdaptiveContrast { get; set; } = true;
     public bool SmoothOpenAnimation { get; set; } = true;
     public int RefreshFps { get; set; } = 60;
+    public bool ExperimentalSnapshotAutoRefresh { get; set; } = false;
     public bool AutoSyncTheme { get; set; } = true;
 
     public string DarkTintHex { get; set; } = "#222226";
@@ -117,6 +118,7 @@ public sealed class PluginSettings
                 ApplyPreset(GlassPreset.CrystalDark);
                 Preset = GlassPreset.Eco;
                 RefreshFps = 15;
+                ExperimentalSnapshotAutoRefresh = false;
                 MirrorSweep = MirrorSweepMode.Off;
                 SmoothOpenAnimation = false;
                 BlurRadius = 8.0;

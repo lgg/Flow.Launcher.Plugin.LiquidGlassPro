@@ -29,6 +29,7 @@ public partial class SettingsControl : UserControl
             AutoSyncThemeCheck.IsChecked = _settings.AutoSyncTheme;
             AdaptiveContrastCheck.IsChecked = _settings.AdaptiveContrast;
             SmoothOpenCheck.IsChecked = _settings.SmoothOpenAnimation;
+            SnapshotAutoRefreshCheck.IsChecked = _settings.ExperimentalSnapshotAutoRefresh;
             StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
             MirrorSweepCombo.SelectedIndex = (int)_settings.MirrorSweep;
 
@@ -77,6 +78,7 @@ public partial class SettingsControl : UserControl
         _settings.AutoSyncTheme = AutoSyncThemeCheck.IsChecked == true;
         _settings.AdaptiveContrast = AdaptiveContrastCheck.IsChecked == true;
         _settings.SmoothOpenAnimation = SmoothOpenCheck.IsChecked == true;
+        _settings.ExperimentalSnapshotAutoRefresh = SnapshotAutoRefreshCheck.IsChecked == true;
         _onSettingsUpdated(false);
     }
 
