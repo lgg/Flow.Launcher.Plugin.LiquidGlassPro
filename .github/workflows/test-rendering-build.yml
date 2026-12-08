@@ -1,0 +1,36 @@
+name: Test rendering changes (Windows)
+
+on:
+  push:
+    branches:
+      - build/rendering-performance-multi-monitor
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Run rendering policy regression checks
+        run: dotnet run --project tests/RenderingPolicy.Tests/RenderingPolicy.Tests.csproj -c Release
+      - name: Publish plugin
+        run: dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publish
+      - name: Package plugin
+        shell: pwsh
+        run: |
+          Remove-Item -Path "./publish/Microsoft.Windows.SDK.NET.dll", "./publish/WinRT.Runtime.dll" -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "plugin.json" -Destination "./publish/" -Force
+          Copy-Item -Path "Images" -Destination "./publish/" -Recurse -Force
+          Compress-Archive -Path "./publish/*" -DestinationPath "Flow.Launcher.Plugin.LiquidGlassPro.zip" -Force
+      - name: Upload installable test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidGlassPro-Windows-test
+          path: Flow.Launcher.Plugin.LiquidGlassPro.zip
+          if-no-files-found: error
