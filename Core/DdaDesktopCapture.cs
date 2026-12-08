@@ -71,7 +71,7 @@ internal sealed class DdaDesktopCapture
             var res = _duplication!.AcquireNextFrame(0, out var info, out var resource);
             if (res == Vortice.DXGI.ResultCode.WaitTimeout)
             {
-                if (reusable) { detail = "DXGI desktop unchanged; verified GPU-direct."; return previous; }
+                if (reusable) { detail = "DXGI desktop unchanged; experimental GPU-direct."; return previous; }
                 return null;
             }
             if (!res.Success) throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}");
@@ -79,7 +79,7 @@ internal sealed class DdaDesktopCapture
             {
                 if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
                 if (reusable && info.LastPresentTime == 0)
-                { detail = "DXGI pointer-only frame; verified GPU-direct."; return previous; }
+                { detail = "DXGI pointer-only frame; experimental GPU-direct."; return previous; }
                 using var frame = resource.QueryInterface<ID3D11Texture2D>();
                 int width = _bounds.Right - _bounds.Left, height = _bounds.Bottom - _bounds.Top;
                 if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
@@ -96,7 +96,7 @@ internal sealed class DdaDesktopCapture
                     _context!.CopySubresourceRegion(texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
                     _revision++;
                     _hasFrame = true;
-                    detail = $"DXGI verified GPU-direct; {width}x{height}; accumulated frames {info.AccumulatedFrames}.";
+                    detail = $"DXGI experimental GPU-direct; {width}x{height}; accumulated frames {info.AccumulatedFrames}.";
                     newSnapshot = new DesktopSnapshot(_bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                         gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
                     published = true;

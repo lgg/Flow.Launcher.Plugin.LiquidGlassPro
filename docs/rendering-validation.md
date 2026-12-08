@@ -77,6 +77,8 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 ## Experimental DXGI exclusion
 
-- Use a bright patterned background, keep the launcher stationary for the two-phase probe, and inspect `Experimental DXGI exclusion` in diagnostics. Both normal DDA control pixels must match the visible marker colors, and both excluded samples must differ and not be black.
-- If verified, inspect actual glass over a scrolling page and several overlapping windows; ensure no recursion, no capture border, no unexpected black regions and a GPU-direct DXGI source. Test internal/HDMI/DisplayLink outputs separately. Verify WGC fallback after an unsupported output, DDA access loss or a failed probe.
+- Use a bright patterned background, keep the launcher stationary for the two-phase probe, and inspect `Experimental DXGI exclusion` in diagnostics. Both normal DDA control pixels must match the visible marker colors, and both excluded samples must differ from their marker colors. Black or near-black samples may pass for the visual trial but must not be interpreted as proof of clean background.
+- If the marker check passes, inspect actual glass over a scrolling page and several overlapping windows; ensure no recursion, no capture border, no unexpected black regions and a GPU-direct DXGI source. Test internal/HDMI/DisplayLink outputs separately. Verify WGC fallback after an unsupported output, DDA access loss or a failed probe.
 - Close or disable the launcher during either probe phase and verify the marker is removed and the attribute restored. Toggle `lg dda` off to return to WGC; `lg retry` retries. Check movement, resizing and monitor changes while a capture worker is busy. No physical hardware result is assumed from CI.
+
+- With a bright moving test page, verify the underlying pattern actually moves through the glass. If the output is black or incorrect, disable the experiment with `lg dda`. Repeat over a dark page to ensure a genuine dark background does not cause a false rejection.

@@ -122,5 +122,8 @@ Check(RenderingPolicy.SupportsDdaExclusion(16299) && !RenderingPolicy.SupportsDd
 Check(RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0xA1B2C3, 0xB135F1), "DDA positive control followed by different background");
 Check(!RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0xB135F1, 0xB135F1), "DDA recursion rejected");
 Check(!RenderingPolicy.DdaMarkerExcluded(0xA1B2C3, 0xA1B2C3, 0xB135F1), "DDA missing positive control rejected");
-Check(!RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0, 0xB135F1), "DDA black replacement rejected");
+Check(RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0, 0xB135F1), "DDA black background allowed for visual trial");
+Check(RenderingPolicy.DdaMarkerExcluded(0x65DB27, 0x020103, 0x65DB27), "DDA near-black background allowed");
+Check(!RenderingPolicy.DdaMarkerExcluded(0, 0, 0xB135F1), "Black baseline still cannot prove marker exclusion");
+Check(!RenderingPolicy.DdaMarkerExcluded(0x65DB27, 0x65DB27, 0x65DB27), "Second retained marker still rejects exclusion");
 Console.WriteLine("Rendering policy checks passed.");

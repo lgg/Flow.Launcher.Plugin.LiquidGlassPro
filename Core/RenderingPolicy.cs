@@ -45,12 +45,11 @@ internal static class RenderingPolicy
     internal static bool SupportsCaptureExclusion(int build) => build >= 19041;
     internal static bool SupportsDdaExclusion(int build) => build >= 16299;
 
-    // RGB values use the same COLORREF byte order as the GDI marker probe.
-    // Black or near-black after exclusion is inconclusive, not proof of clean
-    // underlying desktop pixels. Both positive controls must be visible.
+    // A positive control followed by an absent marker permits the experimental
+    // capture trial. Black may be real background or OS masking; the probe
+    // cannot distinguish those cases, so actual visual validation is required.
     internal static bool DdaMarkerExcluded(uint baseline, uint excluded, uint expected) =>
-        MatchesColor(baseline, expected) && !MatchesColor(excluded, expected) &&
-        (excluded & 0xFFFFFF) != 0 && !MatchesColor(excluded, 0, 3);
+        MatchesColor(baseline, expected) && !MatchesColor(excluded, expected);
 
     internal static bool SupportsSystemBackdrop(int build, bool layered) => build >= 22621 && !layered;
     internal static bool SupportsLegacyAcrylic(int build) => build >= 17134;
