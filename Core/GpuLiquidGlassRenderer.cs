@@ -83,6 +83,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private float _lastBlurPx = -1;
     private float _lastSweepPos = float.NaN;
     private bool _outputValid;
+    private IntPtr _presentedSurface;
     private bool _lumaPending;
     private bool _lumaDirty;
     private bool _duplicationLost;
@@ -322,6 +323,15 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _uploadedSnapshot = null;
     }
 
+    internal ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
+    {
+        var monitor = Win32Interop.MonitorAt(x, y);
+        if (monitor != _monitor || !_gdiOnly) { Reset(); _monitor = monitor; _gdiOnly = true; }
+        if (!EnsureInitialized(x, y)) return null;
+        try { return _dev11!.QueryInterface<ID3D11Device>(); }
+        catch { return null; }
+    }
+
     public bool RenderFrame(
         int winScreenX,
         int winScreenY,
@@ -430,13 +440,21 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (!opticalChanged) return true;
 
         var d3dImg = _d3dImage ??= new D3DImage();
-        d3dImg.Lock();
+        if (!d3dImg.TryLock(new Duration(TimeSpan.Zero)))
+        {
+            _blurValid &= !blurChanged; _outputValid = false;
+            return _presentedSurface != IntPtr.Zero;
+        }
         try
         {
             RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
                 dpiScale, bezelPx, sweepPos, settings, blurChanged);
             // Publish the new shared surface only after its first complete frame.
-            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9!.NativePointer, true);
+            if (_presentedSurface != _sharedSurf9!.NativePointer)
+            {
+                d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
+                _presentedSurface = _sharedSurf9.NativePointer;
+            }
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         finally { d3dImg.Unlock(); }
@@ -449,9 +467,19 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private unsafe bool UploadSnapshot(DesktopSnapshot snapshot, PixelRegion region)
     {
         if (_captureTex == null || _ctx11 == null || !snapshot.Bounds.Contains(region)) return false;
-        int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
-        fixed (byte* pixels = snapshot.Pixels)
-            _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
+        if (snapshot.IsGpu)
+        {
+            if (snapshot.GpuTexture == null || snapshot.GpuDevice != _dev11!.NativePointer) return false;
+            int x = region.Left - snapshot.Bounds.Left, y = region.Top - snapshot.Bounds.Top;
+            _ctx11.CopySubresourceRegion(_captureTex, 0, 0, 0, 0, snapshot.GpuTexture, 0,
+                new Box(x, y, 0, x + region.Right - region.Left, y + region.Bottom - region.Top, 1));
+        }
+        else
+        {
+            int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
+            fixed (byte* pixels = snapshot.Pixels)
+                _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
+        }
         _hasCapture = true;
         _hasCapturedOnce = false;
         CaptureBackend = snapshot.Backend;
@@ -809,6 +837,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _outputRtv11?.Dispose(); _outputRtv11 = null;
         _outputTex11?.Dispose(); _outputTex11 = null;
 
+        _presentedSurface = IntPtr.Zero;
         _outW = winW;
         _outH = winH;
         _outputValid = false;
@@ -925,6 +954,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
     private void CleanupResources()
     {
+        _presentedSurface = IntPtr.Zero;
         ReleaseGdiBuffers();
 
         if (_d3dImage != null && _d3dImage.CheckAccess())

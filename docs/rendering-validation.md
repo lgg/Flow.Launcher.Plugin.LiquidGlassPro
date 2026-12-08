@@ -62,3 +62,8 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Place the launcher across two adjacent browsers or overlapping Explorer/browser windows. Verify both visible parts, Z-order and no pixels from hidden parts of the back window. Diagnostics should report two source windows and full live coverage.
 - Scroll continuously with the launcher stationary; compare accepted/s, changed/s and optical GPU FPS. Target background rate is 30 FPS, not a guaranteed measured rate. Test 15 FPS and Eco, window resize, source replacement, and close/reopen.
 - Verify only cropped regions are copied from WGC GPU surfaces, frame pools and staging resources are reused, and capture indicators disappear when the launcher closes. Test the neutral/pre-show partial path on the desktop and unsupported layered windows.
+
+## Direct GPU and source transitions
+
+- Move the launcher continuously between one and two overlapping windows; do not reset the renderer on source count changes. Check for brief transition holds instead of WPF tint flashes. Verify no stale frame remains after close or a monitor change.
+- With 60 FPS configured, scroll a browser while the launcher is stationary. Compare background accepted/s, changed/s and optical FPS. `GPU-direct: True` should be reported when same-device interop works; test CPU transfer fallback too. Actual performance on UHD 620 and DisplayLink requires hardware verification.

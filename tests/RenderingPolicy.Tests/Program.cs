@@ -57,8 +57,8 @@ Check(!RenderingPolicy.ShouldRefreshSnapshot(true, true, true, 0, true, 60, 0, 2
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, false, true, 0, true, 60, 0, 2000), "Hidden launcher does not auto-refresh");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, false, 60, 0, 2000), "Automatic refresh disabled by default");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 0, 0, 2000), "Static FPS mode suppresses periodic refresh");
-Check(RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 34), "Live capture at 30 Hz");
-Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 33), "Periodic refresh rate limited");
+Check(RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 17), "Live capture at 60 Hz");
+Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 16), "Periodic refresh rate limited");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 15, 0, 34), "Background respects lower optical FPS");
 Check(RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 15, 0, 67), "15 FPS background allowed");
 Check(!RenderingPolicy.ShouldRefreshSnapshot(false, true, false, 0, true, 60, 0, 34, 3), "Repeated capture failure backs off");
@@ -102,4 +102,9 @@ Check(destPixels.Take(8).All(x => x == 11) && destPixels.Skip(8).Take(8).All(x =
 var overlapPixels = Enumerable.Repeat((byte)33, 32).ToArray();
 RenderingPolicy.CopyBgraRegion(overlapPixels, destBounds, destPixels, destBounds, rightPart);
 Check(destPixels.Take(8).All(x => x == 11) && destPixels.Skip(8).Take(8).All(x => x == 33), "Back window cannot overwrite front window region");
+Check(RenderingPolicy.CanHoldTransition(true, true, 200), "Keep last completed image through source transition");
+Check(!RenderingPolicy.CanHoldTransition(false, true, 200), "Do not retain a frame from another monitor");
+Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a completed frame");
+Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
+Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
 Console.WriteLine("Rendering policy checks passed.");

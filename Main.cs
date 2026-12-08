@@ -71,7 +71,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
         AddResult(results, term,
             title: $"Background auto-refresh: {(_settings.LiveWindowBackgroundRefresh ? "ON" : "OFF")}",
-            subtitle: "Compose underlying windows at up to 30 FPS without hiding Flow Launcher",
+            subtitle: "Compose underlying windows at up to 60 FPS without hiding Flow Launcher",
             keywords: "live automatic snapshot auto-refresh",
             score: 115,
             action: () =>

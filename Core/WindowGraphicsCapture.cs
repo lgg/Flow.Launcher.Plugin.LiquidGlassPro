@@ -33,6 +33,9 @@ internal sealed class WindowGraphicsCapture
         internal readonly Direct3D11CaptureFramePool Pool;
         internal readonly GraphicsCaptureSession Session;
         internal SizeInt32 Size;
+        internal long LastUsedMs = Environment.TickCount64;
+        internal long FrameVersion;
+        internal long CreatedMs = Environment.TickCount64;
         internal Direct3D11CaptureFrame? Frame;
         internal ID3D11Texture2D? Staging;
         internal PixelRegion CachedCrop, CachedFrameBounds;
@@ -81,6 +84,12 @@ internal sealed class WindowGraphicsCapture
     private ID3D11Device? _native;
     private ID3D11DeviceContext? _context;
     private IDirect3DDevice? _device;
+    private IntPtr _requestedDevice;
+    private bool _directDevice;
+    private string _directFailure = "";
+    private long _revision;
+    private PixelRegion _lastCompositionBounds;
+    private string _lastCompositionKey = "";
 
     private static PixelRegion Region(Win32Interop.RECT r) => new(r.Left, r.Top, r.Right, r.Bottom);
 
@@ -118,7 +127,7 @@ internal sealed class WindowGraphicsCapture
     }
 
     internal DesktopSnapshot? TryCapture(IntPtr launcher, PixelRegion required, PixelRegion wanted,
-        string reason, DesktopSnapshot? opening, out string detail)
+        string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, ID3D11Device? renderDevice, out string detail)
     {
         detail = "Windows Graphics Capture is unavailable.";
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362) || !GraphicsCaptureSession.IsSupported())
@@ -142,10 +151,27 @@ internal sealed class WindowGraphicsCapture
             if (remaining.Count == 0) break;
         }
         var active = plan.Select(entry => entry.Target.Hwnd).ToHashSet();
-        foreach (var key in _sources.Keys.Where(key => !active.Contains(key)).ToArray()) RemoveSource(key);
+        long now = Environment.TickCount64;
+        foreach (var key in _sources.Keys.Where(key => !active.Contains(key) &&
+            (_sources[key].IsClosed || now - _sources[key].LastUsedMs > RenderingPolicy.SourceKeepAliveMs)).ToArray())
+            RemoveSource(key);
+        foreach (var key in _sources.Keys.Where(key => !active.Contains(key))
+            .OrderByDescending(key => _sources[key].LastUsedMs).Skip(2).ToArray()) RemoveSource(key);
         if (plan.Count == 0)
-        { Close(); detail = "No supported visible background windows intersect the launcher."; return null; }
-        EnsureDevice();
+        { detail = "No supported visible background windows intersect the launcher."; return null; }
+        EnsureDevice(renderDevice);
+        if (_directDevice)
+        {
+            try { return ComposeGpu(launcher, required, wanted, reason, opening, previous, targets, plan, out detail); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                var requested = _requestedDevice;
+                Close();
+                _requestedDevice = requested;
+                _directFailure = $"GPU-direct unavailable: 0x{ex.HResult:X8}: {ex.Message}";
+                OpenDevice(null);
+            }
+        }
 
         int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
         byte[] output = new byte[checked(width * height * 4)];
@@ -201,15 +227,107 @@ internal sealed class WindowGraphicsCapture
         bool partial = covered < requiredArea;
         detail = $"WGC composed {count}/{plan.Count} windows; {width}x{height}; live coverage {100.0 * covered / requiredArea:F0}%; GPU crops {count - softwareCount}, software crops {softwareCount}; {reason}." +
             (partial ? " Uncovered area uses opening snapshot or neutral tint." : "") +
-            (errors.Count == 0 ? "" : " " + string.Join("; ", errors));
+            (errors.Count == 0 ? "" : " " + string.Join("; ", errors)) + " " + _directFailure;
         return new DesktopSnapshot(wanted, output, reason, first, count, partial);
+    }
+
+    private unsafe DesktopSnapshot? ComposeGpu(IntPtr launcher, PixelRegion required, PixelRegion wanted,
+        string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, List<CaptureTarget> targets,
+        List<(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop)> plan, out string detail)
+    {
+        var prepared = new List<(Source Source, CaptureTarget Target, PixelRegion Bounds, PixelRegion Crop, List<PixelRegion> Parts)>();
+        var errors = new List<string>();
+        bool warming = false;
+        foreach (var entry in plan)
+        {
+            Source? source = PrepareSource(entry.Target, entry.Crop, out var bounds, out var crop, out _, out var status);
+            if (source == null)
+            {
+                errors.Add(status);
+                if (_sources.TryGetValue(entry.Target.Hwnd, out var pending) && Environment.TickCount64 - pending.CreatedMs < 350)
+                    warming = true;
+                continue;
+            }
+            prepared.Add((source, entry.Target, bounds, crop, entry.Parts));
+        }
+        if (prepared.Count == 0 || (warming && previous != null))
+        { detail = "WGC transition: waiting for source frame. " + string.Join("; ", errors); return null; }
+
+        // Reuse a completed composition when geometry and source frames are unchanged.
+        string key = string.Join("|", prepared.Select(e => $"{e.Target}:{e.Source.FrameVersion}:{e.Bounds}:{e.Crop}:{string.Join(",", e.Parts)}"));
+        if (previous is { IsGpu: true } && previous.GpuTexture != null && previous.GpuDevice == _native!.NativePointer &&
+            previous.GpuRevision == _revision && _lastCompositionBounds == wanted && _lastCompositionKey == key)
+        {
+            detail = $"WGC GPU-direct unchanged; {previous.SourceCount} window(s).";
+            return previous;
+        }
+
+        int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
+        ID3D11Texture2D? output = _native!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+        });
+        try
+        {
+            using (var view = _native.CreateRenderTargetView(output))
+                _context!.ClearRenderTargetView(view, new Color4(34f/255, 34f/255, 38f/255, 1f));
+            if (opening != null && !opening.IsGpu)
+            {
+                var part = RenderingPolicy.Intersect(wanted, opening.Bounds);
+                if (!part.IsEmpty)
+                {
+                    int x = part.Left - wanted.Left, y = part.Top - wanted.Top;
+                    int offset = checked((part.Top - opening.Bounds.Top) * opening.Stride + (part.Left - opening.Bounds.Left) * 4);
+                    fixed (byte* pixels = opening.Pixels)
+                        _context!.UpdateSubresource(output, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1),
+                            (IntPtr)(pixels + offset), (uint)opening.Stride, 0);
+                }
+            }
+
+            long covered = 0; int count = 0; IntPtr first = IntPtr.Zero;
+            foreach (var entry in prepared)
+            {
+                using var texture = GetTexture(entry.Source.Frame!.Surface);
+                bool painted = false;
+                foreach (var part in entry.Parts)
+                {
+                    var rect = RenderingPolicy.Intersect(entry.Crop, part);
+                    if (rect.IsEmpty) continue;
+                    int x = rect.Left - entry.Bounds.Left, y = rect.Top - entry.Bounds.Top;
+                    int dx = rect.Left - wanted.Left, dy = rect.Top - wanted.Top;
+                    _context!.CopySubresourceRegion(output, 0, (uint)dx, (uint)dy, 0, texture, 0,
+                        new Box(x, y, 0, x + rect.Right - rect.Left, y + rect.Bottom - rect.Top, 1));
+                    var inside = RenderingPolicy.Intersect(rect, required);
+                    if (!inside.IsEmpty) covered += (long)(inside.Right - inside.Left) * (inside.Bottom - inside.Top);
+                    painted = true;
+                }
+                if (painted) { count++; if (first == IntPtr.Zero) first = entry.Target.Hwnd; }
+            }
+            if (count == 0 || covered == 0)
+            { detail = "WGC GPU-direct has no visible coverage."; return null; }
+            if (!targets.SequenceEqual(FindTargets(launcher, wanted)))
+            { detail = "WGC transition: background geometry/order changed."; return null; }
+            long requiredArea = (long)(required.Right - required.Left) * (required.Bottom - required.Top);
+            bool partial = covered < requiredArea;
+            detail = $"WGC GPU-direct {count}/{plan.Count} windows; {width}x{height}; live coverage {100.0 * covered / requiredArea:F0}%; {reason}." +
+                (partial ? " Uncovered area uses opening snapshot or neutral tint." : "") +
+                (errors.Count == 0 ? "" : " " + string.Join("; ", errors));
+            _lastCompositionBounds = wanted; _lastCompositionKey = key; _revision++;
+            var result = new DesktopSnapshot(wanted, Array.Empty<byte>(), reason, first, count, partial, output, _native.NativePointer, _revision);
+            output = null; // ownership transfers to the dispatcher
+            return result;
+        }
+        finally { output?.Dispose(); }
     }
 
     private static void Blit(DesktopSnapshot snapshot, PixelRegion part, PixelRegion destination, byte[] output) =>
         RenderingPolicy.CopyBgraRegion(snapshot.Pixels, snapshot.Bounds, output, destination, part);
 
-    private DesktopSnapshot? Capture(CaptureTarget target, PixelRegion wanted, string reason, out string detail)
+    private Source? PrepareSource(CaptureTarget target, PixelRegion wanted, out PixelRegion bounds, out PixelRegion crop, out bool changed, out string detail)
     {
+        bounds = crop = default; changed = false;
         if (_sources.TryGetValue(target.Hwnd, out var existing) && (existing.IsClosed || existing.ProcessId != target.ProcessId))
             RemoveSource(target.Hwnd);
         if (!_sources.TryGetValue(target.Hwnd, out var source))
@@ -219,7 +337,7 @@ internal sealed class WindowGraphicsCapture
         }
         // At most the pool capacity is drained. Retain one newest frame, never
         // wait on the UI or queue old frames during scrolling.
-        bool changed = false;
+        source.LastUsedMs = Environment.TickCount64;
         for (int i = 0; i < 3; i++)
         {
             var next = source.Pool.TryGetNextFrame();
@@ -235,15 +353,24 @@ internal sealed class WindowGraphicsCapture
                 detail = $"WGC resized pool to {size.Width}x{size.Height}.";
                 return null;
             }
-            source.Frame?.Dispose(); source.Frame = next; changed = true;
+            source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++; changed = true;
         }
         if (source.Frame == null)
         { detail = $"WGC first frame pending for 0x{target.Hwnd.ToInt64():X}."; return null; }
         var frameBounds = RenderingPolicy.ResolveFrameBounds(source.Size.Width, source.Size.Height, target.Visible, target.Window, target.Client);
-        if (frameBounds is not { } bounds)
+        if (frameBounds is not { } resolved)
         { detail = $"WGC geometry mismatch: {source.Size.Width}x{source.Size.Height}; visible {target.Visible}; outer {target.Window}; client {target.Client}."; return null; }
-        var crop = RenderingPolicy.Intersect(RenderingPolicy.Intersect(bounds, target.Visible), wanted);
+        bounds = resolved;
+        crop = RenderingPolicy.Intersect(RenderingPolicy.Intersect(bounds, target.Visible), wanted);
         if (crop.IsEmpty) { detail = "WGC region outside source."; return null; }
+        detail = "WGC frame available.";
+        return source;
+    }
+
+    private DesktopSnapshot? Capture(CaptureTarget target, PixelRegion wanted, string reason, out string detail)
+    {
+        var source = PrepareSource(target, wanted, out var bounds, out var crop, out bool changed, out detail);
+        if (source == null) return null;
         if (!changed && source.Cached != null && source.CachedCrop == crop && source.CachedFrameBounds == bounds)
         { detail = "Cached unchanged window crop."; return source.Cached; }
 
@@ -344,14 +471,52 @@ internal sealed class WindowGraphicsCapture
         }
     }
 
-    private void EnsureDevice()
+    private void EnsureDevice(ID3D11Device? renderDevice)
     {
-        if (_device != null) return;
+        IntPtr requested = renderDevice?.NativePointer ?? IntPtr.Zero;
+        if (_device != null && _requestedDevice == requested) return;
+        Close();
+        _requestedDevice = requested;
+        if (renderDevice != null)
+        {
+            try { OpenDevice(renderDevice); return; }
+            catch (Exception ex)
+            {
+                Close(); _requestedDevice = requested;
+                _directFailure = $"GPU-direct initialization failed: 0x{ex.HResult:X8}: {ex.Message}";
+            }
+        }
+        OpenDevice(null);
+    }
+
+    private unsafe void OpenDevice(ID3D11Device? renderDevice)
+    {
         try
         {
-            D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
-                new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _native).CheckError();
+            _directDevice = renderDevice != null;
+            if (renderDevice != null)
+                _native = renderDevice.QueryInterface<ID3D11Device>();
+            else
+                D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
+                    new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _native).CheckError();
             _context = _native!.ImmediateContext;
+            // The renderer and capture worker share the immediate context only
+            // when D3D11 multithread protection is enabled. Worker operations
+            // are copies/clears, never changes to shader pipeline state.
+            if (_directDevice)
+            {
+                Guid iid = new("9B7E4E00-342C-4106-A19F-4F2704F689F0");
+                Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_context.NativePointer, ref iid, out var mt));
+                try
+                {
+                    var table = *(IntPtr**)mt;
+                    var set = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)table[5];
+                    var get = (delegate* unmanaged[Stdcall]<IntPtr, int>)table[6];
+                    set(mt, 1);
+                    if (get(mt) == 0) throw new InvalidOperationException("D3D11 multithread protection unavailable.");
+                }
+                finally { Marshal.Release(mt); }
+            }
             using var dxgi = _native.QueryInterface<IDXGIDevice>();
             Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi.NativePointer, out var ptr));
             try { _device = MarshalInterface<IDirect3DDevice>.FromAbi(ptr); }
@@ -373,6 +538,8 @@ internal sealed class WindowGraphicsCapture
         _device = null;
         _context?.Dispose(); _context = null;
         _native?.Dispose(); _native = null;
+        _requestedDevice = IntPtr.Zero; _directDevice = false; _directFailure = "";
+        _lastCompositionBounds = default; _lastCompositionKey = "";
     }
 
     // IGraphicsCaptureItemInterop is IUnknown-based, not a projected WinRT
