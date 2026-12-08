@@ -132,7 +132,7 @@ internal sealed class WindowGraphicsCapture
     }
 
     internal DesktopSnapshot? TryCapture(IntPtr launcher, PixelRegion required, PixelRegion wanted,
-        string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, ID3D11Device? renderDevice, out string detail)
+        string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, ID3D11Device? renderDevice, Func<bool> isCanceled, out string detail)
     {
         detail = "Windows Graphics Capture is unavailable.";
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362) || !GraphicsCaptureSession.IsSupported())
@@ -164,12 +164,15 @@ internal sealed class WindowGraphicsCapture
             .OrderByDescending(key => _sources[key].LastUsedMs).Skip(2).ToArray()) RemoveSource(key);
         if (plan.Count == 0)
         { detail = "No supported visible background windows intersect the launcher."; return null; }
+        if (isCanceled()) { detail = "Obsolete WGC capture canceled before device initialization."; return null; }
         EnsureDevice(renderDevice);
+        if (isCanceled()) { detail = "Obsolete WGC capture canceled after device initialization."; return null; }
         if (_directDevice)
         {
-            try { return ComposeGpu(launcher, required, wanted, reason, opening, previous, targets, plan, out detail); }
+            try { return ComposeGpu(launcher, required, wanted, reason, opening, previous, targets, plan, isCanceled, out detail); }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                if (isCanceled()) { detail = "Obsolete WGC capture canceled during GPU composition."; return null; }
                 var requested = _requestedDevice;
                 Close();
                 _requestedDevice = requested;
@@ -197,6 +200,7 @@ internal sealed class WindowGraphicsCapture
         var errors = new List<string>();
         foreach (var entry in plan)
         {
+            if (isCanceled()) { detail = "Obsolete WGC capture canceled between source windows."; return null; }
             try
             {
                 var snapshot = Capture(entry.Target, entry.Crop, reason, out string status);
@@ -229,6 +233,7 @@ internal sealed class WindowGraphicsCapture
             }
             catch (Exception ex) { errors.Add($"0x{entry.Target.Hwnd.ToInt64():X}: {ex.Message}"); RemoveSource(entry.Target.Hwnd); }
         }
+        if (isCanceled()) { detail = "Obsolete WGC capture canceled before publishing."; return null; }
         if (count == 0 || covered == 0 || (warming && previous != null))
         { detail = "WGC waiting/unavailable: " + string.Join("; ", errors); return null; }
         // Do not publish a composition if window geometry/Z-order changed mid-read.
@@ -245,7 +250,7 @@ internal sealed class WindowGraphicsCapture
 
     private unsafe DesktopSnapshot? ComposeGpu(IntPtr launcher, PixelRegion required, PixelRegion wanted,
         string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, List<CaptureTarget> targets,
-        List<(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop)> plan, out string detail)
+        List<(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop)> plan, Func<bool> isCanceled, out string detail)
     {
         var prepared = new List<(Source Source, CaptureTarget Target, PixelRegion Bounds, PixelRegion Crop, List<PixelRegion> Parts)>();
         var errors = new List<string>();
@@ -253,6 +258,7 @@ internal sealed class WindowGraphicsCapture
         Exception? sourceFailure = null;
         foreach (var entry in plan)
         {
+            if (isCanceled()) { detail = "Obsolete WGC capture canceled between GPU source windows."; return null; }
             Source? source;
             PixelRegion bounds, crop;
             string status;
@@ -273,6 +279,7 @@ internal sealed class WindowGraphicsCapture
             }
             prepared.Add((source, entry.Target, bounds, crop, entry.Parts));
         }
+        if (isCanceled()) { detail = "Obsolete WGC capture canceled after source initialization."; return null; }
         if (prepared.Count == 0 && sourceFailure != null && !warming)
             throw new InvalidOperationException("GPU-direct WGC source creation failed.", sourceFailure);
         if (prepared.Count == 0 || (warming && previous != null))
@@ -339,6 +346,7 @@ internal sealed class WindowGraphicsCapture
             }
             if (count == 0 || covered == 0)
             { detail = "WGC GPU-direct has no visible coverage."; return null; }
+            if (isCanceled()) { detail = "Obsolete WGC capture canceled before publishing GPU frame."; return null; }
             if (!targets.SequenceEqual(FindTargets(launcher, wanted)))
             { detail = "WGC transition: background geometry/order changed."; return null; }
             long requiredArea = (long)(required.Right - required.Left) * (required.Bottom - required.Top);

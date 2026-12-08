@@ -64,7 +64,8 @@ internal sealed class BackgroundCaptureService
                     else
                     {
                         _dda.Close();
-                        snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice, out detail);
+                        snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice,
+                            () => epoch != Volatile.Read(ref _epoch), out detail);
                     }
                     if (ReferenceEquals(snapshot, previous) && snapshot != null)
                         return new BackgroundCaptureResult(snapshot, true, detail, clock.Elapsed.TotalMilliseconds);
