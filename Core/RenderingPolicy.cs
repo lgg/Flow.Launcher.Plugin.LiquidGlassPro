@@ -55,6 +55,18 @@ internal static class RenderingPolicy
         foreach (var piece in pieces) if (!piece.IsEmpty) yield return piece;
     }
 
+    internal static void CopyBgraRegion(byte[] source, PixelRegion sourceBounds, byte[] destination, PixelRegion destinationBounds, PixelRegion part)
+    {
+        if (!sourceBounds.Contains(part) || !destinationBounds.Contains(part)) throw new ArgumentOutOfRangeException(nameof(part));
+        int bytes = checked((part.Right - part.Left) * 4);
+        int sourceStride = checked((sourceBounds.Right - sourceBounds.Left) * 4);
+        int destStride = checked((destinationBounds.Right - destinationBounds.Left) * 4);
+        int sourceOffset = checked((part.Top - sourceBounds.Top) * sourceStride + (part.Left - sourceBounds.Left) * 4);
+        int destOffset = checked((part.Top - destinationBounds.Top) * destStride + (part.Left - destinationBounds.Left) * 4);
+        for (int y = 0; y < part.Bottom - part.Top; y++)
+            source.AsSpan(sourceOffset + y * sourceStride, bytes).CopyTo(destination.AsSpan(destOffset + y * destStride, bytes));
+    }
+
     internal static PixelRegion Union(PixelRegion a, PixelRegion b) => a.IsEmpty ? b : b.IsEmpty ? a :
         new(Math.Min(a.Left, b.Left), Math.Min(a.Top, b.Top), Math.Max(a.Right, b.Right), Math.Max(a.Bottom, b.Bottom));
 

@@ -5,8 +5,8 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-// A capture of a single monitor only while the launcher HWND is hidden or
-// confirmed DWM-cloaked. Pixels stay in memory; no capture of our visible window.
+// An immutable pixel region from a hidden desktop or composed window capture.
+// Pixel buffers stay in memory; the visible launcher is never sampled.
 internal sealed class DesktopSnapshot
 {
     internal PixelRegion Bounds { get; }

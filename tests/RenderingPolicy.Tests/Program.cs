@@ -88,4 +88,17 @@ Check(!around.Where((a, i) => around.Skip(i + 1).Any(b => a.Intersects(b))).Any(
 Check(!RenderingPolicy.Subtract(area, area).Any(), "Fully occluded source needs no capture");
 Check(RenderingPolicy.Subtract(area, new PixelRegion(700, 0, 900, 479)).SequenceEqual(new[] { area }), "Adjacent non-overlapping source does not mask region");
 Check(RenderingPolicy.Union(front, rest[0]) == area, "Combined crop covers both parts");
+var destBounds = new PixelRegion(-2, -1, 2, 1);
+var destPixels = new byte[32];
+var leftPixels = Enumerable.Repeat((byte)11, 16).ToArray();
+var rightPixels = Enumerable.Repeat((byte)22, 16).ToArray();
+var leftPart = new PixelRegion(-2, -1, 0, 1);
+var rightPart = new PixelRegion(0, -1, 2, 1);
+RenderingPolicy.CopyBgraRegion(leftPixels, leftPart, destPixels, destBounds, leftPart);
+RenderingPolicy.CopyBgraRegion(rightPixels, rightPart, destPixels, destBounds, rightPart);
+Check(destPixels.Take(8).All(x => x == 11) && destPixels.Skip(8).Take(8).All(x => x == 22) &&
+    destPixels.Skip(16).Take(8).All(x => x == 11) && destPixels.Skip(24).Take(8).All(x => x == 22), "Two windows compose row-aligned pixels at negative screen coordinates");
+var overlapPixels = Enumerable.Repeat((byte)33, 32).ToArray();
+RenderingPolicy.CopyBgraRegion(overlapPixels, destBounds, destPixels, destBounds, rightPart);
+Check(destPixels.Take(8).All(x => x == 11) && destPixels.Skip(8).Take(8).All(x => x == 33), "Back window cannot overwrite front window region");
 Console.WriteLine("Rendering policy checks passed.");
