@@ -139,6 +139,8 @@ for (int i = 0; i < 10; i++) retry.Complete(DdaProbeOutcome.Interrupted, 1000 + 
 Check(retry.Failures == 0 && !retry.Exhausted && retry.Ready(2300), "Repeated movement cancellations never exhaust DXGI");
 retry.Complete(DdaProbeOutcome.Inconclusive, 2400);
 Check(retry.Failures == 1 && !retry.Ready(3149) && retry.Ready(3150), "Inconclusive probe retries with cooldown");
+retry.Complete(DdaProbeOutcome.Interrupted, 2500);
+Check(retry.Failures == 1 && !retry.Exhausted && !retry.Ready(3149) && retry.Ready(3150), "Interrupted retry preserves earlier failure cooldown without consuming budget");
 retry.Complete(DdaProbeOutcome.Inconclusive, 3150);
 Check(retry.Failures == 2 && !retry.Ready(4649) && retry.Ready(4650), "Repeated inconclusive results back off");
 retry.Complete(DdaProbeOutcome.Inconclusive, 4650);

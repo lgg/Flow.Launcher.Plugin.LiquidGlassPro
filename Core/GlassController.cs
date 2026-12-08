@@ -628,7 +628,7 @@ internal sealed class GlassController : IDisposable
         bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds);
         bool ddaDue = !_ddaAttempted && _ddaProbe == null && !_ddaVerified && _settings.ExperimentalDdaExclusion &&
             _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 && _insideVerifiedMonitor &&
-            _usingGpuPath && _allowDirectCapture && !CanCapture && !SystemParameters.HighContrast &&
+            _usingGpuPath && _allowDirectCapture && _captureProbe == null && !CanCapture && !SystemParameters.HighContrast &&
             _ddaRetry.Ready(_frameClock.Elapsed.TotalMilliseconds);
         if (!CanCapture && !_snapshotActive && !_forceNextRender && !_geometryDirty && !refreshDue && !ddaDue) return;
 
@@ -1126,7 +1126,7 @@ internal sealed class GlassController : IDisposable
         _ddaAttempted = true;
         Trace("DDA", $"Probe starting; monitor={DescribeMonitor(monitor)}; bounds={region}");
         if (!RenderingPolicy.SupportsDdaExclusion(Environment.OSVersion.Version.Build))
-        { _ddaDetail = "WCA_EXCLUDED_FROM_DDA requires Windows 10 build 16299 or later."; Trace("DDA", _ddaDetail); return; }
+        { CompleteDdaProbeFailure(DdaProbeOutcome.Rejected, "WCA_EXCLUDED_FROM_DDA requires Windows 10 build 16299 or later."); return; }
         var device = _gpuRenderer.AcquireWindowCaptureDevice((region.Left + region.Right) / 2, (region.Top + region.Bottom) / 2);
         if (device == null)
         {
@@ -1148,15 +1148,13 @@ internal sealed class GlassController : IDisposable
                 _ddaVerified = true;
                 _ddaRetry.Complete(outcome, _frameClock.Elapsed.TotalMilliseconds);
                 Trace("DDA", $"Probe completed; outcome={outcome}; {detail}");
-                {
-                    if (monitor != _lastMonitor || !_logicalVisible || !_settings.ExperimentalDdaExclusion || CanCapture)
-                    { ResetDda(retry: true, reason: "probe completed for obsolete window/monitor/settings"); return; }
-                    _captureGeneration++;
-                    _backgroundCapture.Stop();
-                    _consecutiveCaptureFailures = 0;
-                    _captureFailureSinceMs = double.NaN;
-                    RequestSnapshotRefresh("experimental DXGI marker exclusion", 0);
-                }
+                if (monitor != _lastMonitor || !_logicalVisible || !_settings.ExperimentalDdaExclusion || CanCapture)
+                { ResetDda(retry: true, reason: "probe completed for obsolete window/monitor/settings"); return; }
+                _captureGeneration++;
+                _backgroundCapture.Stop();
+                _consecutiveCaptureFailures = 0;
+                _captureFailureSinceMs = double.NaN;
+                RequestSnapshotRefresh("experimental DXGI marker exclusion", 0);
                 _api.LogInfo(nameof(GlassController), "DXGI exclusion: " + detail);
                 _forceNextRender = true;
             });
