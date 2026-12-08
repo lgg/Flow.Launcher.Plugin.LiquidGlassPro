@@ -12,11 +12,17 @@ internal sealed class DesktopSnapshot
 {
     internal PixelRegion Bounds { get; }
     internal byte[] Pixels { get; }
-    internal ID3D11Texture2D? GpuTexture { get; private set; }
+    private ID3D11Texture2D? _gpuTexture;
+    private readonly Action<ID3D11Texture2D>? _recycle;
+    internal ID3D11Texture2D? GpuTexture => Volatile.Read(ref _gpuTexture);
     internal IntPtr GpuDevice { get; }
     internal long GpuRevision { get; }
     internal bool IsGpu => GpuDevice != IntPtr.Zero;
-    internal void ReleaseGpu() { GpuTexture?.Dispose(); GpuTexture = null; }
+    internal void ReleaseGpu()
+    {
+        var texture = Interlocked.Exchange(ref _gpuTexture, null);
+        if (texture != null) { if (_recycle != null) _recycle(texture); else texture.Dispose(); }
+    }
     internal int Stride => (Bounds.Right - Bounds.Left) * 4;
     internal long CapturedAt { get; } = Stopwatch.GetTimestamp();
     internal double AgeSeconds => Stopwatch.GetElapsedTime(CapturedAt).TotalSeconds;
@@ -27,11 +33,11 @@ internal sealed class DesktopSnapshot
     internal string Backend => SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
         $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null)
     {
         Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
         SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
-        GpuTexture = gpuTexture; GpuDevice = gpuDevice; GpuRevision = gpuRevision;
+        _gpuTexture = gpuTexture; GpuDevice = gpuDevice; GpuRevision = gpuRevision; _recycle = recycle;
     }
 
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)

@@ -88,6 +88,9 @@ internal sealed class WindowGraphicsCapture
     private bool _directDevice;
     private string _directFailure = "";
     private long _revision;
+    private readonly object _poolGate = new();
+    private readonly List<ID3D11Texture2D> _recycled = new();
+    private long _poolGeneration;
     private PixelRegion _lastCompositionBounds;
     private string _lastCompositionKey = "";
 
@@ -186,6 +189,7 @@ internal sealed class WindowGraphicsCapture
         }
 
         int count = 0, softwareCount = 0; long covered = 0;
+        bool warming = false;
         IntPtr first = IntPtr.Zero;
         var errors = new List<string>();
         foreach (var entry in plan)
@@ -193,7 +197,12 @@ internal sealed class WindowGraphicsCapture
             try
             {
                 var snapshot = Capture(entry.Target, entry.Crop, reason, out string status);
-                if (snapshot == null) { errors.Add(status); continue; }
+                if (snapshot == null)
+                {
+                    errors.Add(status);
+                    if (_sources.TryGetValue(entry.Target.Hwnd, out var pending) && Environment.TickCount64 - pending.CreatedMs < 350) warming = true;
+                    continue;
+                }
                 bool painted = false;
                 foreach (var part in entry.Parts)
                 {
@@ -217,7 +226,7 @@ internal sealed class WindowGraphicsCapture
             }
             catch (Exception ex) { errors.Add($"0x{entry.Target.Hwnd.ToInt64():X}: {ex.Message}"); RemoveSource(entry.Target.Hwnd); }
         }
-        if (count == 0 || covered == 0)
+        if (count == 0 || covered == 0 || (warming && previous != null))
         { detail = "WGC waiting/unavailable: " + string.Join("; ", errors); return null; }
         // Do not publish a composition if window geometry/Z-order changed mid-read.
         var current = FindTargets(launcher, wanted);
@@ -254,7 +263,7 @@ internal sealed class WindowGraphicsCapture
         { detail = "WGC transition: waiting for source frame. " + string.Join("; ", errors); return null; }
 
         // Reuse a completed composition when geometry and source frames are unchanged.
-        string key = string.Join("|", prepared.Select(e => $"{e.Target}:{e.Source.FrameVersion}:{e.Bounds}:{e.Crop}:{string.Join(",", e.Parts)}"));
+        string key = $"{required}:" + string.Join("|", prepared.Select(e => $"{e.Target}:{e.Source.CreatedMs}:{e.Source.FrameVersion}:{e.Bounds}:{e.Crop}:{string.Join(",", e.Parts)}"));
         if (previous is { IsGpu: true } && previous.GpuTexture != null && previous.GpuDevice == _native!.NativePointer &&
             previous.GpuRevision == _revision && _lastCompositionBounds == wanted && _lastCompositionKey == key)
         {
@@ -263,17 +272,24 @@ internal sealed class WindowGraphicsCapture
         }
 
         int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
-        ID3D11Texture2D? output = _native!.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
-        });
+        long poolGeneration = _poolGeneration;
+        ID3D11Texture2D? output = RentCompositionTexture(width, height);
         try
         {
-            using (var view = _native.CreateRenderTargetView(output))
+            long plannedArea = prepared.Sum(e => e.Parts.Sum(part =>
+            {
+                var hit = RenderingPolicy.Intersect(e.Crop, part);
+                return hit.IsEmpty ? 0L : (long)(hit.Right - hit.Left) * (hit.Bottom - hit.Top);
+            }));
+            // Every pixel is overwritten by a source when coverage is complete.
+            // Do not upload the pre-show CPU image in the hot path.
+            bool fillGaps = plannedArea != (long)width * height;
+            if (fillGaps)
+            {
+                using var view = _native!.CreateRenderTargetView(output);
                 _context!.ClearRenderTargetView(view, new Color4(34f/255, 34f/255, 38f/255, 1f));
-            if (opening != null && !opening.IsGpu)
+            }
+            if (fillGaps && opening != null && !opening.IsGpu)
             {
                 var part = RenderingPolicy.Intersect(wanted, opening.Bounds);
                 if (!part.IsEmpty)
@@ -315,11 +331,43 @@ internal sealed class WindowGraphicsCapture
                 (partial ? " Uncovered area uses opening snapshot or neutral tint." : "") +
                 (errors.Count == 0 ? "" : " " + string.Join("; ", errors));
             _lastCompositionBounds = wanted; _lastCompositionKey = key; _revision++;
-            var result = new DesktopSnapshot(wanted, Array.Empty<byte>(), reason, first, count, partial, output, _native.NativePointer, _revision);
+            var result = new DesktopSnapshot(wanted, Array.Empty<byte>(), reason, first, count, partial, output, _native!.NativePointer, _revision,
+                texture => RecycleCompositionTexture(texture, poolGeneration));
             output = null; // ownership transfers to the dispatcher
             return result;
         }
-        finally { output?.Dispose(); }
+        finally { if (output != null) RecycleCompositionTexture(output, poolGeneration); }
+    }
+
+    private ID3D11Texture2D RentCompositionTexture(int width, int height)
+    {
+        lock (_poolGate)
+        {
+            for (int i = _recycled.Count - 1; i >= 0; i--)
+            {
+                var texture = _recycled[i];
+                _recycled.RemoveAt(i);
+                if (texture.Description.Width == (uint)width && texture.Description.Height == (uint)height) return texture;
+                texture.Dispose();
+            }
+        }
+        return _native!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+        });
+    }
+
+    // UI releases a snapshot only after its GPU copy was submitted, or when it
+    // is discarded. All writes and reads are ordered on the same D3D11 context.
+    private void RecycleCompositionTexture(ID3D11Texture2D texture, long generation)
+    {
+        lock (_poolGate)
+        {
+            if (generation == _poolGeneration && _recycled.Count < 2) { _recycled.Add(texture); return; }
+        }
+        texture.Dispose();
     }
 
     private static void Blit(DesktopSnapshot snapshot, PixelRegion part, PixelRegion destination, byte[] output) =>
@@ -532,6 +580,12 @@ internal sealed class WindowGraphicsCapture
 
     internal void Close()
     {
+        lock (_poolGate)
+        {
+            _poolGeneration++;
+            foreach (var texture in _recycled) texture.Dispose();
+            _recycled.Clear();
+        }
         foreach (var source in _sources.Values) { try { source.Dispose(); } catch { } }
         _sources.Clear();
         try { (_device as IDisposable)?.Dispose(); } catch { }

@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Vortice.Direct3D11;
@@ -7,7 +8,7 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail);
+internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0);
 
 internal sealed class BackgroundCaptureService
 {
@@ -30,6 +31,7 @@ internal sealed class BackgroundCaptureService
             {
                 IntPtr oldContext = IntPtr.Zero;
                 bool initialized = false;
+                var clock = Stopwatch.StartNew();
                 try
                 {
                     if (epoch != Volatile.Read(ref _epoch))
@@ -40,12 +42,12 @@ internal sealed class BackgroundCaptureService
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
                     var snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice, out string detail);
                     if (ReferenceEquals(snapshot, previous) && snapshot != null)
-                        return new BackgroundCaptureResult(snapshot, true, detail);
+                        return new BackgroundCaptureResult(snapshot, true, detail, clock.Elapsed.TotalMilliseconds);
                     if (snapshot != null && previous != null && !snapshot.IsGpu && !previous.IsGpu && snapshot.SourceWindow == previous.SourceWindow &&
                         snapshot.Bounds == previous.Bounds && snapshot.SourceCount == previous.SourceCount && snapshot.IsPartial == previous.IsPartial &&
                         snapshot.Pixels.AsSpan().SequenceEqual(previous.Pixels))
-                        return new BackgroundCaptureResult(snapshot, true, detail + " Pixels unchanged.");
-                    return new BackgroundCaptureResult(snapshot, false, detail);
+                        return new BackgroundCaptureResult(snapshot, true, detail + " Pixels unchanged.", clock.Elapsed.TotalMilliseconds);
+                    return new BackgroundCaptureResult(snapshot, false, detail, clock.Elapsed.TotalMilliseconds);
                 }
                 catch (Exception ex)
                 {

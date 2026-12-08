@@ -74,7 +74,7 @@ internal static class RenderingPolicy
 
     internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
-        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures));
+        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
 
     internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
         sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;

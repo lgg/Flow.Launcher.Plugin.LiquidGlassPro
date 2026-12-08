@@ -34,6 +34,7 @@ internal sealed class GlassController : IDisposable
     private double _lastOpticalMs = double.NegativeInfinity, _captureFailureSinceMs = double.NaN;
     private IntPtr _lastOpticalMonitor;
     private bool _holdingTransition;
+    private double _lastWorkerMs;
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
     private long _captureGeneration, _snapshotChanges;
@@ -711,6 +712,13 @@ internal sealed class GlassController : IDisposable
                 _usingGpuPath = false;
             }
 
+            if (_gpuRenderer.RenderDeferred)
+            {
+                _forceNextRender = true;
+                if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
+                    SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
+                return;
+            }
             if (gpuOk && _gpuRenderer.ImageSource.IsFrontBufferAvailable)
             {
                 _nativeFallback.Clear();
@@ -898,6 +906,7 @@ internal sealed class GlassController : IDisposable
             _snapshotDetail = result.Detail;
             if (result.Snapshot != null)
             {
+                _lastWorkerMs = result.ElapsedMs;
                 _consecutiveCaptureFailures = 0;
                 _captureFailureSinceMs = double.NaN;
                 PublishSnapshot(result.Snapshot, result.Unchanged);
@@ -1087,7 +1096,7 @@ internal sealed class GlassController : IDisposable
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
-             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}",
+             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
             $"Capture worker: {(_snapshotCaptureInProgress ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",

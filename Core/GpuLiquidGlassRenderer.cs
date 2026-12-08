@@ -84,6 +84,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private float _lastSweepPos = float.NaN;
     private bool _outputValid;
     private IntPtr _presentedSurface;
+    private bool _windowCaptureProtection;
+    internal bool RenderDeferred { get; private set; }
+    internal long PresentationDeferrals { get; private set; }
     private bool _lumaPending;
     private bool _lumaDirty;
     private bool _duplicationLost;
@@ -323,12 +326,29 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _uploadedSnapshot = null;
     }
 
-    internal ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
+    internal unsafe ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
     {
         var monitor = Win32Interop.MonitorAt(x, y);
         if (monitor != _monitor || !_gdiOnly) { Reset(); _monitor = monitor; _gdiOnly = true; }
         if (!EnsureInitialized(x, y)) return null;
-        try { return _dev11!.QueryInterface<ID3D11Device>(); }
+        try
+        {
+            if (!_windowCaptureProtection)
+            {
+                Guid iid = new("9B7E4E00-342C-4106-A19F-4F2704F689F0");
+                Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_ctx11!.NativePointer, ref iid, out var mt));
+                try
+                {
+                    var table = *(IntPtr**)mt;
+                    var set = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)table[5];
+                    var get = (delegate* unmanaged[Stdcall]<IntPtr, int>)table[6];
+                    set(mt, 1);
+                    _windowCaptureProtection = get(mt) != 0;
+                }
+                finally { Marshal.Release(mt); }
+            }
+            return _windowCaptureProtection ? _dev11!.QueryInterface<ID3D11Device>() : null;
+        }
         catch { return null; }
     }
 
@@ -341,6 +361,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         float sweepPos,
         PluginSettings settings, bool force = false, bool gdiOnly = false, DesktopSnapshot? snapshot = null)
     {
+        RenderDeferred = false;
         if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
 
@@ -442,6 +463,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         var d3dImg = _d3dImage ??= new D3DImage();
         if (!d3dImg.TryLock(new Duration(TimeSpan.Zero)))
         {
+            RenderDeferred = true; PresentationDeferrals++;
             _blurValid &= !blurChanged; _outputValid = false;
             return _presentedSurface != IntPtr.Zero;
         }
@@ -955,6 +977,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private void CleanupResources()
     {
         _presentedSurface = IntPtr.Zero;
+        _windowCaptureProtection = false; RenderDeferred = false;
         ReleaseGdiBuffers();
 
         if (_d3dImage != null && _d3dImage.CheckAccess())
