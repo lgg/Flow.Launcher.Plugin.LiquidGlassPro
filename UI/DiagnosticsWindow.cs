@@ -1,4 +1,8 @@
 using System;
+using System.IO;
+using System.Threading;
+using Microsoft.Win32;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -56,13 +60,46 @@ internal sealed class DiagnosticsWindow : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(8) };
         Grid.SetRow(text, 1); grid.Children.Add(text);
 
+        var lifetime = new CancellationTokenSource();
+        Closed += (_, _) => lifetime.Cancel();
+        var status = new TextBlock { Foreground = foreground, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+        var footer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        footer.Children.Add(status);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 12, 0, 0) };
+            Margin = new Thickness(0) };
         var copy = new Button { Content = "Copy report", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
-        copy.Click += (_, _) =>
+        copy.Click += async (_, _) =>
         {
-            try { Clipboard.SetText(report); copy.Content = "Copied"; }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Clipboard unavailable"); }
+            copy.IsEnabled = false;
+            copy.Content = "Copying…";
+            status.Text = "";
+            try
+            {
+                await ClipboardRetry.CopyAsync(() => Clipboard.SetText(report), lifetime.Token);
+                copy.Content = "Copied";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                copy.Content = "Copy report";
+                status.Text = $"Clipboard unavailable (0x{ex.HResult:X8}). Retry or use Save report…";
+                text.Focus(); text.SelectAll();
+            }
+            finally { if (!lifetime.IsCancellationRequested) copy.IsEnabled = true; }
+        };
+        var save = new Button { Content = "Save report…", Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+        save.Click += (_, _) =>
+        {
+            var dialog = new SaveFileDialog { FileName = "LiquidGlassPro-diagnostics.txt", Filter = "Text report (*.txt)|*.txt", DefaultExt = ".txt", AddExtension = true };
+            try
+            {
+                if (dialog.ShowDialog(this) == true)
+                {
+                    File.WriteAllText(dialog.FileName, report);
+                    status.Text = "Report saved.";
+                }
+            }
+            catch (Exception ex) { status.Text = $"Could not save report: {ex.Message}"; }
         };
         var close = new Button { Content = "Close", Padding = new Thickness(12, 6, 12, 6), IsCancel = true };
         close.Click += (_, _) => Close();
@@ -92,10 +129,13 @@ internal sealed class DiagnosticsWindow : Window
             down.Setters.Add(new Setter(Control.BackgroundProperty, pressed)); style.Triggers.Add(down);
             var focus = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
             focus.Setters.Add(new Setter(Control.BorderBrushProperty, foreground)); style.Triggers.Add(focus);
-            copy.Style = style; close.Style = style;
+            var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+            disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.6)); style.Triggers.Add(disabled);
+            copy.Style = style; save.Style = style; close.Style = style;
         }
-        buttons.Children.Add(copy); buttons.Children.Add(close);
-        Grid.SetRow(buttons, 2); grid.Children.Add(buttons);
+        buttons.Children.Add(copy); buttons.Children.Add(save); buttons.Children.Add(close);
+        footer.Children.Add(buttons);
+        Grid.SetRow(footer, 2); grid.Children.Add(footer);
         Content = grid;
     }
 }

@@ -53,7 +53,7 @@ internal sealed class GlassController : IDisposable
     private Grid? _hostGrid;
     private ZeroLayoutBackdropLayer? _backdropLayer;
     private UIElement? _originalChild;
-    private Image? _glassImage;
+    private BackdropImage? _glassImage;
 
     // Fallback ShaderEffect path if GPU D3D11/D3D9Ex is unavailable
     private LiquidGlassEffect? _fallbackEffect;
@@ -147,7 +147,7 @@ internal sealed class GlassController : IDisposable
             if (rootBorder.Child is Grid existingHost && existingHost.Name == RootHostName)
             {
                 _hostGrid = existingHost;
-                _glassImage = FindChildByName<Image>(existingHost, GlassImageName);
+                _glassImage = FindChildByName<BackdropImage>(existingHost, GlassImageName);
                 _backdropLayer = _glassImage?.Parent as ZeroLayoutBackdropLayer;
                 foreach (UIElement child in existingHost.Children)
                 {
@@ -169,10 +169,9 @@ internal sealed class GlassController : IDisposable
                     ClipToBounds = false
                 };
 
-                _glassImage = new Image
+                _glassImage = new BackdropImage
                 {
                     Name = GlassImageName,
-                    Stretch = Stretch.Fill,
                     IsHitTestVisible = false,
                     SnapsToDevicePixels = true
                 };
@@ -182,6 +181,7 @@ internal sealed class GlassController : IDisposable
                 _backdropLayer = new ZeroLayoutBackdropLayer
                 {
                     Child = _glassImage,
+                    ClipToBounds = true,
                     IsHitTestVisible = false
                 };
                 Panel.SetZIndex(_backdropLayer, -1);
@@ -789,6 +789,7 @@ internal sealed class GlassController : IDisposable
             $"Monitor: {monitor}; DPI: {_dpiScale * 96:F0} ({_dpiScale * 100:F0}%)",
             $"Window pixels: {_screenX},{_screenY} {_pixelWidth}x{_pixelHeight}",
             $"Image: {_glassImage?.Source?.GetType().Name ?? "None"}; layout: {_glassImage?.ActualWidth:F1}x{_glassImage?.ActualHeight:F1}; opacity: {_glassImage?.Opacity}",
+            $"Backdrop host: {_backdropLayer?.ActualWidth:F1}x{_backdropLayer?.ActualHeight:F1}; root DIP: {_rootBorder?.ActualWidth:F1}x{_rootBorder?.ActualHeight:F1}; source DIP: {_glassImage?.Source?.Width:F1}x{_glassImage?.Source?.Height:F1}",
             $"Root background: {_rootBorder?.Background}; content: {_originalChild?.GetType().Name}; content background: {(_originalChild as Panel)?.Background ?? (_originalChild as Control)?.Background}",
             $"Preset: {_settings.Preset}; mode: {_settings.StyleMode}; configured FPS: {_settings.RefreshFps}",
             $"GPU output updates/s (last completed sample): {_presentedFps:F1}; total: {_gpuRenderer.PresentedFrames}",
