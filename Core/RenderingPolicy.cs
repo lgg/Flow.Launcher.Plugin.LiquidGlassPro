@@ -32,13 +32,16 @@ internal static class RenderingPolicy
         ageSeconds >= 0 && ageSeconds <= maxAgeSeconds && snapshot.Contains(window);
 
     internal const double PreShowMaxAgeSeconds = 0.75;
-    internal const double SnapshotMoveDebounceMs = 120;
+    internal const double SnapshotMoveDebounceMs = 16;
+    internal const double SourceKeepAliveMs = 750;
+    internal const double TransitionHoldMs = 750;
+    internal const int MaximumBackgroundFps = 60;
     internal const int SnapshotPaddingPx = 128;
     internal const int WindowCaptureFirstFrameTimeoutMs = 500;
-    internal const double SnapshotAutoIntervalMs = 1000.0 / 30;
+    internal const double SnapshotAutoIntervalMs = 1000.0 / MaximumBackgroundFps;
     internal const int MaximumCaptureWindows = 4;
     internal static double BackgroundCaptureInterval(int fps, int failures) =>
-        Math.Max(1000.0 / Math.Clamp(fps, 1, 30), failures > 0 ? Math.Min(500, SnapshotAutoIntervalMs * (1 << Math.Min(failures, 4))) : 0);
+        Math.Max(1000.0 / Math.Clamp(fps, 1, MaximumBackgroundFps), failures > 0 ? Math.Min(500, SnapshotAutoIntervalMs * (1 << Math.Min(failures, 4))) : 0);
 
     // Non-overlapping rectangles remaining after the front window claims its pixels.
     internal static IEnumerable<PixelRegion> Subtract(PixelRegion area, PixelRegion cover)
@@ -71,7 +74,10 @@ internal static class RenderingPolicy
 
     internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
-        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures));
+        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
+
+    internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
+        sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;
 
     internal static bool IsFrameSizeValid(int width, int height) => width > 0 && height > 0 && (long)width * height <= 16_000_000;
 

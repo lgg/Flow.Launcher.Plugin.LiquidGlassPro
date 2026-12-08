@@ -31,6 +31,10 @@ internal sealed class GlassController : IDisposable
     private DesktopSnapshot? _openingSnapshot;
     private DesktopSnapshot? _displayedSnapshot;
     private int _consecutiveCaptureFailures;
+    private double _lastOpticalMs = double.NegativeInfinity, _captureFailureSinceMs = double.NaN;
+    private IntPtr _lastOpticalMonitor;
+    private bool _holdingTransition;
+    private double _lastWorkerMs;
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
     private long _captureGeneration, _snapshotChanges;
@@ -73,6 +77,7 @@ internal sealed class GlassController : IDisposable
     private LiquidGlassEffect? _fallbackEffect;
     private PixelShader? _fallbackPixelShader;
     private bool _usingGpuPath = true;
+    private bool _allowDirectCapture = true;
     private IntPtr _lastMonitor;
     private HwndSource? _windowSource;
     private double _lastCpuRenderMs = double.NegativeInfinity;
@@ -285,10 +290,11 @@ internal sealed class GlassController : IDisposable
                 CancelProbe(resetAttempt: true);
                 if (_snapshotActive) _gpuRenderer.Reset();
                 _snapshotActive = false;
-                _desktopSnapshot = null;
+                ReplaceSnapshot(null);
                 _openingSnapshot = null;
                 _displayedSnapshot = null;
                 _consecutiveCaptureFailures = 0;
+                _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false;
                 _backgroundUpdates.Clear(); _backgroundChanges.Clear();
                 _preShowCapture = false;
                 _snapshotOpenPending = false;
@@ -321,10 +327,11 @@ internal sealed class GlassController : IDisposable
         UnhookRenderingLoop();
         _captureGeneration++;
         _backgroundCapture.Stop();
-        _desktopSnapshot = null;
+        ReplaceSnapshot(null);
         _openingSnapshot = null;
         _displayedSnapshot = null;
         _consecutiveCaptureFailures = 0;
+        _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false;
         _backgroundUpdates.Clear(); _backgroundChanges.Clear();
         _snapshotActive = false;
         _logicalVisible = false;
@@ -335,6 +342,7 @@ internal sealed class GlassController : IDisposable
         _windowSource?.RemoveHook(OnDisplayMessage);
         _windowSource = null;
         _gpuRenderer.Reset();
+        _allowDirectCapture = true;
         _lastMonitor = IntPtr.Zero;
 
         if (_window != null)
@@ -420,6 +428,7 @@ internal sealed class GlassController : IDisposable
 
     private void OnFrontBufferChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
+        _gpuRenderer.InvalidatePresentation();
         _forceNextRender = true;
     }
 
@@ -456,7 +465,8 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             _gpuRenderer.Reset();
             _usingGpuPath = true;
-            _desktopSnapshot = null; _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
+            _allowDirectCapture = true;
+            ReplaceSnapshot(null); _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
             InvalidateProbe();
@@ -503,10 +513,10 @@ internal sealed class GlassController : IDisposable
     private void RequestSnapshotRefresh(string reason, double delayMs)
     {
         if (!_logicalVisible || CanCapture || SystemParameters.HighContrast) return;
-        _captureGeneration++;
+        double due = _frameClock.Elapsed.TotalMilliseconds + delayMs;
+        _snapshotRefreshDueMs = _snapshotRefreshPending ? Math.Min(_snapshotRefreshDueMs, due) : due;
         _snapshotRefreshPending = true;
         _snapshotRefreshReason = reason;
-        _snapshotRefreshDueMs = _frameClock.Elapsed.TotalMilliseconds + delayMs;
         HookRenderingLoop();
     }
 
@@ -607,6 +617,8 @@ internal sealed class GlassController : IDisposable
         if (monitor != _lastMonitor)
         {
             _captureGeneration++;
+            if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
+            _allowDirectCapture = true;
             _lastMonitor = monitor;
             InvalidateProbe();
             _nativeFallback.Clear();
@@ -625,7 +637,7 @@ internal sealed class GlassController : IDisposable
             if (_snapshotCaptureInProgress) _captureGeneration++;
             _backgroundCapture.Stop();
             _snapshotOpenPending = _snapshotRefreshPending = _preShowCapture = false;
-            _desktopSnapshot = null;
+            ReplaceSnapshot(null);
             _openingSnapshot = null;
         }
         else if (!SystemParameters.HighContrast)
@@ -638,7 +650,7 @@ internal sealed class GlassController : IDisposable
                     RenderingPolicy.CanUseSnapshot(prepared.Bounds, windowRegion, prepared.AgeSeconds, RenderingPolicy.PreShowMaxAgeSeconds);
                 _snapshotOpenPending = false;
                 _preShowCapture = false;
-                if (!fresh) _desktopSnapshot = null;
+                if (!fresh) ReplaceSnapshot(null);
                 _openingSnapshot = fresh ? _desktopSnapshot : null;
                 // Even with a valid pre-show frame, start a window capture so scrolling
                 // can be reflected without ever hiding the visible launcher.
@@ -664,8 +676,20 @@ internal sealed class GlassController : IDisposable
             if (_snapshotCaptureInProgress) _captureGeneration++;
             _backgroundCapture.Stop();
             _snapshotOpenPending = _snapshotRefreshPending = _preShowCapture = false;
-            _desktopSnapshot = null;
+            ReplaceSnapshot(null);
             _openingSnapshot = null;
+        }
+        _holdingTransition = false;
+        if (!CanCapture && snapshot == null && !SystemParameters.HighContrast &&
+            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor, _gpuRenderer.HasPresentedSurface && _glassImage.Source != null,
+                _lastRenderMs - _lastOpticalMs))
+        {
+            // WPF keeps presenting the last completed surface while the next
+            // composition warms up. No tint swap or GPU reset on a source change.
+            _holdingTransition = true;
+            _snapshotActive = true;
+            SetBackend("Direct3D 11 Liquid Glass (transition hold)", _snapshotDetail);
+            return;
         }
         _snapshotActive = snapshot != null;
         _displayedSnapshot = snapshot;
@@ -693,11 +717,19 @@ internal sealed class GlassController : IDisposable
                 _usingGpuPath = false;
             }
 
+            if (_gpuRenderer.RenderDeferred)
+            {
+                _forceNextRender = true;
+                if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
+                    SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
+                return;
+            }
             if (gpuOk && _gpuRenderer.ImageSource.IsFrontBufferAvailable)
             {
                 _nativeFallback.Clear();
                 _glassImage.Opacity = 1;
                 SetBackend("Direct3D 11 Liquid Glass", _gpuRenderer.CaptureBackend);
+                _lastOpticalMonitor = monitor; _lastOpticalMs = _lastRenderMs;
                 RecordGpuFrame();
                 if (_glassImage.Effect != null)
                     _glassImage.Effect = null;
@@ -716,6 +748,20 @@ internal sealed class GlassController : IDisposable
             // A missing first frame must not leave the launcher blank.
         }
 
+        // GPU-only frames have no CPU pixels. Request the compatibility capture
+        // path instead of passing an empty array to the software blur.
+        if (snapshot?.IsGpu == true)
+        {
+            _captureGeneration++;
+            _backgroundCapture.Stop();
+            ReplaceSnapshot(null);
+            _allowDirectCapture = false;
+            RequestSnapshotRefresh("GPU compatibility capture", 0);
+            if (!SystemParameters.HighContrast && RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor,
+                _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _lastOpticalMs)) return;
+            ApplySafeBackdrop("GPU-direct render unavailable; requesting CPU transfer. " + _gpuError);
+            return;
+        }
         // Limit the expensive CPU blur independently of GPU animation settings.
         if (!force && _settings.RefreshFps != 0 && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15 && _glassImage.Source == _fallbackCapture.Bitmap)
         {
@@ -759,7 +805,7 @@ internal sealed class GlassController : IDisposable
         // Native pre-show hooks must capture before returning to Windows; all
         // visible refreshes use the worker instead.
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
-        _desktopSnapshot = null;
+        ReplaceSnapshot(null);
         _snapshotCaptureInProgress = true;
         try
         {
@@ -770,6 +816,14 @@ internal sealed class GlassController : IDisposable
         catch (Exception ex) { _snapshotDetail = $"Pre-show capture failed: {ex.Message}"; }
         finally { _snapshotCaptureInProgress = false; }
         _preShowCapture = _desktopSnapshot != null;
+    }
+
+    private void ReplaceSnapshot(DesktopSnapshot? snapshot)
+    {
+        if (ReferenceEquals(_desktopSnapshot, snapshot)) return;
+        var previous = _desktopSnapshot;
+        _desktopSnapshot = snapshot;
+        previous?.ReleaseGpu();
     }
 
     private void PublishSnapshot(DesktopSnapshot snapshot, bool unchanged)
@@ -785,7 +839,7 @@ internal sealed class GlassController : IDisposable
             TrimBackgroundRate(_backgroundChanges, now);
         }
         if (unchanged) return;
-        _desktopSnapshot = snapshot;
+        ReplaceSnapshot(snapshot);
         _snapshotChanges++;
         _lastSnapshotChangedUtc = _lastSnapshotUtc;
         _forceNextRender = true;
@@ -804,10 +858,9 @@ internal sealed class GlassController : IDisposable
         var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
         if (!display.Contains(windowRegion))
         {
-            _backgroundCapture.Stop();
-            _desktopSnapshot = null;
-            _snapshotDetail = "Window spans displays; a clean single-display capture is unavailable.";
-            return;
+            int x = Win32Interop.GetSystemMetrics(76), y = Win32Interop.GetSystemMetrics(77);
+            display = new PixelRegion(x, y, x + Win32Interop.GetSystemMetrics(78), y + Win32Interop.GetSystemMetrics(79));
+            if (!display.Contains(windowRegion)) { _snapshotDetail = "Launcher extends outside virtual desktop."; return; }
         }
         var region = RenderingPolicy.ClipCapture(windowRegion.Left, windowRegion.Top,
             windowRegion.Right - windowRegion.Left, windowRegion.Bottom - windowRegion.Top,
@@ -817,8 +870,10 @@ internal sealed class GlassController : IDisposable
         IntPtr hwnd = _hwnd;
         try
         {
+            var device = _usingGpuPath && _allowDirectCapture ? _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
+                (windowRegion.Top + windowRegion.Bottom) / 2) : null;
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
-                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0);
+                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device);
             if (task == null) { _snapshotCaptureInProgress = false; return; }
             _ = CompleteSnapshotCaptureAsync(task, generation, hwnd, _window!.Dispatcher);
         }
@@ -835,7 +890,7 @@ internal sealed class GlassController : IDisposable
         BackgroundCaptureResult result;
         try { result = await task.ConfigureAwait(false); }
         catch (Exception ex) { result = new BackgroundCaptureResult(null, false, $"Capture failed: {ex.Message}"); }
-        if (dispatcher.HasShutdownStarted) return;
+        if (dispatcher.HasShutdownStarted) { if (!result.Unchanged) result.Snapshot?.ReleaseGpu(); return; }
         await dispatcher.InvokeAsync(() =>
         {
             _snapshotCaptureInProgress = false;
@@ -843,25 +898,33 @@ internal sealed class GlassController : IDisposable
             if (_disposed || _hwnd != hwnd ||
                 !RenderingPolicy.CanAcceptCapture(generation, _captureGeneration, _logicalVisible, CanCapture))
             {
+                if (!result.Unchanged) result.Snapshot?.ReleaseGpu();
                 if (_logicalVisible && !_disposed) _forceNextRender = true;
+                return;
+            }
+            if (result.Snapshot is { } incoming && !incoming.Bounds.Contains(new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight)))
+            {
+                if (!result.Unchanged) incoming.ReleaseGpu();
+                RequestSnapshotRefresh("latest window bounds", 0);
                 return;
             }
             _snapshotDetail = result.Detail;
             if (result.Snapshot != null)
             {
+                _lastWorkerMs = result.ElapsedMs;
                 _consecutiveCaptureFailures = 0;
+                _captureFailureSinceMs = double.NaN;
                 PublishSnapshot(result.Snapshot, result.Unchanged);
             }
             else
             {
                 _consecutiveCaptureFailures++;
-                // Preserve the last valid optical source during a resize/retry.
-                // It is confined to this opening and checked against screen bounds.
-                // Explicit source changes invalidate window frames, not the pre-show frame.
-                if (result.Detail.Contains("No supported visible background windows", StringComparison.Ordinal) ||
-                    result.Detail.Contains("Background window geometry/order changed", StringComparison.Ordinal))
-                    _desktopSnapshot = _openingSnapshot;
-                else if (_desktopSnapshot == null || _consecutiveCaptureFailures >= 3) _desktopSnapshot = _openingSnapshot;
+                double now = _frameClock.Elapsed.TotalMilliseconds;
+                if (double.IsNaN(_captureFailureSinceMs)) _captureFailureSinceMs = now;
+                // Keep the last complete frame throughout a short transition.
+                // Long failures must not keep showing stale application content.
+                if (now - _captureFailureSinceMs > RenderingPolicy.TransitionHoldMs)
+                    ReplaceSnapshot(_openingSnapshot);
                 _forceNextRender = true;
             }
         }, DispatcherPriority.Render);
@@ -874,6 +937,7 @@ internal sealed class GlassController : IDisposable
     {
         _displayedSnapshot = null;
         _snapshotActive = false;
+        _holdingTransition = false;
         if (_glassImage != null) { _glassImage.Source = null; _glassImage.Effect = null; _glassImage.Opacity = 1; }
         if (_rootBorder == null) return;
         var tint = SystemParameters.HighContrast ? SystemColors.WindowColor : GetTint();
@@ -1001,7 +1065,11 @@ internal sealed class GlassController : IDisposable
             Attach();
             InvalidateProbe();
             _nativeFallback.Clear();
+            _captureGeneration++;
+            _backgroundCapture.Stop();
+            if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
             _gpuRenderer.Reset();
+            _allowDirectCapture = true;
             _gpuError = "";
             _fallbackShaderAttempted = false;
             _fallbackShaderError = "";
@@ -1033,8 +1101,8 @@ internal sealed class GlassController : IDisposable
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot?.SourceWindow == IntPtr.Zero}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
-            $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}",
-             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, 30) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}",
+            $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
+             $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
             $"Capture worker: {(_snapshotCaptureInProgress ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
