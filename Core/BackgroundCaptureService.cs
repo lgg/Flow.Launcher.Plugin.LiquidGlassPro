@@ -87,11 +87,18 @@ internal sealed class BackgroundCaptureService : IDisposable
                 }
                 finally
                 {
-                    renderDevice?.Dispose();
-                    if (!keepSession || epoch != Volatile.Read(ref _epoch)) { _capture.Close(); _dda.Close(); }
-                    if (oldContext != IntPtr.Zero) Win32Interop.SetThreadDpiAwarenessContext(oldContext);
-                    if (initialized) Win32Interop.RoUninitialize();
-                    Volatile.Write(ref _busy, 0);
+                    try
+                    {
+                        renderDevice?.Dispose();
+                        if (!keepSession || epoch != Volatile.Read(ref _epoch)) { _capture.Close(); _dda.Close(); }
+                    }
+                    catch (Exception ex) { _journal.Write("WORKER", $"Capture cleanup failed: {ex.Message} (0x{ex.HResult:X8})."); }
+                    finally
+                    {
+                        if (oldContext != IntPtr.Zero) Win32Interop.SetThreadDpiAwarenessContext(oldContext);
+                        if (initialized) Win32Interop.RoUninitialize();
+                        Volatile.Write(ref _busy, 0);
+                    }
                 }
             }
         });

@@ -154,6 +154,7 @@ internal sealed class GlassController : IDisposable
             if (!_settings.ExperimentalDdaExclusion || !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0)
             {
                 bool wasActive = _ddaVerified || _ddaProbe != null;
+                ClearDdaCache("settings disabled live/experimental capture");
                 ResetDda(retry: true, reason: "settings disabled live/experimental capture");
                 if (wasActive) RequestSnapshotRefresh("DXGI disabled; restore WGC", 0);
             }
@@ -912,12 +913,6 @@ internal sealed class GlassController : IDisposable
             recent.Bounds == new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom)) return;
         // Native pre-show hooks must capture before returning to Windows; all
         // visible refreshes use the worker instead.
-        // Do not start a yellow-border WGC session during the short native
-        // cloak period when an already-verified output can use cached DDA.
-        TryActivateCachedDda(windowRegion);
-        if (!_ddaVerified && _settings.ExperimentalDdaExclusion && _settings.LiveWindowBackgroundRefresh &&
-            _settings.RefreshFps > 0 && _allowDirectCapture && DdaCovers(windowRegion) && Win32Interop.IsWindowCaptureHidden(_hwnd))
-        { RequestSnapshotRefresh("await native show for cached DXGI", 16); return; }
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
         ReplaceSnapshot(null);
         _snapshotCaptureInProgress = true;
@@ -973,6 +968,12 @@ internal sealed class GlassController : IDisposable
     private void BeginSnapshotCapture(IntPtr monitor, PixelRegion windowRegion, string trigger)
     {
         if (_snapshotCaptureInProgress || _backgroundCapture.IsBusy || _hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
+        // Do not start a yellow-border WGC session during the short native
+        // cloak period when an already-verified output can use cached DDA.
+        TryActivateCachedDda(windowRegion);
+        if (!_ddaVerified && _settings.ExperimentalDdaExclusion && _settings.LiveWindowBackgroundRefresh &&
+            _settings.RefreshFps > 0 && _allowDirectCapture && DdaCovers(windowRegion) && Win32Interop.IsWindowCaptureHidden(_hwnd))
+        { RequestSnapshotRefresh("await native show for cached DXGI", 16); return; }
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
         if (!Win32Interop.TryGetMonitorInfo(monitor, out var info)) return;
         var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
@@ -1136,7 +1137,7 @@ internal sealed class GlassController : IDisposable
     private void TryActivateCachedDda(PixelRegion region)
     {
         if (_ddaVerified || _ddaProbe != null || _captureProbe != null || !_settings.ExperimentalDdaExclusion ||
-            !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0 || !_allowDirectCapture ||
+            !_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0 || !_allowDirectCapture || !_usingGpuPath ||
             !_logicalVisible || _window?.IsVisible != true || Win32Interop.IsWindowCaptureHidden(_hwnd) ||
             !DdaCovers(region) || SystemParameters.HighContrast || CanCapture) return;
         if (!Win32Interop.TrySetDdaExclusion(_hwnd, true))
@@ -1162,7 +1163,7 @@ internal sealed class GlassController : IDisposable
             _ddaVerified ? "already active" : _ddaProbe != null ? "probe in progress" :
             _ddaAttempted ? "attempt exhausted/rejected; retry or monitor change required" :
             _captureProbe != null ? "GDI probe in progress" : _hostGrid == null ? "no host grid" :
-            !_insideVerifiedMonitor ? "window spans outputs" : !_logicalVisible ? "logically hidden" :
+            !_insideVerifiedMonitor ? "window spans unverified outputs" : !_logicalVisible ? "logically hidden" :
             !_usingGpuPath ? "GPU renderer unavailable" : !_allowDirectCapture ? "GPU-direct disabled" :
             _window?.IsVisible != true ? "WPF hidden" : Win32Interop.IsWindowCaptureHidden(_hwnd) ? "native hidden/cloaked" :
             SystemParameters.HighContrast ? "high contrast" : CanCapture ? "other capture exclusion available" :
@@ -1204,8 +1205,9 @@ internal sealed class GlassController : IDisposable
                 Trace("DDA", $"Probe completed; outcome={outcome}; {detail}");
                 if (monitor != _lastMonitor || !_logicalVisible || !_settings.ExperimentalDdaExclusion || CanCapture)
                 { ResetDda(retry: true, reason: "probe completed for obsolete window/monitor/settings"); return; }
-                if (Win32Interop.TryGetMonitorInfo(monitor, out var verified))
-                    _verifiedDdaOutputs.Add(new PixelRegion(verified.Monitor.Left, verified.Monitor.Top, verified.Monitor.Right, verified.Monitor.Bottom));
+                if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified))
+                { ResetDda(retry: true, reason: "verified output disappeared"); return; }
+                _verifiedDdaOutputs.Add(new PixelRegion(verified.Monitor.Left, verified.Monitor.Top, verified.Monitor.Right, verified.Monitor.Bottom));
                 _captureGeneration++;
                 _backgroundCapture.Stop();
                 _consecutiveCaptureFailures = 0;

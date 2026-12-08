@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest">
-    <img src="https://img.shields.io/github/v/release/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro?style=for-the-badge&color=38BDF8&labelColor=0F172A" alt="Latest Release" />
+  <a href="https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro/releases">
+    <img src="https://img.shields.io/github/v/release/lgg/Flow.Launcher.Plugin.LiquidGlassPro?style=for-the-badge&color=38BDF8&labelColor=0F172A" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Flow%20Launcher-v2.0%2B-A855F7?style=for-the-badge&labelColor=0F172A" alt="Flow Launcher v2.0+" />
   <img src="https://img.shields.io/badge/.NET-9.0%20WPF-512BD4?style=for-the-badge&labelColor=0F172A" alt=".NET 9.0" />
@@ -57,7 +57,7 @@ Standard Flow Launcher `.xaml` themes can only toggle Windows DWM Acrylic/Mica b
 
 | Capability | Implementation |
 | :--- | :--- |
-| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` crops the needed region directly (with `BitBlt` upload fallback for unsupported/spanning outputs); DXGI dirty/move rectangles avoid refreshing unchanged regions, and cached blur/optical passes run only when needed. Rendering pauses when hidden. |
+| **GPU-direct Pipeline** | DXGI Desktop Duplication or Windows Graphics Capture feeds GPU textures without per-frame CPU pixel transfers where supported. Dirty/move rectangles and cached blur/optical passes reduce redundant work. Rendering pauses when hidden. |
 | **Quartic Squircle + Snell Refraction** | Models the glass bezel as $f(x) = (1 - (1 - x)^4)^{1/4}$ and ray-traces BK7 crown glass ($n_d = 1.5168$) weighted by $(1 - \text{Fresnel})$ with padded capture bounds (`u_PaddingPx`) so rim refraction never clips. |
 | **BK7 Cauchy Edge Dispersion** | Applies Fraunhofer spectral ratios ($656\text{nm}$ Red, $588\text{nm}$ Green, $486\text{nm}$ Blue) strictly inside the curved bezel while keeping the interior razor-sharp. |
 | **Adaptive Luminance Compression** | Uses Control Center-calibrated tone compression ($0.58L + 34/255$) plus live backdrop sampling so white or dark typography remains legible over bright apps or dark wallpapers. |
@@ -89,12 +89,12 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 1. Open Flow Launcher (`Alt+Space`).
 2. Run:
    ```text
-   pm install https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest/download/Flow.Launcher.Plugin.LiquidGlassPro.zip
+   pm install <URL of the ZIP asset from the selected release>
    ```
 3. Restart Flow Launcher when prompted.
 
 ### Option 2: Manual Install
-1. Download `Flow.Launcher.Plugin.LiquidGlassPro.zip` from [Releases](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases).
+1. Download `Flow.Launcher.Plugin.LiquidGlassPro.zip` from [Releases](https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro/releases).
 2. Extract it into `%APPDATA%\FlowLauncher\Plugins\Liquid Glass Pro\`.
 3. Restart Flow Launcher.
 
@@ -108,58 +108,47 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 
 ---
 
-## Rendering diagnostics and Windows compatibility
+## Rendering and Windows compatibility
 
-Run `lg diagnostics` to open a copyable report of the active backend, capture exclusion result and Win32 error, GPU adapter, monitor/DPI, front buffer, image source, preset and measured GPU output update rate. The diagnostics window follows the selected light/dark glass mode and respects system high contrast. Run `lg retry` to reset the renderer. The native fallback is a best-effort material request, not proof of optical refraction.
+The plugin selects a capture path based on the capabilities of the launcher window and display:
 
-Windows 10 2004+ supports WDA_EXCLUDEFROMCAPTURE, but layered WPF windows can reject it. In that case the plugin briefly displays two tiny colored test markers and verifies that GDI SRCCOPY omits them while CAPTUREBLT includes them. Only a successful probe permits GDI-only optical rendering on that display (no DXGI). Layered windows use a rounded translucent WPF tint when optical capture is unavailable; native accent is disabled for them because it can draw a rectangular material outside the glass. Non-layered Windows 10 windows can request legacy Acrylic/Blur. Windows 11 build 22621+ can request the documented system backdrop on non-layered windows. Legacy accent policy is not a supported public contract; its visual success depends on OS and drivers. No capture is attempted without an exclusion path.
+| Backend | Behavior |
+| --- | --- |
+| Desktop Duplication with display affinity | Uses the supported Windows exclusion path when the launcher accepts it. |
+| Experimental DXGI exclusion | Uses `WCA_EXCLUDED_FROM_DDA` after the launcher passes a two-phase marker probe. Successful checks are cached for the current attachment and display topology. Adjacent verified outputs on the same renderer adapter can be composed directly on the GPU. |
+| Windows Graphics Capture | Composes up to four opaque background windows; GPU-direct where possible, CPU transfer otherwise. Windows 10 may show the system capture indicator. |
+| GDI and static snapshot | Verified layered GDI capture or a clean pre-show image, when available. |
+| Safe tint | Rounded translucent fallback when no trustworthy optical source is available. |
 
-## Multiple displays and performance
+Experimental DXGI is enabled by default and can be toggled with `lg dda`. The two-phase probe checks marker disappearance, not visual correctness of the entire background: black samples can pass because they may be genuine background. If the result is black, recursive, or otherwise incorrect, disable it. The compatibility attribute affects the launcher's own Desktop Duplication visibility while active; no global capture settings are changed. Unsupported outputs, rotated displays, gaps in the virtual desktop and driver failures can require WGC. Windows 10 layered windows may reject ordinary display affinity. Native Acrylic is disabled for layered windows to avoid rectangular spill.
 
-The GPU renderer rebinds when the launcher moves to another monitor or Windows reports a display change. Capture uses physical desktop coordinates, including negative monitor origins. A region crossing multiple outputs, a rotated display, or an unsupported duplication adapter uses desktop-region BitBlt with GPU upload. If the GPU path is unavailable, the WPF fallback caps CPU capture at 15 FPS and reuses the blurred image for unchanged pixels. DisplayLink and mixed-DPI configurations should be verified on actual hardware.
+## Performance and multiple displays
+
+- The default D3D11/D3D9 snapshot device is retained across monitor movement and hidden launcher periods; capture sessions stop while hidden. Device failures and display topology changes invalidate resources. Shader bytecode is cached within the plugin session.
+- Verified DXGI outputs retain desktop textures for movement over stationary content. Dirty and move rectangles update cached textures when reliable; the composition copies only the required region (with padding where available). A dedicated serial capture worker avoids per-frame thread-pool scheduling. Native calls can still stall in a driver.
+- Optical rendering and background capture have independent frame pacing. WPF presentation retains the last valid frame during short contention. Large blur radii use half-resolution intermediate textures; refraction and output retain full resolution.
+- The configured FPS is a target, not a hardware guarantee. DisplayLink, mixed DPI, different adapters and protected windows require real-machine validation. Uncovered WGC regions use an opening snapshot or neutral tint; diagnostics report partial coverage.
+
+## Diagnostics
+
+Use `lg diagnostics` to copy or save the active backend, GPU adapter, monitor/DPI, marker verification and cached outputs, retry state, capture and presentation rates, CPU submission time, and sampled GPU pass time. GPU timestamp queries are nonblocking; unavailable measurements are reported as such. Use `lg retry` to reset the renderer and probe cache, or `lg live` to toggle background refresh.
+
+The startup and rendering journal is enabled by default. Local rotating files under `%LOCALAPPDATA%\\FlowLauncher\\LiquidGlassPro\\Diagnostics` retain five sessions (about 3 MiB each). The report includes the first 100 and latest 1,400 current events and an excerpt of the previous session. No screenshots, search queries or window titles are logged; only two marker sample colors are recorded. Disk errors do not disable rendering.
 
 ## Building from Source
 
-Requires the [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows:
+Requires the [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows:
 
 ```powershell
-git clone https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro.git
+git clone https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro.git
 cd Flow.Launcher.Plugin.LiquidGlassPro
+dotnet run --project tests/RenderingPolicy.Tests -c Release
+dotnet run --project tests/WpfRegression.Tests -c Release
 dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publish
 ```
 
-*(Note: `D3DCompiler_47.dll` ships natively with Windows 10/11 — no external `fxc.exe` or Windows SDK installation required.)*
-
----
+See [hardware validation](docs/rendering-validation.md) for GPU and monitor checks.
 
 ## License
 
-Released under the [MIT License](LICENSE).
-
-When desktop exclusion fails, Windows Graphics Capture composes up to four opaque background windows in front-to-back Z-order. Each source contributes only its visible, non-overlapping rectangles under the launcher. The worker samples at up to 60 Hz (capped by the configured optical FPS), composes cropped GPU textures on the renderer's D3D11 device when supported, skips unchanged uploads and backs off on repeated errors. Uncovered or unsupported areas use the pre-show desktop snapshot if available or neutral pixels; diagnostics report partial coverage. Layered or protected windows and the desktop itself may not be reproduced accurately. The visible launcher is never cloaked for capture. Windows may display its capture border; disabling it is not supported on Windows 10 build 19045. Eco disables periodic capture; `lg live` toggles it. All sessions stop when the launcher closes. Actual capture and optical FPS depend on hardware.
-
-WGC frame pools are resized in place using actual ContentSize. Surface pixels outside the valid content are never used. During a transient capture failure, a valid pre-show snapshot can be used as a static optical backup for the current opening.
-
-If native surface interop fails on a capture source, the worker can use the previous SoftwareBitmap readback path for that source. Diagnostics show GPU versus software crop counts; the fallback may have higher latency.
-
-The GPU-direct path uses a shared D3D11 device with multithread protection and copies the composited backdrop directly to the optical shader. No per-frame CPU pixel readback/upload is required for supported WGC sources. If direct interop fails, the independent-device CPU transfer path remains available. Recently intersected capture sessions are retained briefly (750 ms, up to two inactive sources) to smooth transitions. The last completed image may be held briefly while a new source warms up; stale content is bounded and reported in diagnostics. Background target FPS is not a hardware performance guarantee.
-
-Composition textures are pooled and returned only after the renderer has submitted its copy or a result has been discarded. The WPF presentation step uses a non-blocking lock and retains the previous frame when the compositor is busy. Diagnostics include the last capture worker duration and presentation deferrals. GPU-direct capture can fall back to CPU transfer while retaining GPU optical rendering.
-
-WPF presentation now balances every completed D3DImage.TryLock call, including timeouts. A 3 ms wait increases to 8 ms after repeated contention; no unbounded wait is introduced in the per-frame path. Capture polling no longer invokes a second optical presentation loop, and resize detaches the old back buffer only under the acquired presentation lease. Diagnostics expose consecutive deferrals and lock duration.
-
-The optical frame scheduler uses WPF composition timestamps and suppresses duplicate callbacks. Capture polling is independent and can request new frames without presenting twice per compositor tick.
-
-### Experimental borderless DXGI capture
-
-On Windows 10 build 16299 and later, `lg dda` toggles an experimental compatibility path (enabled by default in the test build). When ordinary display affinity is unavailable, the plugin verifies the actual visible launcher with a two-phase DXGI marker probe before using WCA_EXCLUDED_FROM_DDA. It rejects missing positive controls and retained markers. Black and near-black samples are accepted for an experimental visual trial because they may be genuine background pixels; the probe does not establish that the desktop behind the launcher is correctly reconstructed. A passed marker test selects a GPU-only Desktop Duplication snapshot on an unrotated output of the renderer's adapter; the full desktop is retained in GPU memory for movement over static backgrounds. WGC remains the automatic fallback, including indirect DisplayLink outputs which may not expose a compatible DXGI output. The experimental attribute is cleared when capture stops or the plugin detaches. The probe briefly draws two small colored markers in the launcher. If the result is black, recursive, or otherwise incorrect, use `lg dda` to return to WGC; the diagnostics distinguish a passed marker check from confirmed visual correctness. `lg retry` repeats the test; diagnostics show the result and active backend. This is not a guarantee of borderless capture on every driver, and the OS attribute is a compatibility API.
-
-The experimental test temporarily changes only the launcher's own DDA exclusion attribute, which also affects other Desktop Duplication consumers while it is active. It does not modify global Windows capture settings or suppress the WGC system indicator. The initial prototype retains one full-output GPU texture; only the required region feeds the optical shader. No measured improvement on specific hardware is claimed until tested.
-
-The DXGI probe uses a dedicated D3D11 device on the renderer's adapter and samples up to 12 desktop frames per phase within a 1.2-second acquisition budget (excluding driver call latency). Pointer-only updates do not count. The diagnostic reports how many actual desktop frames were sampled. This avoids rejecting a single initial black frame and avoids staging-map synchronization on the renderer's context.
-
-### Extended rendering journal
-
-Diagnostics are enabled by default from plugin initialization. `lg diagnostics` includes the startup and latest technical events from the current session, plus startup/recent events from the previous session. Copy or save the entire report after reproducing a monitor transition. Logs are written locally by a bounded background writer under `%LOCALAPPDATA%\\FlowLauncher\\LiquidGlassPro\\Diagnostics`; five recent sessions are retained, with a preserved startup segment and two rotating recent segments (about 3 MiB per session). The report keeps the first 100 and latest 1,400 current-session events, with omissions explicitly marked. No screenshots, captured desktop pixels (apart from the two diagnostic marker samples), search queries or window titles are logged. Disk errors do not disable rendering. Per-second performance summaries include capture worker average/max duration, slow results, busy age, and presentation statistics. No capture policy is changed by the journal.
-
-DXGI probing now waits for 400 ms of stable physical window bounds. A probe interrupted by motion or visibility changes does not consume the failure budget; inconclusive results retry with bounded backoff (up to three failures), while a rejected attribute or repeated genuine failures retain WGC until explicit retry or display change. Probe workers are serialized and canceled when obsolete. Monitor switches cancel stale capture epochs; WGC checks cancellation between source windows. Native driver calls already in progress may still take time to return. A window spanning outputs still uses the compatibility path.
+Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).

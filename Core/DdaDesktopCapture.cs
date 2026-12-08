@@ -23,6 +23,8 @@ internal sealed class DdaDesktopCapture
         internal readonly IDXGIOutputDuplication Duplication;
         internal ID3D11Texture2D? Texture;
         internal long Revision;
+        internal RawRect[] Dirty = new RawRect[64];
+        internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
         internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
         { Bounds = bounds; Duplication = duplication; }
         public void Dispose() { Texture?.Dispose(); Duplication.Dispose(); }
@@ -72,7 +74,40 @@ internal sealed class DdaDesktopCapture
         Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
     };
 
-    private bool UpdateOutput(OutputState output, out uint accumulated)
+    private unsafe bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, uint metadataBytes, PixelRegion interest, out bool relevant)
+    {
+        relevant = false;
+        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return false;
+        int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
+        int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
+        if (output.Moves.Length < maxMoves) output.Moves = new OutduplMoveRect[maxMoves];
+        if (output.Dirty.Length < maxDirty) output.Dirty = new RawRect[maxDirty];
+        if (!output.Duplication.GetFrameMoveRects((uint)(output.Moves.Length * sizeof(OutduplMoveRect)), output.Moves, out uint moveBytes).Success ||
+            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return false;
+        int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
+        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty > 32 || moves + dirty == 0) return false;
+        var local = new PixelRegion(0, 0, output.Bounds.Right - output.Bounds.Left, output.Bounds.Bottom - output.Bounds.Top);
+        var changed = new List<PixelRegion>(moves + dirty);
+        for (int i = 0; i < moves + dirty; i++)
+        {
+            var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i - moves];
+            var part = new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            if (!local.Contains(part)) return false;
+            changed.Add(part);
+        }
+        // Copy final desktop pixels at move destinations and dirty rectangles.
+        // This avoids overlapping self-copies and preserves pixels outside the crop.
+        foreach (var part in changed)
+        {
+            _context!.CopySubresourceRegion(output.Texture!, 0, (uint)part.Left, (uint)part.Top, 0, frame, 0,
+                new Box(part.Left, part.Top, 0, part.Right, part.Bottom, 1));
+            relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
+                part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
+        }
+        return true;
+    }
+
+    private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated)
     {
         accumulated = 0;
         var res = output.Duplication.AcquireNextFrame(0, out var info, out var resource);
@@ -87,10 +122,15 @@ internal sealed class DdaDesktopCapture
             if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
                 frame.Description.Format != Format.B8G8R8A8_UNorm)
                 throw new InvalidOperationException("Unexpected DXGI output texture geometry or format.");
-            output.Texture ??= _device!.CreateTexture2D(TextureDescription(width, height));
-            // Retain full output contents for movement over a stationary desktop.
-            _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
-            output.Revision++;
+            bool relevant = true;
+            bool partial = output.Texture != null && CopyChangedRects(output, frame, info.TotalMetadataBufferSize, interest, out relevant);
+            if (!partial)
+            {
+                output.Texture ??= _device!.CreateTexture2D(TextureDescription(width, height));
+                _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
+                relevant = true;
+            }
+            if (relevant) output.Revision++;
             accumulated = info.AccumulatedFrames;
             return true;
         }
@@ -131,7 +171,7 @@ internal sealed class DdaDesktopCapture
                     output = new OutputState(region, duplicate); _outputs.Add(region, output);
                     _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
                 }
-                ready &= UpdateOutput(output, out uint frames);
+                ready &= UpdateOutput(output, bounds, out uint frames);
                 accumulated += frames;
             }
             if (!ready) return null;

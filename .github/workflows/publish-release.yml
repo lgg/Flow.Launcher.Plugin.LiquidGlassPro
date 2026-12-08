@@ -22,6 +22,12 @@ jobs:
         with:
           dotnet-version: '9.0.x'
 
+      - name: Rendering policy tests
+        run: dotnet run --project tests/RenderingPolicy.Tests -c Release
+
+      - name: WPF regression tests
+        run: dotnet run --project tests/WpfRegression.Tests -c Release
+
       - name: Restore dependencies
         run: dotnet restore Flow.Launcher.Plugin.LiquidGlassPro.csproj
 
