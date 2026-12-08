@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Threading;
 using Vortice.Direct3D;
 using Vortice;
 using Vortice.Direct3D11;
@@ -172,13 +173,15 @@ internal sealed class DdaDesktopCapture
     // The diagnostic uses a separate device on the same adapter. Its staging
     // readback never maps the renderer's immediate context.
     internal static (uint A, uint B, int Samples, bool Matched) ReadMarkerPair(
-        ID3D11Device renderer, int ax, int ay, int bx, int by, uint expectedA, uint expectedB, bool exclusionPhase)
+        ID3D11Device renderer, int ax, int ay, int bx, int by, uint expectedA, uint expectedB, bool exclusionPhase, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var dxgi = renderer.QueryInterface<IDXGIDevice>();
         using var adapter = dxgi.GetAdapter();
         D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
             new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out var native).CheckError();
         using var device = native!;
+        cancellationToken.ThrowIfCancellationRequested();
         var required = new PixelRegion(Math.Min(ax, bx), Math.Min(ay, by), Math.Max(ax, bx) + 1, Math.Max(ay, by) + 1);
         using var duplication = OpenOutput(device, required, out var bounds);
         using var context = device.ImmediateContext;
@@ -193,11 +196,13 @@ internal sealed class DdaDesktopCapture
         uint a = 0, b = 0;
         while (samples < RenderingPolicy.DdaProbeMaxFrames && clock.ElapsedMilliseconds < RenderingPolicy.DdaProbeTimeoutMs)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var res = duplication.AcquireNextFrame(80, out var info, out var resource);
             if (res == Vortice.DXGI.ResultCode.WaitTimeout) { resource?.Dispose(); continue; }
             if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI probe acquire failed: {res}"); }
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (resource == null) throw new InvalidOperationException("DXGI probe returned no desktop resource.");
                 if (info.LastPresentTime == 0) continue; // pointer-only update
                 using var frame = resource.QueryInterface<ID3D11Texture2D>();
@@ -217,6 +222,7 @@ internal sealed class DdaDesktopCapture
                     a = Read(0); b = Read(4);
                 }
                 finally { context.Unmap(staging, 0); }
+                cancellationToken.ThrowIfCancellationRequested();
                 samples++;
                 if (RenderingPolicy.DdaProbeSampleMatches(a, b, expectedA, expectedB, exclusionPhase))
                     return (a, b, samples, true);

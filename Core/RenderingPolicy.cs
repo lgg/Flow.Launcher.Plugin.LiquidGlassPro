@@ -37,6 +37,50 @@ internal sealed class CompositionFramePacer
     }
 }
 
+internal enum DdaProbeOutcome { Passed, Interrupted, Inconclusive, Rejected }
+
+// UI-thread retry policy: movement is not a hardware failure. Debounce the
+// physical bounds and bound retries of genuine inconclusive probe results.
+internal sealed class DdaProbeRetry
+{
+    internal const double SettleMs = 400;
+    internal const int MaximumFailures = 3;
+    private double _stableAt = double.PositiveInfinity, _retryAt;
+    internal int Failures { get; private set; }
+    internal bool Exhausted { get; private set; }
+
+    internal void Reset(double now)
+    {
+        Failures = 0; Exhausted = false; _retryAt = now;
+        GeometryChanged(now);
+    }
+
+    internal void GeometryChanged(double now) => _stableAt = now + SettleMs;
+    internal double WaitMs(double now) => Math.Max(0, Math.Max(_stableAt, _retryAt) - now);
+    internal bool Ready(double now) => !Exhausted && WaitMs(now) == 0;
+
+    internal void Complete(DdaProbeOutcome outcome, double now)
+    {
+        switch (outcome)
+        {
+            case DdaProbeOutcome.Passed:
+                Failures = 0; Exhausted = false; _retryAt = now;
+                break;
+            case DdaProbeOutcome.Interrupted:
+                GeometryChanged(now);
+                break;
+            case DdaProbeOutcome.Inconclusive:
+                Failures++;
+                Exhausted = Failures >= MaximumFailures;
+                _retryAt = now + 750 * (1 << Math.Min(Failures - 1, 2));
+                break;
+            case DdaProbeOutcome.Rejected:
+                Exhausted = true;
+                break;
+        }
+    }
+}
+
 internal static class RenderingPolicy
 {
     internal static bool CanCapture(bool affinityAccepted, bool layeredGdiVerified, bool insideVerifiedMonitor) =>

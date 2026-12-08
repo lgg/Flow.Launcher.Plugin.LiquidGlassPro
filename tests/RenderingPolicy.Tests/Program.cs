@@ -130,6 +130,27 @@ Check(!RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, false), "
 Check(RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0x65DB27, 0xB135F1, 0x65DB27, false), "Later desktop frame may pass positive control");
 Check(RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, true), "Black exclusion samples allowed for visual trial");
 Check(!RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0, 0xB135F1, 0x65DB27, true), "Retained control marker blocks trial");
+var retry = new DdaProbeRetry();
+retry.Reset(0);
+Check(!retry.Ready(399) && retry.Ready(400), "DXGI waits for stable geometry");
+retry.GeometryChanged(450);
+Check(!retry.Ready(849) && retry.Ready(850), "Movement restarts stabilization");
+for (int i = 0; i < 10; i++) retry.Complete(DdaProbeOutcome.Interrupted, 1000 + i * 100);
+Check(retry.Failures == 0 && !retry.Exhausted && retry.Ready(2300), "Repeated movement cancellations never exhaust DXGI");
+retry.Complete(DdaProbeOutcome.Inconclusive, 2400);
+Check(retry.Failures == 1 && !retry.Ready(3149) && retry.Ready(3150), "Inconclusive probe retries with cooldown");
+retry.Complete(DdaProbeOutcome.Inconclusive, 3150);
+Check(retry.Failures == 2 && !retry.Ready(4649) && retry.Ready(4650), "Repeated inconclusive results back off");
+retry.Complete(DdaProbeOutcome.Inconclusive, 4650);
+Check(retry.Exhausted && !retry.Ready(100000), "Persistent probe failure is bounded");
+retry.Reset(5000);
+Check(!retry.Exhausted && retry.Failures == 0 && retry.Ready(5400), "Monitor change resets retry budget");
+retry.Complete(DdaProbeOutcome.Rejected, 5500);
+Check(retry.Exhausted && !retry.Ready(100000), "Explicit attribute rejection does not spin");
+retry.Reset(6000);
+retry.Complete(DdaProbeOutcome.Inconclusive, 6400);
+retry.Complete(DdaProbeOutcome.Passed, 7200);
+Check(retry.Failures == 0 && !retry.Exhausted, "Successful probe clears transient failure count");
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {
