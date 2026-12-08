@@ -61,6 +61,7 @@ internal sealed class DdaDesktopCapture
         out string detail, out bool failed)
     {
         failed = false;
+        DesktopSnapshot? newSnapshot = null;
         detail = "DXGI frame pending.";
         try
         {
@@ -96,21 +97,22 @@ internal sealed class DdaDesktopCapture
                     _revision++;
                     _hasFrame = true;
                     detail = $"DXGI verified GPU-direct; {width}x{height}; accumulated frames {info.AccumulatedFrames}.";
-                    var snapshot = new DesktopSnapshot(_bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
+                    newSnapshot = new DesktopSnapshot(_bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                         gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
                     published = true;
-                    return snapshot;
+                    return newSnapshot;
                 }
                 finally { if (!published) Recycle(texture, generation); }
             }
             finally
             {
                 resource?.Dispose();
-                _duplication.ReleaseFrame();
+                _duplication.ReleaseFrame().CheckError();
             }
         }
         catch (Exception ex)
         {
+            newSnapshot?.ReleaseGpu();
             failed = true;
             detail = $"DXGI capture unavailable: {ex.Message} (0x{ex.HResult:X8}).";
             Close();
@@ -147,6 +149,7 @@ internal sealed class DdaDesktopCapture
 
     internal void Close()
     {
+        if (_duplication == null && _context == null && _device == null) return;
         lock (_poolGate)
         {
             _poolGeneration++;
@@ -193,6 +196,6 @@ internal sealed class DdaDesktopCapture
             }
             finally { context.Unmap(staging, 0); }
         }
-        finally { resource?.Dispose(); duplication.ReleaseFrame(); }
+        finally { resource?.Dispose(); duplication.ReleaseFrame().CheckError(); }
     }
 }

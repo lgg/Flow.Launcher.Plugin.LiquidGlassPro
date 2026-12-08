@@ -787,7 +787,9 @@ internal sealed class GlassController : IDisposable
             _captureGeneration++;
             _backgroundCapture.Stop();
             ReplaceSnapshot(null);
-            _allowDirectCapture = false;
+            // A failed experimental DDA transfer must not disable the already
+            // working WGC GPU-direct path.
+            _allowDirectCapture = snapshot.IsDda;
             RequestSnapshotRefresh("GPU compatibility capture", 0);
             if (!SystemParameters.HighContrast && RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor,
                 _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _lastOpticalMs)) return;
@@ -1193,7 +1195,7 @@ internal sealed class GlassController : IDisposable
             $"Renderer: {_activeBackend}",
             $"Detail: {_backendDetail}",
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
-            $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; verified {_ddaVerified}; {_ddaDetail}",
+            $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; verified {_ddaVerified}; active {_displayedSnapshot?.IsDda == true}; {_ddaDetail}",
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot is { IsLive: false }}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
