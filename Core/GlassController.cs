@@ -77,7 +77,7 @@ internal sealed class GlassController : IDisposable
     }
 
     public bool IsAttached => _attached;
-    private bool CanCapture => _excludeFromCaptureOk || (_gdiExclusionVerified && _insideVerifiedMonitor);
+    private bool CanCapture => RenderingPolicy.CanCapture(_excludeFromCaptureOk, _gdiExclusionVerified, _insideVerifiedMonitor);
 
     public void UpdateSettings(PluginSettings settings)
     {
@@ -225,7 +225,7 @@ internal sealed class GlassController : IDisposable
 
             if (isVisible)
             {
-                if (!_attached)
+                if (!_attached || _window?.Content != _rootBorder || _rootBorder?.Child != _hostGrid)
                     Attach();
 
                 RefreshCaptureAffinity();
@@ -263,7 +263,7 @@ internal sealed class GlassController : IDisposable
         if (_disposed || !_settings.Enabled) return;
         RunOnUi(() =>
         {
-            if (!_attached)
+            if (!_attached || _window?.Content != _rootBorder || _rootBorder?.Child != _hostGrid)
                 Attach();
             ApplyVisualProperties();
             _forceNextRender = true;
@@ -294,7 +294,7 @@ internal sealed class GlassController : IDisposable
             {
                 Win32Interop.SetWindowDisplayAffinity(_hwnd, Win32Interop.WDA_NONE);
             }
-            _window.Background = _originalWindowBackground;
+            if (_rootBorder != null) _window.Background = _originalWindowBackground;
         }
 
         if (_rootBorder != null)
@@ -367,7 +367,7 @@ internal sealed class GlassController : IDisposable
 
     private void OnFrontBufferChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
-        if (_gpuRenderer.ImageSource.IsFrontBufferAvailable) _forceNextRender = true;
+        _forceNextRender = true;
     }
 
     private void HookDisplayMessages()
@@ -484,7 +484,6 @@ internal sealed class GlassController : IDisposable
             return;
         }
 
-        _nativeFallback.Clear();
         ReassertTransparentSurface();
         if (_usingGpuPath)
         {
@@ -504,6 +503,7 @@ internal sealed class GlassController : IDisposable
 
             if (gpuOk && _gpuRenderer.ImageSource.IsFrontBufferAvailable)
             {
+                _nativeFallback.Clear();
                 _glassImage.Opacity = 1;
                 SetBackend("Direct3D 11 Liquid Glass", _gpuRenderer.CaptureBackend);
                 RecordGpuFrame();
@@ -525,10 +525,15 @@ internal sealed class GlassController : IDisposable
         }
 
         // Limit the expensive CPU blur independently of GPU animation settings.
-        if (_settings.RefreshFps != 0 && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15 && _glassImage.Source == _fallbackCapture.Bitmap) return;
+        if (_settings.RefreshFps != 0 && _lastRenderMs - _lastCpuRenderMs < 1000.0 / 15 && _glassImage.Source == _fallbackCapture.Bitmap)
+        {
+            if (_fallbackEffect == null) _rootBorder.Background = new SolidColorBrush(GetTint());
+            return;
+        }
         _lastCpuRenderMs = _lastRenderMs;
         if (_fallbackCapture.CaptureBehindWindow(_rootBorder, _settings.BlurRadius) && _fallbackCapture.Bitmap != null)
         {
+            _nativeFallback.Clear();
             EnsureFallbackEffect();
             _glassImage.Opacity = _fallbackEffect != null ? 1 : 0.65;
             if (_fallbackEffect == null) _rootBorder.Background = new SolidColorBrush(GetTint());
@@ -552,7 +557,7 @@ internal sealed class GlassController : IDisposable
     {
         if (_glassImage != null) { _glassImage.Source = null; _glassImage.Effect = null; _glassImage.Opacity = 1; }
         if (_rootBorder == null) return;
-        var tint = GetTint();
+        var tint = SystemParameters.HighContrast ? SystemColors.WindowColor : GetTint();
         byte alpha = (byte)Math.Round(Math.Clamp(_settings.TintOpacity, 0.35, 0.85) * 255);
         _nativeFallback.Apply(_hwnd, tint, alpha);
         if (_window != null) _window.Background = Brushes.Transparent;
@@ -567,9 +572,10 @@ internal sealed class GlassController : IDisposable
 
     private void RefreshCaptureAffinity()
     {
+        bool previouslyExcluded = _excludeFromCaptureOk;
         _excludeFromCaptureOk = false;
         if (_hwnd == IntPtr.Zero) { _affinityDetail = "No HWND yet."; return; }
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+        if (!RenderingPolicy.SupportsCaptureExclusion(Environment.OSVersion.Version.Build))
         {
             _affinityDetail = "WDA_EXCLUDEFROMCAPTURE requires Windows 10 build 19041 or newer.";
             return;
@@ -588,7 +594,8 @@ internal sealed class GlassController : IDisposable
             else _affinityDetail = "WDA_EXCLUDEFROMCAPTURE accepted.";
         }
         else _affinityDetail = $"SetWindowDisplayAffinity failed: Win32 {error} (0x{error:X8}).";
-        if (_excludeFromCaptureOk) CancelProbe(resetAttempt: false);
+        if (_excludeFromCaptureOk) InvalidateProbe();
+        else if (previouslyExcluded) InvalidateProbe();
     }
 
     private void TryStartProbe(IntPtr monitor)
@@ -705,7 +712,7 @@ internal sealed class GlassController : IDisposable
             $"Monitor: {monitor}; DPI: {_dpiScale * 96:F0} ({_dpiScale * 100:F0}%)",
             $"Window pixels: {_screenX},{_screenY} {_pixelWidth}x{_pixelHeight}",
             $"Image: {_glassImage?.Source?.GetType().Name ?? "None"}; layout: {_glassImage?.ActualWidth:F1}x{_glassImage?.ActualHeight:F1}; opacity: {_glassImage?.Opacity}",
-            $"Root background: {_rootBorder?.Background}; content: {_originalChild?.GetType().Name}",
+            $"Root background: {_rootBorder?.Background}; content: {_originalChild?.GetType().Name}; content background: {(_originalChild as Panel)?.Background ?? (_originalChild as Control)?.Background}",
             $"Preset: {_settings.Preset}; mode: {_settings.StyleMode}; configured FPS: {_settings.RefreshFps}",
             $"GPU output updates/s (last completed sample): {_presentedFps:F1}; total: {_gpuRenderer.PresentedFrames}",
             $"Last image update (UTC): {_lastFrameUtc?.ToString("O") ?? "None"}",

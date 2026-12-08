@@ -59,14 +59,7 @@ internal sealed class LayeredCaptureProbe : IDisposable
         int x = (int)Math.Round(p.X), y = (int)Math.Round(p.Y);
         return Win32Interop.TryReadDesktopPixel(x, y, true, out uint full) &&
             Win32Interop.TryReadDesktopPixel(x, y, false, out uint plain) &&
-            Matches(full, expected) && !Matches(plain, expected);
-    }
-
-    private static bool Matches(uint color, uint expected)
-    {
-        for (int shift = 0; shift < 24; shift += 8)
-            if (Math.Abs((int)((color >> shift) & 255) - (int)((expected >> shift) & 255)) > 8) return false;
-        return true;
+            RenderingPolicy.ProbeMarkerMatches(full, plain, expected);
     }
 
     public void Dispose()

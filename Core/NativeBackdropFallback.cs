@@ -28,7 +28,7 @@ internal sealed class NativeBackdropFallback
         Detail = "Native material unavailable or not requested.";
         if (hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
 
-        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22621) && !Win32Interop.IsLayered(hwnd))
+        if (RenderingPolicy.SupportsSystemBackdrop(Environment.OSVersion.Version.Build, Win32Interop.IsLayered(hwnd)))
         {
             if (Win32Interop.DwmGetWindowAttribute(hwnd, Win32Interop.DWMWA_SYSTEMBACKDROP_TYPE, out int previous, sizeof(int)) == 0)
                 _previousDwm = previous;
@@ -49,7 +49,7 @@ internal sealed class NativeBackdropFallback
 
         // Windows 10 compatibility (and layered Windows 11 windows): best-effort
         // accent policy, not the Windows 11-only DWMWA_SYSTEMBACKDROP_TYPE.
-        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134) && Win32Interop.TrySetAccent(hwnd, 4, abgr))
+        if (RenderingPolicy.SupportsLegacyAcrylic(Environment.OSVersion.Version.Build) && Win32Interop.TrySetAccent(hwnd, 4, abgr))
         {
             _ownedMode = 2;
             Mode = "Legacy Acrylic requested";

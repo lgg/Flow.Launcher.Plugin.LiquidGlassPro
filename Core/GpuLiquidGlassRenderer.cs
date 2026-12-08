@@ -348,8 +348,17 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int virtualLeft = Win32Interop.GetSystemMetrics(76), virtualTop = Win32Interop.GetSystemMetrics(77);
         int virtualRight = virtualLeft + Win32Interop.GetSystemMetrics(78);
         int virtualBottom = virtualTop + Win32Interop.GetSystemMetrics(79);
-        var capture = RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad,
-            new PixelRegion(virtualLeft, virtualTop, virtualRight, virtualBottom));
+        var desktop = new PixelRegion(virtualLeft, virtualTop, virtualRight, virtualBottom);
+        if (gdiOnly)
+        {
+            if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified)) return false;
+            var bounds = verified.Monitor;
+            var display = new PixelRegion(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+            if (!display.Contains(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH)))
+                return false;
+            desktop = display; // padding must not extend onto an unverified output
+        }
+        var capture = RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad, desktop);
         if (capture.IsEmpty) return false;
         int capLeft = capture.Left, capTop = capture.Top, capRight = capture.Right, capBottom = capture.Bottom;
         int capW = capRight - capLeft, capH = capBottom - capTop;
@@ -385,7 +394,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
         _lastCapLeft = capLeft; _lastCapTop = capTop;
         _lastCapW = capW; _lastCapH = capH;
-        if (!_hasCapture) { LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
+        if (!_hasCapture) { if (string.IsNullOrEmpty(LastFailure)) LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
 
         bool lumaChanged = TryReadLuminance() && settings.AdaptiveContrast;
         if (settings.AdaptiveContrast)
@@ -451,6 +460,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 try { _duplication.ReleaseFrame(); } catch { _dxgiSupported = false; _duplicationLost = true; }
                 if (!_dxgiSupported) { _duplication.Dispose(); _duplication = null; _duplicationLost = true; }
             }
+        }
+        if (res.Success && resource == null)
+        {
+            try { _duplication?.ReleaseFrame(); } catch { }
         }
         if (res != Vortice.DXGI.ResultCode.WaitTimeout)
         {
