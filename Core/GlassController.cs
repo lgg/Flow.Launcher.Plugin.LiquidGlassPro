@@ -1056,7 +1056,7 @@ internal sealed class GlassController : IDisposable
                     _backgroundCapture.Stop();
                     _consecutiveCaptureFailures = 0;
                     _captureFailureSinceMs = double.NaN;
-                    RequestSnapshotRefresh("verified DXGI exclusion", 0);
+                    RequestSnapshotRefresh("experimental DXGI marker exclusion", 0);
                 }
                 _api.LogInfo(nameof(GlassController), "DXGI exclusion: " + detail);
                 _forceNextRender = true;
@@ -1195,7 +1195,7 @@ internal sealed class GlassController : IDisposable
             $"Renderer: {_activeBackend}",
             $"Detail: {_backendDetail}",
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
-            $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; verified {_ddaVerified}; active {_displayedSnapshot?.IsDda == true}; {_ddaDetail}",
+            $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; marker exclusion passed {_ddaVerified}; active {_displayedSnapshot?.IsDda == true}; {_ddaDetail}",
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot is { IsLive: false }}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",

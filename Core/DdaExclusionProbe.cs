@@ -81,8 +81,11 @@ internal sealed class DdaExclusionProbe : IDisposable
             }
             bool verified = RenderingPolicy.DdaMarkerExcluded(_baseline.A, sample.A, ExpectedA) &&
                 RenderingPolicy.DdaMarkerExcluded(_baseline.B, sample.B, ExpectedB);
-            Finish(verified, $"DXGI baseline {_baseline.A:X6}/{_baseline.B:X6}; excluded {sample.A:X6}/{sample.B:X6}; " +
-                (verified ? "both markers absent; non-black background verified." : "exclusion not proven (markers retained or black)."));
+            bool darkSample = RenderingPolicy.MatchesColor(sample.A, 0, 3) || RenderingPolicy.MatchesColor(sample.B, 0, 3);
+            string outcome = !verified ? "exclusion not proven (marker retained)." :
+                darkSample ? "both markers absent; black/near-black sample accepted for visual trial; clean background unverified." :
+                "both markers absent; experimental capture enabled; clean background requires visual validation.";
+            Finish(verified, $"DXGI baseline {_baseline.A:X6}/{_baseline.B:X6}; excluded {sample.A:X6}/{sample.B:X6}; " + outcome);
         }
         catch (Exception ex) { if (!_disposed) Finish(false, $"DXGI probe failed: {ex.Message} (0x{ex.HResult:X8})."); }
     }
