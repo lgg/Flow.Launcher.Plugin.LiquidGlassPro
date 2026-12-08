@@ -67,3 +67,5 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 - Move the launcher continuously between one and two overlapping windows; do not reset the renderer on source count changes. Check for brief transition holds instead of WPF tint flashes. Verify no stale frame remains after close or a monitor change.
 - With 60 FPS configured, scroll a browser while the launcher is stationary. Compare background accepted/s, changed/s and optical FPS. `GPU-direct: True` should be reported when same-device interop works; test CPU transfer fallback too. Actual performance on UHD 620 and DisplayLink requires hardware verification.
+
+- During a WPF compositor lock or a source session warm-up, do not switch to the software renderer. Inspect presentation deferral count and capture worker time. If GPU-direct transfer is unavailable, the CPU-transfer capture path should still feed the GPU optical shader where possible.

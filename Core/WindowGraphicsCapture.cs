@@ -247,9 +247,20 @@ internal sealed class WindowGraphicsCapture
         var prepared = new List<(Source Source, CaptureTarget Target, PixelRegion Bounds, PixelRegion Crop, List<PixelRegion> Parts)>();
         var errors = new List<string>();
         bool warming = false;
+        Exception? sourceFailure = null;
         foreach (var entry in plan)
         {
-            Source? source = PrepareSource(entry.Target, entry.Crop, out var bounds, out var crop, out _, out var status);
+            Source? source;
+            PixelRegion bounds, crop;
+            string status;
+            try { source = PrepareSource(entry.Target, entry.Crop, out bounds, out crop, out _, out status); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                sourceFailure = ex;
+                errors.Add($"0x{entry.Target.Hwnd.ToInt64():X}: {ex.Message}");
+                RemoveSource(entry.Target.Hwnd);
+                continue;
+            }
             if (source == null)
             {
                 errors.Add(status);
@@ -259,6 +270,8 @@ internal sealed class WindowGraphicsCapture
             }
             prepared.Add((source, entry.Target, bounds, crop, entry.Parts));
         }
+        if (prepared.Count == 0 && sourceFailure != null && !warming)
+            throw new InvalidOperationException("GPU-direct WGC source creation failed.", sourceFailure);
         if (prepared.Count == 0 || (warming && previous != null))
         { detail = "WGC transition: waiting for source frame. " + string.Join("; ", errors); return null; }
 

@@ -77,6 +77,7 @@ internal sealed class GlassController : IDisposable
     private LiquidGlassEffect? _fallbackEffect;
     private PixelShader? _fallbackPixelShader;
     private bool _usingGpuPath = true;
+    private bool _allowDirectCapture = true;
     private IntPtr _lastMonitor;
     private HwndSource? _windowSource;
     private double _lastCpuRenderMs = double.NegativeInfinity;
@@ -341,6 +342,7 @@ internal sealed class GlassController : IDisposable
         _windowSource?.RemoveHook(OnDisplayMessage);
         _windowSource = null;
         _gpuRenderer.Reset();
+        _allowDirectCapture = true;
         _lastMonitor = IntPtr.Zero;
 
         if (_window != null)
@@ -426,6 +428,7 @@ internal sealed class GlassController : IDisposable
 
     private void OnFrontBufferChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
+        _gpuRenderer.InvalidatePresentation();
         _forceNextRender = true;
     }
 
@@ -462,6 +465,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             _gpuRenderer.Reset();
             _usingGpuPath = true;
+            _allowDirectCapture = true;
             ReplaceSnapshot(null); _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
@@ -614,6 +618,7 @@ internal sealed class GlassController : IDisposable
         {
             _captureGeneration++;
             if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
+            _allowDirectCapture = true;
             _lastMonitor = monitor;
             InvalidateProbe();
             _nativeFallback.Clear();
@@ -676,7 +681,7 @@ internal sealed class GlassController : IDisposable
         }
         _holdingTransition = false;
         if (!CanCapture && snapshot == null && !SystemParameters.HighContrast &&
-            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor, _glassImage.Source != null,
+            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor, _gpuRenderer.HasPresentedSurface && _glassImage.Source != null,
                 _lastRenderMs - _lastOpticalMs))
         {
             // WPF keeps presenting the last completed surface while the next
@@ -750,10 +755,10 @@ internal sealed class GlassController : IDisposable
             _captureGeneration++;
             _backgroundCapture.Stop();
             ReplaceSnapshot(null);
-            _usingGpuPath = false;
+            _allowDirectCapture = false;
             RequestSnapshotRefresh("GPU compatibility capture", 0);
             if (!SystemParameters.HighContrast && RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor,
-                _glassImage.Source != null, _lastRenderMs - _lastOpticalMs)) return;
+                _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _lastOpticalMs)) return;
             ApplySafeBackdrop("GPU-direct render unavailable; requesting CPU transfer. " + _gpuError);
             return;
         }
@@ -865,7 +870,7 @@ internal sealed class GlassController : IDisposable
         IntPtr hwnd = _hwnd;
         try
         {
-            var device = _usingGpuPath ? _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
+            var device = _usingGpuPath && _allowDirectCapture ? _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
                 (windowRegion.Top + windowRegion.Bottom) / 2) : null;
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
                 _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device);
@@ -1064,6 +1069,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
             _gpuRenderer.Reset();
+            _allowDirectCapture = true;
             _gpuError = "";
             _fallbackShaderAttempted = false;
             _fallbackShaderError = "";

@@ -86,6 +86,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private IntPtr _presentedSurface;
     private bool _windowCaptureProtection;
     internal bool RenderDeferred { get; private set; }
+    internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
+    internal void InvalidatePresentation() { _presentedSurface = IntPtr.Zero; _outputValid = false; }
     internal long PresentationDeferrals { get; private set; }
     private bool _lumaPending;
     private bool _lumaDirty;
@@ -461,7 +463,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (!opticalChanged) return true;
 
         var d3dImg = _d3dImage ??= new D3DImage();
-        if (!d3dImg.TryLock(new Duration(TimeSpan.Zero)))
+        if (!d3dImg.TryLock(new System.Windows.Duration(TimeSpan.Zero)))
         {
             RenderDeferred = true; PresentationDeferrals++;
             _blurValid &= !blurChanged; _outputValid = false;
