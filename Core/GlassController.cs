@@ -32,7 +32,8 @@ internal sealed class GlassController : IDisposable
     private readonly DdaProbeRetry _ddaRetry = new();
     private readonly HashSet<PixelRegion> _verifiedDdaOutputs = new();
 
-    private bool DdaCovers(PixelRegion region) => RenderingPolicy.CoversRegion(region, _verifiedDdaOutputs);
+    private PixelRegion[] _physicalOutputs = Array.Empty<PixelRegion>();
+    private bool DdaCovers(PixelRegion region) => RenderingPolicy.CoversDdaRegion(region, _verifiedDdaOutputs, _physicalOutputs, out _);
     private void ClearDdaCache(string reason)
     {
         if (_verifiedDdaOutputs.Count > 0) Trace("DDA", $"Clear verified output cache: {reason}");
@@ -191,6 +192,7 @@ internal sealed class GlassController : IDisposable
             _logicalVisible = _api.IsMainWindowVisible();
             _snapshotOpenPending = _logicalVisible;
             _hwnd = new WindowInteropHelper(win).Handle;
+            _physicalOutputs = Win32Interop.GetDisplayRegions();
             Trace("ATTACH", $"WPF visible={win.IsVisible}; logical={_logicalVisible}; layered={Win32Interop.IsLayered(_hwnd)}; transparency={win.AllowsTransparency}; renderTier={RenderCapability.Tier >> 16}");
 
             if (win.Content is not Border rootBorder)
@@ -520,6 +522,7 @@ internal sealed class GlassController : IDisposable
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
             ClearDdaCache("display topology/device changed");
+            _physicalOutputs = Win32Interop.GetDisplayRegions();
             InvalidateProbe("display topology/device changed");
             _nativeFallback.Clear();
             RefreshCaptureAffinity();
@@ -528,8 +531,14 @@ internal sealed class GlassController : IDisposable
         else if (msg == 0x02E0) // DPI changed
         {
             Trace("DISPLAY", $"WM_DPICHANGED wParam=0x{wParam.ToInt64():X}; oldScale={_dpiScale:F2}");
-            ClearDdaCache("DPI changed");
-            InvalidateProbe("DPI changed");
+            // DPI changes the WPF-to-physical transform, not the verified
+            // output topology. Cancel only an in-progress geometry probe.
+            _ddaProbe?.CancelForMovement();
+            _ddaRetry.GeometryChanged(_frameClock.Elapsed.TotalMilliseconds);
+            CancelProbe(resetAttempt: true);
+            _gdiExclusionVerified = false;
+            _geometryDirty = true;
+            Trace("DDA", $"DPI changed; retained {_verifiedDdaOutputs.Count} verified output(s).");
             RequestSnapshotRefresh("DPI change", RenderingPolicy.SnapshotMoveDebounceMs);
             _forceNextRender = true;
         }
@@ -994,7 +1003,7 @@ internal sealed class GlassController : IDisposable
             var device = _usingGpuPath && _allowDirectCapture ? _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
                 (windowRegion.Top + windowRegion.Bottom) / 2) : null;
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
-                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device, _ddaVerified, _ddaVerified ? _verifiedDdaOutputs.ToArray() : null);
+                _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device, _ddaVerified, _ddaVerified ? _verifiedDdaOutputs.ToArray() : null, _physicalOutputs);
             if (task == null) { _snapshotCaptureInProgress = false; return; }
             _ = CompleteSnapshotCaptureAsync(task, generation, hwnd, _window!.Dispatcher);
         }

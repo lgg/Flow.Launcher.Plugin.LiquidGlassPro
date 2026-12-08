@@ -171,6 +171,14 @@ using (var captureWorker = new CaptureWorker())
     catch (InvalidOperationException) { }
     Check(captureWorker.Submit(() => 42).GetAwaiter().GetResult() == 42, "Worker survives job exception");
 }
+var leftOutput = new PixelRegion(0, 0, 1920, 1080);
+var rightOutput = new PixelRegion(1923, 0, 3843, 1080);
+var acrossGap = new PixelRegion(1800, 100, 2500, 579);
+Check(RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, new[] { leftOutput, rightOutput }, out bool gapFilled) && gapFilled, "Three-pixel physical gap between verified outputs is safe to fill");
+Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput }, new[] { leftOutput, rightOutput }, out _), "Unverified display is never filled as a gap");
+Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, new[] { leftOutput, rightOutput, new PixelRegion(1920, 0, 1923, 1080) }, out _), "Physical third output cannot be masked as a gap");
+Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, out _), "Large gap cannot be synthesized");
+Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, Array.Empty<PixelRegion>(), out _), "Unknown topology cannot justify gap fill");
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {

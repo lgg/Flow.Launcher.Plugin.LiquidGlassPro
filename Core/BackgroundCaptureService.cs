@@ -27,7 +27,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
-        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice, bool useDda = false, PixelRegion[]? verifiedOutputs = null)
+        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice, bool useDda = false, PixelRegion[]? verifiedOutputs = null, PixelRegion[]? physicalOutputs = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -62,7 +62,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     {
                         _capture.Close();
                         if (renderDevice == null) return new BackgroundCaptureResult(null, false, "DXGI renderer device unavailable.", clock.Elapsed.TotalMilliseconds, true);
-                        snapshot = _dda.TryCapture(renderDevice, required, region, verifiedOutputs ?? Array.Empty<PixelRegion>(), previous, out detail, out bool failed);
+                        snapshot = _dda.TryCapture(renderDevice, required, region, verifiedOutputs ?? Array.Empty<PixelRegion>(), physicalOutputs ?? Array.Empty<PixelRegion>(), previous, out detail, out bool failed);
                         if (failed) return new BackgroundCaptureResult(null, false, detail, clock.Elapsed.TotalMilliseconds, true);
                     }
                     else

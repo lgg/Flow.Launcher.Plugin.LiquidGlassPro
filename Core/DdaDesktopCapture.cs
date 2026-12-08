@@ -23,6 +23,7 @@ internal sealed class DdaDesktopCapture
         internal readonly IDXGIOutputDuplication Duplication;
         internal ID3D11Texture2D? Texture;
         internal long Revision;
+        internal long LastUsedMs;
         internal RawRect[] Dirty = new RawRect[64];
         internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
         internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
@@ -33,7 +34,7 @@ internal sealed class DdaDesktopCapture
     private readonly Dictionary<PixelRegion, OutputState> _outputs = new();
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
-    private long _revision;
+    private long _revision, _outputRevision;
     private string _lastKey = "";
     private readonly object _poolGate = new();
     private readonly List<ID3D11Texture2D> _pool = new();
@@ -130,7 +131,7 @@ internal sealed class DdaDesktopCapture
                 _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
                 relevant = true;
             }
-            if (relevant) output.Revision++;
+            if (relevant) output.Revision = ++_outputRevision;
             accumulated = info.AccumulatedFrames;
             return true;
         }
@@ -138,7 +139,7 @@ internal sealed class DdaDesktopCapture
     }
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
-        PixelRegion[] verifiedOutputs, DesktopSnapshot? previous, out string detail, out bool failed)
+        PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed)
     {
         failed = false;
         detail = "DXGI frame pending.";
@@ -146,17 +147,25 @@ internal sealed class DdaDesktopCapture
         {
             EnsureDevice(device);
             var usable = verifiedOutputs.Distinct().Where(x => x.Intersects(wanted)).ToArray();
-            if (!RenderingPolicy.CoversRegion(required, usable))
+            if (!RenderingPolicy.CoversDdaRegion(required, usable, physicalOutputs, out bool gap))
                 throw new InvalidOperationException("Required desktop area is not covered by verified DXGI outputs.");
-            // Padding is optional; do not capture unverified pixels or virtual desktop gaps.
-            var bounds = RenderingPolicy.CoversRegion(wanted, usable) ? wanted : required;
+            // Padding may be dropped if it reaches an unverified output.
+            bool padded = RenderingPolicy.CoversDdaRegion(wanted, usable, physicalOutputs, out bool paddingGap);
+            var bounds = padded ? wanted : required;
+            gap = padded ? paddingGap : gap;
             var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
             if (selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
                 selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) > 16_000_000 ||
                 !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
                 throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
-            foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).ToArray())
+            long now = Environment.TickCount64;
+            long activePixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
+            int retained = selected.Length;
+            foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).OrderByDescending(x => _outputs[x].LastUsedMs).ToArray())
             {
+                long pixels = (long)(old.Right - old.Left) * (old.Bottom - old.Top);
+                if (now - _outputs[old].LastUsedMs <= 750 && retained < 4 && activePixels + pixels <= 16_000_000)
+                { retained++; activePixels += pixels; continue; }
                 _outputs[old].Dispose(); _outputs.Remove(old);
                 _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }
@@ -171,6 +180,7 @@ internal sealed class DdaDesktopCapture
                     output = new OutputState(region, duplicate); _outputs.Add(region, output);
                     _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
                 }
+                output.LastUsedMs = now;
                 ready &= UpdateOutput(output, bounds, out uint frames);
                 accumulated += frames;
             }
@@ -188,6 +198,11 @@ internal sealed class DdaDesktopCapture
             bool published = false;
             try
             {
+                if (gap)
+                {
+                    using var view = _device!.CreateRenderTargetView(texture);
+                    _context!.ClearRenderTargetView(view, new Color4(34f/255, 34f/255, 38f/255, 1f));
+                }
                 foreach (var region in selected)
                 {
                     var part = RenderingPolicy.Intersect(bounds, region);
@@ -196,7 +211,7 @@ internal sealed class DdaDesktopCapture
                         _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
                 }
                 _revision++; _lastKey = key;
-                detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}.";
+                detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                     gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
                 published = true;
@@ -225,7 +240,9 @@ internal sealed class DdaDesktopCapture
                 tex.Dispose();
             }
         }
-        return _device!.CreateTexture2D(TextureDescription(width, height));
+        var desc = TextureDescription(width, height);
+        desc.BindFlags |= BindFlags.RenderTarget;
+        return _device!.CreateTexture2D(desc);
     }
 
     private void Recycle(ID3D11Texture2D texture, long generation)

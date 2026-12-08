@@ -104,6 +104,38 @@ internal static class RenderingPolicy
         return false;
     }
 
+    internal const int MaximumMonitorGapPx = 4;
+
+    // Only fill small holes in the physical desktop, never pixels belonging
+    // to an unverified output. Require at least two verified displays.
+    internal static bool CoversDdaRegion(PixelRegion required, IEnumerable<PixelRegion> verified,
+        IReadOnlyList<PixelRegion> physical, out bool hasGap)
+    {
+        hasGap = false;
+        var outputs = verified.Where(x => x.Intersects(required)).Distinct().ToArray();
+        if (CoversRegion(required, outputs)) return true;
+        if (physical.Count == 0 || outputs.Length < 2 ||
+            physical.Any(x => x.Intersects(required) && !outputs.Contains(x))) return false;
+        var envelope = outputs.Aggregate(Union);
+        if (!envelope.Contains(required)) return false;
+        var remaining = new List<PixelRegion> { required };
+        foreach (var output in outputs)
+        {
+            remaining = remaining.SelectMany(piece => Subtract(piece, output)).ToList();
+            if (remaining.Count > 64) return false;
+        }
+        long area = 0;
+        foreach (var gap in remaining)
+        {
+            int w = gap.Right - gap.Left, h = gap.Bottom - gap.Top;
+            if (Math.Min(w, h) > MaximumMonitorGapPx || physical.Any(x => x.Intersects(gap))) return false;
+            area += (long)w * h;
+        }
+        if (area > (long)MaximumMonitorGapPx * ((required.Right - required.Left) + (required.Bottom - required.Top))) return false;
+        hasGap = remaining.Count > 0;
+        return true;
+    }
+
     internal static int BlurTargetSize(int size, float radius) =>
         radius >= 8f ? Math.Max(1, (size + 1) / 2) : size;
 
