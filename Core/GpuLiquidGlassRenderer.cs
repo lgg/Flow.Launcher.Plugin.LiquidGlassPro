@@ -76,6 +76,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private byte[]? _vsBytecode, _blurBytecode, _glassBytecode;
     private int _blurW, _blurH;
     private double _lastSubmitMs;
+    private readonly GpuPassTimer _passTimer = new();
+    internal double LastGpuPassMs => _passTimer.LastMs;
     internal double LastSubmitMs => _lastSubmitMs;
     internal int DeviceInitializations { get; private set; }
     internal int DeviceReuses { get; private set; }
@@ -528,8 +530,14 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 return false;
             }
             var submission = System.Diagnostics.Stopwatch.StartNew();
-            RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
-                dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            _passTimer.Begin(_dev11!, _ctx11!);
+            try
+            {
+                RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
+                    dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            }
+            finally { _passTimer.End(_ctx11!); }
+            _ctx11!.Flush();
             _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
             // Publish the new shared surface only after its first complete frame.
             if (_presentedSurface != _sharedSurf9!.NativePointer)
@@ -737,7 +745,6 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         ctx.PSSetShaderResource(0, null!);
         ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
-        ctx.Flush();
     }
 
     private void UpdateBlurCB(float invW, float invH, float dirX, float dirY, float blurPx)
@@ -972,6 +979,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _fullscreenVS?.Dispose(); _fullscreenVS = null;
             _blurPS?.Dispose(); _blurPS = null;
             _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
+            _passTimer.Dispose();
             _ctx11?.Dispose(); _ctx11 = null;
             _dev11?.Dispose(); _dev11 = null;
 
@@ -1079,6 +1087,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _blurPS?.Dispose(); _blurPS = null;
         _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
 
+        _passTimer.Dispose();
         _dev9?.Dispose(); _dev9 = null;
         _d3d9?.Dispose(); _d3d9 = null;
         _ctx11?.Dispose(); _ctx11 = null;

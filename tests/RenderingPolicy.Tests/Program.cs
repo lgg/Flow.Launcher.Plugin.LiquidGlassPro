@@ -162,6 +162,15 @@ Check(RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new 
 Check(!RenderingPolicy.CoversRegion(new PixelRegion(-10, 0, 10, 10), new[] { new PixelRegion(-20, 0, -1, 10), new PixelRegion(0, 0, 20, 10) }), "Uncovered monitor gap rejected");
 Check(RenderingPolicy.CoversRegion(new PixelRegion(-10, -5, 10, 5), new[] { new PixelRegion(-20, -10, 0, 10), new PixelRegion(0, -10, 20, 10) }), "Negative-coordinate spanning coverage");
 Check(!RenderingPolicy.CoversRegion(new PixelRegion(-10, -5, 10, 5), new[] { new PixelRegion(-20, -10, 0, 10), new PixelRegion(0, 0, 20, 10) }), "Staggered outputs cannot fill uncovered corner");
+using (var captureWorker = new CaptureWorker())
+{
+    int firstThread = captureWorker.Submit(() => Environment.CurrentManagedThreadId).GetAwaiter().GetResult();
+    int secondThread = captureWorker.Submit(() => Environment.CurrentManagedThreadId).GetAwaiter().GetResult();
+    Check(firstThread == secondThread && firstThread != Environment.CurrentManagedThreadId, "Capture jobs run on dedicated serial worker");
+    try { captureWorker.Submit<int>(() => throw new InvalidOperationException("test")).GetAwaiter().GetResult(); throw new Exception("Worker error was lost"); }
+    catch (InvalidOperationException) { }
+    Check(captureWorker.Submit(() => 42).GetAwaiter().GetResult() == 42, "Worker survives job exception");
+}
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {
