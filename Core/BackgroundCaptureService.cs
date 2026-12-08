@@ -8,18 +8,19 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0);
+internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed class BackgroundCaptureService
 {
     private readonly object _gate = new();
     private readonly WindowGraphicsCapture _capture = new();
+    private readonly DdaDesktopCapture _dda = new();
     private int _busy, _stopRequested = 1;
     private long _epoch;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
-        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice)
+        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice, bool useDda = false)
     {
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -40,7 +41,20 @@ internal sealed class BackgroundCaptureService
                     Marshal.ThrowExceptionForHR(hr);
                     initialized = true;
                     if (dpiContext != IntPtr.Zero) oldContext = Win32Interop.SetThreadDpiAwarenessContext(dpiContext);
-                    var snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice, out string detail);
+                    DesktopSnapshot? snapshot;
+                    string detail;
+                    if (useDda)
+                    {
+                        _capture.Close();
+                        if (renderDevice == null) return new BackgroundCaptureResult(null, false, "DXGI renderer device unavailable.", clock.Elapsed.TotalMilliseconds, true);
+                        snapshot = _dda.TryCapture(renderDevice, required, previous, out detail, out bool failed);
+                        if (failed) return new BackgroundCaptureResult(null, false, detail, clock.Elapsed.TotalMilliseconds, true);
+                    }
+                    else
+                    {
+                        _dda.Close();
+                        snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice, out detail);
+                    }
                     if (ReferenceEquals(snapshot, previous) && snapshot != null)
                         return new BackgroundCaptureResult(snapshot, true, detail, clock.Elapsed.TotalMilliseconds);
                     if (snapshot != null && previous != null && !snapshot.IsGpu && !previous.IsGpu && snapshot.SourceWindow == previous.SourceWindow &&
@@ -51,13 +65,13 @@ internal sealed class BackgroundCaptureService
                 }
                 catch (Exception ex)
                 {
-                    _capture.Close();
-                    return new BackgroundCaptureResult(null, false, $"Capture worker failed: {ex.Message} (0x{ex.HResult:X8}).");
+                    _capture.Close(); _dda.Close();
+                    return new BackgroundCaptureResult(null, false, $"Capture worker failed: {ex.Message} (0x{ex.HResult:X8}).", clock.Elapsed.TotalMilliseconds, useDda);
                 }
                 finally
                 {
                     renderDevice?.Dispose();
-                    if (!keepSession || epoch != Volatile.Read(ref _epoch)) _capture.Close();
+                    if (!keepSession || epoch != Volatile.Read(ref _epoch)) { _capture.Close(); _dda.Close(); }
                     if (oldContext != IntPtr.Zero) Win32Interop.SetThreadDpiAwarenessContext(oldContext);
                     if (initialized) Win32Interop.RoUninitialize();
                     Volatile.Write(ref _busy, 0);
@@ -76,7 +90,7 @@ internal sealed class BackgroundCaptureService
             {
                 if (epoch != Volatile.Read(ref _epoch) || Volatile.Read(ref _stopRequested) == 0) return;
                 int hr = Win32Interop.RoInitialize(1);
-                try { _capture.Close(); }
+                try { _capture.Close(); _dda.Close(); }
                 finally { if (hr >= 0) Win32Interop.RoUninitialize(); }
             }
         });
