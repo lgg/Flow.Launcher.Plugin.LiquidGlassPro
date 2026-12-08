@@ -9,6 +9,34 @@ internal readonly record struct PixelRegion(int Left, int Top, int Right, int Bo
         Left < other.Right && other.Left < Right && Top < other.Bottom && other.Top < Bottom;
 }
 
+// Schedule against the compositor clock, not the duration of a preceding GPU
+// pass. Keep fractional frame intervals instead of rounding 60 Hz down to 30.
+internal sealed class CompositionFramePacer
+{
+    private double _nextMs = double.NaN, _lastMs = double.NaN;
+    private int _fps = -1;
+
+    internal void Reset() { _nextMs = _lastMs = double.NaN; _fps = -1; }
+
+    internal bool ShouldPresent(double timeMs, int fps, bool requested)
+    {
+        if (timeMs == _lastMs) return false;
+        if (fps != _fps || timeMs < _lastMs)
+        {
+            _nextMs = double.NaN;
+            _fps = fps;
+        }
+        _lastMs = timeMs;
+        if (fps <= 0) return requested;
+        double interval = 1000.0 / fps;
+        if (double.IsNaN(_nextMs)) _nextMs = timeMs;
+        if (timeMs + 0.5 < _nextMs) return false;
+        // Never catch up by presenting multiple frames at the same timestamp.
+        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + 0.5) / interval) + 1);
+        return true;
+    }
+}
+
 internal static class RenderingPolicy
 {
     internal static bool CanCapture(bool affinityAccepted, bool layeredGdiVerified, bool insideVerifiedMonitor) =>
@@ -75,6 +103,8 @@ internal static class RenderingPolicy
     internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
+
+    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 8 : 3;
 
     internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
         sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;

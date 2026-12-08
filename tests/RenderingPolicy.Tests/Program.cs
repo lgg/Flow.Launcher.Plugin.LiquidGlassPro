@@ -107,4 +107,15 @@ Check(!RenderingPolicy.CanHoldTransition(false, true, 200), "Do not retain a fra
 Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a completed frame");
 Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
 Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
+Check(RenderingPolicy.PresentationWaitMs(0) == 3, "Presentation initially uses a bounded wait");
+Check(RenderingPolicy.PresentationWaitMs(3) == 8, "Repeated contention increases bounded wait");
+var pacer = new CompositionFramePacer();
+Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60, 60, false)) == 60, "60 Hz compositor retains all 60 FPS slots");
+pacer.Reset();
+Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60, 30, false)) == 30, "30 FPS on 60 Hz compositor");
+pacer.Reset();
+Check(pacer.ShouldPresent(0, 60, false) && !pacer.ShouldPresent(0, 60, true), "Duplicate composition callback never presents twice");
+Check(pacer.ShouldPresent(100, 60, false) && !pacer.ShouldPresent(101, 60, false), "Late callback does not trigger a catch-up burst");
+pacer.Reset();
+Check(!pacer.ShouldPresent(0, 0, false) && pacer.ShouldPresent(16, 0, true), "On-demand mode honors actual refresh requests");
 Console.WriteLine("Rendering policy checks passed.");

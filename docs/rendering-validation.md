@@ -69,3 +69,8 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - With 60 FPS configured, scroll a browser while the launcher is stationary. Compare background accepted/s, changed/s and optical FPS. `GPU-direct: True` should be reported when same-device interop works; test CPU transfer fallback too. Actual performance on UHD 620 and DisplayLink requires hardware verification.
 
 - During a WPF compositor lock or a source session warm-up, do not switch to the software renderer. Inspect presentation deferral count and capture worker time. If GPU-direct transfer is unavailable, the CPU-transfer capture path should still feed the GPU optical shader where possible.
+
+## WPF presentation recovery
+
+- Force repeated TryLock timeouts; every attempt must release WPF's nested lock count and later presentation must resume. Regression checks model the actual WPF LockImpl semantics and exercise reacquisition on a D3DImage.
+- Move between one and two background windows while scrolling, resize the results list, and verify optical output never permanently stops while GPU capture continues. Check consecutive deferrals and lock wait milliseconds. Hardware presentation still requires the actual Windows 10/DisplayLink setup.
