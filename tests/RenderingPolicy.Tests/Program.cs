@@ -126,4 +126,8 @@ Check(RenderingPolicy.DdaMarkerExcluded(0xB135F1, 0, 0xB135F1), "DDA black backg
 Check(RenderingPolicy.DdaMarkerExcluded(0x65DB27, 0x020103, 0x65DB27), "DDA near-black background allowed");
 Check(!RenderingPolicy.DdaMarkerExcluded(0, 0, 0xB135F1), "Black baseline still cannot prove marker exclusion");
 Check(!RenderingPolicy.DdaMarkerExcluded(0x65DB27, 0x65DB27, 0x65DB27), "Second retained marker still rejects exclusion");
+Check(!RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, false), "Initial black frame cannot pass positive control");
+Check(RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0x65DB27, 0xB135F1, 0x65DB27, false), "Later desktop frame may pass positive control");
+Check(RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, true), "Black exclusion samples allowed for visual trial");
+Check(!RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0, 0xB135F1, 0x65DB27, true), "Retained control marker blocks trial");
 Console.WriteLine("Rendering policy checks passed.");

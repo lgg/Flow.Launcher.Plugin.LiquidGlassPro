@@ -26,6 +26,7 @@ internal sealed class DdaExclusionProbe : IDisposable
     private bool _disposed, _ownsAttribute;
     private (int X, int Y, int Bx, int By) _position;
     private (uint A, uint B) _baseline;
+    private int _baselineSamples;
     private int _phase;
 
     internal DdaExclusionProbe(Grid host, IntPtr hwnd, ID3D11Device device, Action<bool, string> completed)
@@ -64,28 +65,31 @@ internal sealed class DdaExclusionProbe : IDisposable
             // Each worker owns a separate COM reference. Closing the launcher
             // can cancel the UI probe without invalidating an in-flight read.
             using var device = _device.QueryInterface<ID3D11Device>();
-            var sample = await Task.Run(() => DdaDesktopCapture.ReadMarkerPair(device, position.X, position.Y, position.Bx, position.By));
+            bool exclusionPhase = _phase == 1;
+            var sample = await Task.Run(() => DdaDesktopCapture.ReadMarkerPair(device, position.X, position.Y,
+                position.Bx, position.By, ExpectedA, ExpectedB, exclusionPhase));
             if (_disposed) return;
             if (!TryPosition(out var current) || current != position)
             { Finish(false, "DXGI probe canceled: launcher moved during sampling."); return; }
             if (_phase == 0)
             {
-                _baseline = sample;
-                if (!RenderingPolicy.MatchesColor(sample.A, ExpectedA) || !RenderingPolicy.MatchesColor(sample.B, ExpectedB))
-                { Finish(false, $"DXGI baseline inconclusive: {sample.A:X6}/{sample.B:X6}; expected both visible markers."); return; }
+                _baseline = (sample.A, sample.B);
+                _baselineSamples = sample.Samples;
+                if (!sample.Matched)
+                { Finish(false, $"DXGI baseline inconclusive after {sample.Samples} desktop frames: {sample.A:X6}/{sample.B:X6}; expected both visible markers."); return; }
                 if (!Win32Interop.TrySetDdaExclusion(_hwnd, true))
                 { Finish(false, "WCA_EXCLUDED_FROM_DDA setter rejected this HWND."); return; }
                 _ownsAttribute = true; _phase = 1;
                 _timer.Start();
                 return;
             }
-            bool verified = RenderingPolicy.DdaMarkerExcluded(_baseline.A, sample.A, ExpectedA) &&
+            bool verified = sample.Matched && RenderingPolicy.DdaMarkerExcluded(_baseline.A, sample.A, ExpectedA) &&
                 RenderingPolicy.DdaMarkerExcluded(_baseline.B, sample.B, ExpectedB);
             bool darkSample = RenderingPolicy.MatchesColor(sample.A, 0, 3) || RenderingPolicy.MatchesColor(sample.B, 0, 3);
-            string outcome = !verified ? "exclusion not proven (marker retained)." :
+            string outcome = !verified ? "exclusion not proven (marker retained or no fresh desktop frame)." :
                 darkSample ? "both markers absent; black/near-black sample accepted for visual trial; clean background unverified." :
                 "both markers absent; experimental capture enabled; clean background requires visual validation.";
-            Finish(verified, $"DXGI baseline {_baseline.A:X6}/{_baseline.B:X6}; excluded {sample.A:X6}/{sample.B:X6}; " + outcome);
+            Finish(verified, $"DXGI baseline {_baseline.A:X6}/{_baseline.B:X6} ({_baselineSamples} frames); excluded {sample.A:X6}/{sample.B:X6} ({sample.Samples} frames); " + outcome);
         }
         catch (Exception ex) { if (!_disposed) Finish(false, $"DXGI probe failed: {ex.Message} (0x{ex.HResult:X8})."); }
     }
