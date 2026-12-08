@@ -15,31 +15,54 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private PluginSettings _settings = new();
     private GlassController? _controller;
     private bool _disposed;
+    private DiagnosticJournal? _journal;
 
     public void Init(PluginInitContext context)
     {
+        _journal = new DiagnosticJournal();
+        _journal.Write("START", $"Liquid Glass Pro {typeof(Main).Assembly.GetName().Version}; OS {Environment.OSVersion.Version}; process {Environment.ProcessId}; architecture {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}; CPU threads {Environment.ProcessorCount}");
         _context = context;
-        _settings = context.API.LoadSettingJsonStorage<PluginSettings>() ?? new PluginSettings();
-
-        _controller = new GlassController(context.API, _settings);
+        try
+        {
+            _settings = context.API.LoadSettingJsonStorage<PluginSettings>() ?? new PluginSettings();
+            _controller = new GlassController(context.API, _settings, _journal);
+        }
+        catch (Exception ex)
+        {
+            _journal.Write("INIT", $"Initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+            _journal.Dispose();
+            throw;
+        }
 
         context.API.VisibilityChanged += OnVisibilityChanged;
 
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (_settings.Enabled)
+            _journal?.Write("INIT", $"Dispatcher initialization; enabled={_settings.Enabled}; autoTheme={_settings.AutoSyncTheme}");
+            try
             {
-                if (_settings.AutoSyncTheme)
+                if (_settings.Enabled)
                 {
-                    ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    if (_settings.AutoSyncTheme)
+                    {
+                        _journal?.Write("INIT", "Applying configured theme.");
+                        ThemeSyncService.ApplyThemeIfNeeded(context.API, _settings);
+                    }
+                    _controller?.Attach();
+                    _journal?.Write("INIT", $"Attach completed; attached={_controller?.IsAttached}");
                 }
-                _controller.Attach();
+            }
+            catch (Exception ex)
+            {
+                _journal?.Write("INIT", $"Dispatcher initialization failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+                throw;
             }
         }));
     }
 
     private void OnVisibilityChanged(object? sender, VisibilityChangedEventArgs args)
     {
+        _journal?.Write("HOST", $"VisibilityChanged={args.IsVisible}");
         _controller?.OnMainWindowVisibilityChanged(args.IsVisible);
     }
 
@@ -47,6 +70,53 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     {
         string term = (query.Search ?? string.Empty).Trim().ToLowerInvariant();
         var results = new List<Result>();
+
+        AddResult(results, term,
+            title: "Rendering diagnostics",
+            subtitle: "Inspect active renderer, capture exclusion, Windows fallback, GPU, monitor and FPS; copy report",
+            keywords: "diagnostics diag status debug report",
+            score: 150,
+            action: () => { ShowDiagnostics(); return false; });
+
+        AddResult(results, term,
+            title: "Retry renderer",
+            subtitle: "Reinitialize GPU and retry capture exclusion / native fallback",
+            keywords: "retry repair renderer",
+            score: 110,
+            action: () => { _controller?.RetryRenderer(); return false; });
+
+        AddResult(results, term,
+            title: "Refresh background now",
+            subtitle: "Capture a fresh backdrop without restarting Flow Launcher",
+            keywords: "refresh background recapture snapshot",
+            score: 125,
+            action: () => { _controller?.RefreshBackground(); return false; });
+
+        AddResult(results, term,
+            title: $"Background auto-refresh: {(_settings.LiveWindowBackgroundRefresh ? "ON" : "OFF")}",
+            subtitle: "Compose underlying windows at up to 60 FPS without hiding Flow Launcher",
+            keywords: "live automatic snapshot auto-refresh",
+            score: 115,
+            action: () =>
+            {
+                _settings.LiveWindowBackgroundRefresh = !_settings.LiveWindowBackgroundRefresh;
+                ApplySettings(syncTheme: false);
+                if (_settings.LiveWindowBackgroundRefresh) _controller?.RefreshBackground();
+                return false;
+            });
+
+        AddResult(results, term,
+            title: $"Experimental DXGI exclusion: {(_settings.ExperimentalDdaExclusion ? "ON" : "OFF")}",
+            subtitle: "Verify the launcher is absent from DXGI capture; otherwise keep WGC",
+            keywords: "dda dxgi borderless capture",
+            score: 124,
+            action: () =>
+            {
+                _settings.ExperimentalDdaExclusion = !_settings.ExperimentalDdaExclusion;
+                ApplySettings(syncTheme: false);
+                _controller?.RefreshBackground();
+                return false;
+            });
 
         AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
@@ -87,6 +157,13 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             keywords: "preset prism edge dispersion rainbow hero",
             score: 90,
             action: () => ApplyPreset(GlassPreset.PrismEdge));
+
+        AddResult(results, term,
+            title: "Preset: Eco (15 FPS)",
+            subtitle: "Lower refresh rate, static highlights and lighter blur",
+            keywords: "preset eco battery performance low power",
+            score: 89,
+            action: () => ApplyPreset(GlassPreset.Eco));
 
         AddResult(results, term,
             title: $"Mirror Light Sweep: {_settings.MirrorSweep}",
@@ -157,6 +234,18 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return results;
     }
 
+    private void ShowDiagnostics()
+    {
+        Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _journal?.Write("REPORT", "Diagnostics snapshot requested.");
+            string report = (_controller?.GetDiagnostics() ?? "Renderer is not initialized.") + Environment.NewLine + Environment.NewLine + (_journal?.Snapshot() ?? "Journal unavailable.");
+            var dialog = new DiagnosticsWindow(report, _settings.StyleMode == GlassStyleMode.DarkGlass);
+            dialog.Show();
+            dialog.Activate();
+        }));
+    }
+
     private bool ApplyPreset(GlassPreset preset)
     {
         _settings.Enabled = true;
@@ -219,6 +308,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         _disposed = true;
         if (_context != null)
             _context.API.VisibilityChanged -= OnVisibilityChanged;
-        _controller?.Dispose();
+        _journal?.Write("STOP", "Plugin disposal requested.");
+        if (_controller != null) _controller.Dispose();
+        else _journal?.Dispose();
     }
 }

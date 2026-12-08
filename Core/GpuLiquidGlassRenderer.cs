@@ -53,6 +53,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     }
 
     private readonly IPublicAPI _api;
+    private readonly DiagnosticJournal _journal;
     private D3DImage? _d3dImage;
 
     private ID3D11Device? _dev11;
@@ -70,11 +71,43 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     // DXGI Desktop Duplication state
     private IDXGIOutputDuplication? _duplication;
     private RawRect _outputBounds;
-    private ID3D11Texture2D? _desktopCacheTex;
-    private int _desktopCacheW;
-    private int _desktopCacheH;
+    private IntPtr _monitor;
+    private bool _usingDefaultAdapter;
+    private byte[]? _vsBytecode, _blurBytecode, _glassBytecode;
+    private int _blurW, _blurH;
+    private double _lastSubmitMs;
+    private readonly GpuPassTimer _passTimer = new();
+    internal double LastGpuPassMs => _passTimer.LastMs;
+    internal double LastSubmitMs => _lastSubmitMs;
+    internal int DeviceInitializations { get; private set; }
+    internal int DeviceReuses { get; private set; }
+    private bool _gdiOnly;
+    private DesktopSnapshot? _uploadedSnapshot;
+    private long _presentedFrames;
+    public long PresentedFrames => _presentedFrames;
+    public string AdapterName { get; private set; } = "Not initialized";
+    public string CaptureBackend { get; private set; } = "None";
+    public string LastFailure { get; private set; } = "";
+    private bool _blurValid;
+    private float _lastBlurPx = -1;
+    private float _lastSweepPos = float.NaN;
+    private bool _outputValid;
+    private IntPtr _presentedSurface;
+    private bool _windowCaptureProtection;
+    internal bool RenderDeferred { get; private set; }
+    internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
+    internal void InvalidatePresentation() { _presentedSurface = IntPtr.Zero; _outputValid = false; }
+    internal long PresentationDeferrals { get; private set; }
+    internal int ConsecutivePresentationDeferrals { get; private set; }
+    internal double LastPresentationWaitMs { get; private set; }
+    private bool _lumaPending;
+    private bool _lumaDirty;
+    private bool _duplicationLost;
+    private RawRect[] _dirtyRects = new RawRect[64];
+    private OutduplMoveRect[] _moveRects = new OutduplMoveRect[64];
+    private byte[] _lastGdiPixels = [];
     private bool _dxgiSupported = true;
-    private bool _hasCachedDesktopFrame;
+    private bool _hasCapture;
 
     // GDI BitBlt fallback DIB buffer (uploaded directly to GPU texture)
     private IntPtr _memDc;
@@ -105,7 +138,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private IDirect3DSurface9? _sharedSurf9;
 
     private double _sampledLuminance = 0.2;
-    private long _frameCounter;
+
     private int _lastCapLeft = int.MinValue;
     private int _lastCapTop = int.MinValue;
     private int _lastCapW;
@@ -119,10 +152,11 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     public D3DImage ImageSource => _d3dImage ??= new D3DImage();
     public bool IsReady => _initialized && !_failedPermanently;
     public double AverageLuminance => _sampledLuminance;
+    public bool NeedsRecoveryOnOpen => _duplicationLost;
 
-    public GpuLiquidGlassRenderer(IPublicAPI api)
+    public GpuLiquidGlassRenderer(IPublicAPI api, DiagnosticJournal journal)
     {
-        _api = api;
+        _api = api; _journal = journal;
     }
 
     public bool EnsureInitialized(int monitorPointX, int monitorPointY)
@@ -130,18 +164,22 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (_disposed || _failedPermanently) return false;
         if (_initialized) return true;
         _d3dImage ??= new D3DImage();
+        _journal.Write("GPU", $"Initialize at {monitorPointX},{monitorPointY}; monitor=0x{_monitor.ToInt64():X}; gdiOnly={_gdiOnly}");
 
         try
         {
             if (!TryCreateDevicesForPoint(monitorPointX, monitorPointY))
             {
+                LastFailure = "D3D11/D3D9Ex device initialization returned false.";
                 _failedPermanently = true;
+                CleanupResources();
                 return false;
             }
 
             if (!CompileShaders())
             {
                 _failedPermanently = true;
+                CleanupResources();
                 return false;
             }
 
@@ -150,11 +188,15 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
 
             _initialized = true;
+            DeviceInitializations++;
+            _journal.Write("GPU", $"Initialized adapter={AdapterName}; DXGI={_dxgiSupported}; defaultAdapter={_usingDefaultAdapter}; D3DImage front={_d3dImage.IsFrontBufferAvailable}");
             return true;
         }
         catch (Exception ex)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"GPU init failed: {ex.Message}");
+            LastFailure = $"GPU init failed: {ex.Message} (0x{ex.HResult:X8})";
+            _journal.Write("GPU-ERROR", LastFailure);
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             _failedPermanently = true;
             CleanupResources();
             return false;
@@ -167,13 +209,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         IDXGIAdapter1? chosenAdapter = null;
         IDXGIOutput? chosenOutput = null;
 
-        for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+        for (uint a = 0; !_gdiOnly && factory.EnumAdapters1(a, out var adapter).Success; a++)
         {
             bool keepAdapter = false;
             for (uint o = 0; adapter.EnumOutputs(o, out var output).Success; o++)
             {
                 var bounds = output.Description.DesktopCoordinates;
-                if (px >= bounds.Left && px < bounds.Right && py >= bounds.Top && py < bounds.Bottom)
+                if ((int)output.Description.Rotation <= 1 && px >= bounds.Left && px < bounds.Right && py >= bounds.Top && py < bounds.Bottom)
                 {
                     chosenAdapter = adapter;
                     chosenOutput = output;
@@ -190,6 +232,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         try
         {
+            _usingDefaultAdapter = chosenAdapter == null;
             if (chosenAdapter != null)
             {
                 D3D11CreateDevice(chosenAdapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
@@ -202,6 +245,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             }
 
             _ctx11 = _dev11!.ImmediateContext;
+            UpdateAdapterName();
 
             if (chosenOutput != null)
             {
@@ -214,7 +258,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 catch (Exception ex)
                 {
                     _dxgiSupported = false;
-                    _api.LogWarn(nameof(GpuLiquidGlassRenderer), $"DXGI Desktop Duplication unavailable ({ex.Message}); using GPU BitBlt upload fallback.");
+                    LastFailure = $"DXGI Desktop Duplication unavailable ({ex.Message}); using GPU BitBlt upload fallback.";
+                    _journal.Write("GPU-WARN", LastFailure);
+            _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
                 }
             }
             else
@@ -244,27 +290,47 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         return _dev11 != null && _ctx11 != null && _dev9 != null;
     }
 
+    private void UpdateAdapterName()
+    {
+        try
+        {
+            using var device = _dev11!.QueryInterface<IDXGIDevice>();
+            using var adapter = device.GetAdapter();
+            AdapterName = adapter.Description.Description.TrimEnd('\0');
+        }
+        catch { AdapterName = _usingDefaultAdapter ? "Default D3D11 adapter" : "Monitor D3D11 adapter"; }
+    }
+
     private bool CompileShaders()
     {
         const string res = "Flow.Launcher.Plugin.LiquidGlassPro.Shaders.LiquidGlassGpu.hlsl";
-        byte[]? vsBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "FullscreenVS", "vs_5_0", out string? vsErr);
+        string? vsErr = null;
+        byte[]? vsBytes = _vsBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "FullscreenVS", "vs_5_0", out vsErr);
         if (vsBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"VS compile failed: {vsErr}");
+            LastFailure = $"VS compile failed: {vsErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
-        byte[]? blurBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "SeparableBlurPS", "ps_5_0", out string? blurErr);
+        string? blurErr = null;
+        byte[]? blurBytes = _blurBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "SeparableBlurPS", "ps_5_0", out blurErr);
         if (blurBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"BlurPS compile failed: {blurErr}");
+            LastFailure = $"BlurPS compile failed: {blurErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
-        byte[]? glassBytes = ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassPS", "ps_5_0", out string? glassErr);
+        string? glassErr = null;
+        byte[]? glassBytes = _glassBytecode ??= ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassPS", "ps_5_0", out glassErr);
         if (glassBytes is null)
         {
-            _api.LogError(nameof(GpuLiquidGlassRenderer), $"LiquidGlassPS compile failed: {glassErr}");
+            LastFailure = $"LiquidGlassPS compile failed: {glassErr}";
+            _journal.Write("GPU-ERROR", LastFailure);
+            _api.LogError(nameof(GpuLiquidGlassRenderer), LastFailure);
             return false;
         }
 
@@ -274,6 +340,72 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         return true;
     }
 
+    public void Reset()
+    {
+        if (_initialized || _dev11 != null || _failedPermanently)
+            _journal.Write("GPU", $"Reset adapter={AdapterName}; monitor=0x{_monitor.ToInt64():X}; source={CaptureBackend}; lastFailure={LastFailure}; presented={PresentedFrames}");
+        CleanupResources();
+        _failedPermanently = false;
+        _monitor = IntPtr.Zero;
+        CaptureBackend = "None";
+        LastFailure = "";
+        _uploadedSnapshot = null;
+    }
+
+    private void SelectOutput(IntPtr monitor, bool snapshotMode)
+    {
+        if (monitor == _monitor && snapshotMode == _gdiOnly) return;
+        if (RenderingPolicy.CanReuseSnapshotDevice(_initialized, _failedPermanently, _usingDefaultAdapter, _gdiOnly, snapshotMode))
+        {
+            DeviceReuses++;
+            _journal.Write("GPU", $"Reuse default snapshot device across outputs 0x{_monitor.ToInt64():X} -> 0x{monitor.ToInt64():X}; adapter={AdapterName}");
+            _hasCapture = false; _hasCapturedOnce = false; _uploadedSnapshot = null;
+            _blurValid = false; _outputValid = false;
+        }
+        else Reset();
+        _monitor = monitor; _gdiOnly = snapshotMode;
+    }
+
+    // Drop the previous opening's contents without destroying the device,
+    // compiled shaders or shared presentation allocation. Capture is stopped
+    // separately by the controller; no frames are produced while hidden.
+    internal void SuspendSnapshot()
+    {
+        if (!_gdiOnly) { Reset(); return; }
+        _uploadedSnapshot = null;
+        _hasCapture = false; _hasCapturedOnce = false;
+        _blurValid = false; _outputValid = false;
+        _lumaDirty = true; _sampledLuminance = 0.2;
+        CaptureBackend = "Suspended";
+        _journal.Write("GPU", "Snapshot rendering suspended; device retained.");
+    }
+
+    internal unsafe ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
+    {
+        var monitor = Win32Interop.MonitorAt(x, y);
+        SelectOutput(monitor, true);
+        if (!EnsureInitialized(x, y)) return null;
+        try
+        {
+            if (!_windowCaptureProtection)
+            {
+                Guid iid = new("9B7E4E00-342C-4106-A19F-4F2704F689F0");
+                Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_ctx11!.NativePointer, ref iid, out var mt));
+                try
+                {
+                    var table = *(IntPtr**)mt;
+                    var set = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)table[5];
+                    var get = (delegate* unmanaged[Stdcall]<IntPtr, int>)table[6];
+                    set(mt, 1);
+                    _windowCaptureProtection = get(mt) != 0;
+                }
+                finally { Marshal.Release(mt); }
+            }
+            return _windowCaptureProtection ? _dev11!.QueryInterface<ID3D11Device>() : null;
+        }
+        catch { return null; }
+    }
+
     public bool RenderFrame(
         int winScreenX,
         int winScreenY,
@@ -281,150 +413,270 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int winPxH,
         double dpiScale,
         float sweepPos,
-        PluginSettings settings)
+        PluginSettings settings, bool force = false, bool gdiOnly = false, DesktopSnapshot? snapshot = null)
     {
-        if (_disposed || _failedPermanently) return false;
+        RenderDeferred = false;
+        if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
 
-        if (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2))
+        var monitor = Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
+        SelectOutput(monitor, gdiOnly);
+        if (_failedPermanently || (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2)))
             return false;
 
         float bezelPx = (float)Math.Clamp(settings.BezelWidth * dpiScale, 6.0, 80.0);
-        int padDesired = (int)Math.Ceiling(bezelPx);
-
-        int capLeft = winScreenX - padDesired;
-        int capTop = winScreenY - padDesired;
-        int capRight = winScreenX + winPxW + padDesired;
-        int capBottom = winScreenY + winPxH + padDesired;
-
-        // Clamp capture region to desktop output bounds when using DXGI duplication
-        if (_dxgiSupported && _outputBounds.Right > _outputBounds.Left)
+        int pad = (int)Math.Ceiling(bezelPx);
+        // SM_X/Y/CX/CYVIRTUALSCREEN: physical desktop bounds, including negative origins.
+        int virtualLeft = Win32Interop.GetSystemMetrics(76), virtualTop = Win32Interop.GetSystemMetrics(77);
+        int virtualRight = virtualLeft + Win32Interop.GetSystemMetrics(78);
+        int virtualBottom = virtualTop + Win32Interop.GetSystemMetrics(79);
+        var desktop = new PixelRegion(virtualLeft, virtualTop, virtualRight, virtualBottom);
+        if (snapshot != null)
         {
-            capLeft = Math.Max(capLeft, _outputBounds.Left);
-            capTop = Math.Max(capTop, _outputBounds.Top);
-            capRight = Math.Min(capRight, _outputBounds.Right);
-            capBottom = Math.Min(capBottom, _outputBounds.Bottom);
+            desktop = snapshot.Bounds;
+            if (!desktop.Contains(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH))) return false;
+        }
+        else if (gdiOnly)
+        {
+            if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified)) return false;
+            var bounds = verified.Monitor;
+            var display = new PixelRegion(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+            if (!display.Contains(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH)))
+                return false;
+            desktop = display; // padding must not extend onto an unverified output
+        }
+        var capture = RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad, desktop);
+        if (capture.IsEmpty) return false;
+        int capLeft = capture.Left, capTop = capture.Top, capRight = capture.Right, capBottom = capture.Bottom;
+        int capW = capRight - capLeft, capH = capBottom - capTop;
+        int actualPadLeft = winScreenX - capLeft, actualPadTop = winScreenY - capTop;
+        bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop ||
+            capW != _lastCapW || capH != _lastCapH;
+        float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
+        EnsureCaptureTargets(capW, capH, blurPx);
+        bool resizeOutput = _outputTex11 == null || _outW != winPxW || _outH != winPxH;
+        if (geometryChanged || (force && snapshot == null) || !ReferenceEquals(_uploadedSnapshot, snapshot))
+        {
+            _hasCapture = false;
+            _hasCapturedOnce = false;
+            _outputValid = false;
         }
 
-        int capW = Math.Max(4, capRight - capLeft);
-        int capH = Math.Max(4, capBottom - capTop);
-        int actualPadLeft = Math.Max(0, winScreenX - capLeft);
-        int actualPadTop = Math.Max(0, winScreenY - capTop);
-
-        EnsureCaptureTargets(capW, capH);
-        EnsureOutputTargets(winPxW, winPxH);
-
-        bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop || capW != _lastCapW || capH != _lastCapH;
+        // A single duplication output cannot cover a window spanning displays.
+        bool useDxgi = !gdiOnly && _dxgiSupported && new PixelRegion(_outputBounds.Left, _outputBounds.Top,
+            _outputBounds.Right, _outputBounds.Bottom).Contains(capture);
         long nowMs = Environment.TickCount64;
-
-        bool captured;
-        if (_dxgiSupported)
+        bool changed = false;
+        bool pollCapture = settings.RefreshFps != 0 || force || geometryChanged || !_hasCapture;
+        if (snapshot != null)
         {
-            captured = CaptureViaDxgi(capLeft, capTop, capW, capH);
-        }
-        else if (!_hasCapturedOnce || geometryChanged || (nowMs - _lastGdiTickMs) >= 33)
-        {
-            captured = CaptureViaGdiUpload(capLeft, capTop, capW, capH);
-            if (captured)
+            if (!_hasCapture || !ReferenceEquals(_uploadedSnapshot, snapshot))
             {
-                _hasCapturedOnce = true;
-                _lastGdiTickMs = nowMs;
+                changed = UploadSnapshot(snapshot, capture);
+                if (!changed) return false;
             }
+        }
+        else if (pollCapture && useDxgi)
+        {
+            changed = CaptureViaDxgi(capLeft, capTop, capW, capH);
+            if (!_hasCapture && !changed)
+                changed = CaptureGdiIfChanged(capLeft, capTop, capW, capH, true);
+            if (!_dxgiSupported) useDxgi = false;
+        }
+        if (snapshot == null && pollCapture && !useDxgi && (!_hasCapture || geometryChanged || force || nowMs - _lastGdiTickMs >= 33))
+        {
+            changed |= CaptureGdiIfChanged(capLeft, capTop, capW, capH, geometryChanged || !_hasCapture);
+            _lastGdiTickMs = nowMs;
+        }
+        _uploadedSnapshot = snapshot;
+        _lastCapLeft = capLeft; _lastCapTop = capTop;
+        _lastCapW = capW; _lastCapH = capH;
+        if (!_hasCapture) { if (string.IsNullOrEmpty(LastFailure)) LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
+
+        bool lumaChanged = TryReadLuminance() && settings.AdaptiveContrast;
+        if (settings.AdaptiveContrast)
+        {
+            _lumaDirty |= changed || force;
+            if (!_lumaPending && _lumaDirty)
+            {
+                QueueLuminance();
+                _lumaDirty = !_lumaPending;
+            }
+        }
+        else _lumaDirty = false;
+
+        bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
+        bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
+        if (!opticalChanged) return true;
+
+        var d3dImg = _d3dImage ??= new D3DImage();
+        var wait = System.Diagnostics.Stopwatch.StartNew();
+        using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals));
+        LastPresentationWaitMs = wait.Elapsed.TotalMilliseconds;
+        if (!lease.Acquired)
+        {
+            RenderDeferred = true; PresentationDeferrals++; ConsecutivePresentationDeferrals++;
+            _blurValid &= !blurChanged; _outputValid = false;
+            return _presentedSurface != IntPtr.Zero;
+        }
+        ConsecutivePresentationDeferrals = 0;
+        {
+            // Resize only under an acquired lease, so a failed lock cannot
+            // detach the visible surface before the replacement is ready.
+            EnsureOutputTargets(winPxW, winPxH);
+            if (!_hasCapture)
+            {
+                _outputValid = false;
+                return false;
+            }
+            var submission = System.Diagnostics.Stopwatch.StartNew();
+            _passTimer.Begin(_dev11!, _ctx11!);
+            try
+            {
+                RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
+                    dpiScale, bezelPx, sweepPos, settings, blurChanged);
+            }
+            finally { _passTimer.End(_ctx11!); }
+            _ctx11!.Flush();
+            _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            // Publish the new shared surface only after its first complete frame.
+            if (_presentedSurface != _sharedSurf9!.NativePointer)
+            {
+                d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
+                _presentedSurface = _sharedSurf9.NativePointer;
+            }
+            d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
+        }
+        _presentedFrames++;
+        _blurValid = true; _outputValid = true;
+        _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
+        return true;
+    }
+
+    private unsafe bool UploadSnapshot(DesktopSnapshot snapshot, PixelRegion region)
+    {
+        if (_captureTex == null || _ctx11 == null || !snapshot.Bounds.Contains(region)) return false;
+        if (snapshot.IsGpu)
+        {
+            if (snapshot.GpuTexture == null || snapshot.GpuDevice != _dev11!.NativePointer) return false;
+            int x = region.Left - snapshot.Bounds.Left, y = region.Top - snapshot.Bounds.Top;
+            _ctx11.CopySubresourceRegion(_captureTex, 0, 0, 0, 0, snapshot.GpuTexture, 0,
+                new Box(x, y, 0, x + region.Right - region.Left, y + region.Bottom - region.Top, 1));
         }
         else
         {
-            // Reuse GPU backdrop texture between 30Hz GDI captures so mirror sweep animates at locked VSync!
-            captured = true;
+            int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
+            fixed (byte* pixels = snapshot.Pixels)
+                _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
         }
-
-        _lastCapLeft = capLeft;
-        _lastCapTop = capTop;
-        _lastCapW = capW;
-        _lastCapH = capH;
-
-        if (!captured)
-            return false;
-
-        RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings);
-
-        // Periodically sample average luminance on tiny staging copy if adaptive contrast is enabled
-        if (settings.AdaptiveContrast && (_frameCounter++ % 6 == 0))
-            UpdateAverageLuminance();
-
-        var d3dImg = _d3dImage ??= new D3DImage();
-        d3dImg.Lock();
-        try
-        {
-            d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
-        }
-        finally
-        {
-            d3dImg.Unlock();
-        }
-
+        _hasCapture = true;
+        _hasCapturedOnce = false;
+        CaptureBackend = snapshot.Backend;
         return true;
     }
 
     private bool CaptureViaDxgi(int capLeft, int capTop, int capW, int capH)
     {
-        if (_duplication is null || _dev11 is null || _ctx11 is null || _captureTex is null)
-            return false;
-
-        var res = _duplication.AcquireNextFrame(0, out _, out var desktopResource);
-        if (res.Success && desktopResource != null)
+        if (_duplication is null || _ctx11 is null || _captureTex is null) return false;
+        var res = _duplication.AcquireNextFrame(0, out var info, out var resource);
+        if (res.Success && resource != null)
         {
             try
             {
-                using var frameTex = desktopResource.QueryInterface<ID3D11Texture2D>();
-                var fd = frameTex.Description;
-                EnsureDesktopCache((int)fd.Width, (int)fd.Height, fd.Format);
-                _ctx11.CopyResource(_desktopCacheTex!, frameTex);
-                _hasCachedDesktopFrame = true;
+                if (_hasCapture && !_hasCapturedOnce && info.LastPresentTime == 0) return false; // pointer-only update
+                using var frame = resource.QueryInterface<ID3D11Texture2D>();
+                var fd = frame.Description;
+                int x = capLeft - _outputBounds.Left, y = capTop - _outputBounds.Top;
+                if (x < 0 || y < 0 || x + capW > (int)fd.Width || y + capH > (int)fd.Height)
+                {
+                    _dxgiSupported = false;
+                    return false;
+                }
+                if (_hasCapture && !_hasCapturedOnce && !RegionMayHaveChanged(info.TotalMetadataBufferSize, new PixelRegion(x, y, x + capW, y + capH)))
+                    return false;
+                var box = new Box(x, y, 0, x + capW, y + capH, 1);
+                _ctx11.CopySubresourceRegion(_captureTex, 0, 0, 0, 0, frame, 0, box);
+                CaptureBackend = "DXGI Desktop Duplication";
+                _hasCapture = true;
+                _hasCapturedOnce = false;
+                return true;
             }
             finally
             {
-                desktopResource.Dispose();
-                try { _duplication.ReleaseFrame(); } catch { }
+                resource.Dispose();
+                try { _duplication.ReleaseFrame(); } catch { _dxgiSupported = false; _duplicationLost = true; }
+                if (!_dxgiSupported) { _duplication.Dispose(); _duplication = null; _duplicationLost = true; }
             }
         }
-        else if (res != Vortice.DXGI.ResultCode.WaitTimeout)
+        if (res.Success && resource == null)
         {
-            // Access lost or display mode changed -> try re-creating duplication once or fall back to GDI upload
-            if (res == Vortice.DXGI.ResultCode.AccessLost || res == Vortice.DXGI.ResultCode.InvalidCall)
-            {
-                _dxgiSupported = false;
-                _duplication.Dispose();
-                _duplication = null;
-                return CaptureViaGdiUpload(capLeft, capTop, capW, capH);
-            }
+            try { _duplication?.ReleaseFrame(); } catch { }
         }
-
-        if (!_hasCachedDesktopFrame || _desktopCacheTex is null)
-            return false;
-
-        int relLeft = Math.Clamp(capLeft - _outputBounds.Left, 0, Math.Max(0, _desktopCacheW - 1));
-        int relTop = Math.Clamp(capTop - _outputBounds.Top, 0, Math.Max(0, _desktopCacheH - 1));
-        int copyW = Math.Min(capW, _desktopCacheW - relLeft);
-        int copyH = Math.Min(capH, _desktopCacheH - relTop);
-        if (copyW <= 0 || copyH <= 0) return false;
-
-        var srcBox = new Box(relLeft, relTop, 0, relLeft + copyW, relTop + copyH, 1);
-        _ctx11.CopySubresourceRegion(_captureTex, 0, 0, 0, 0, _desktopCacheTex, 0, srcBox);
-        return true;
+        if (res != Vortice.DXGI.ResultCode.WaitTimeout)
+        {
+            _dxgiSupported = false;
+            _duplicationLost = true;
+            _duplication?.Dispose(); _duplication = null;
+            LastFailure = $"DXGI acquire failed: {res}";
+            _hasCapture = false; _hasCapturedOnce = false;
+        }
+        return false;
     }
 
-    private unsafe bool CaptureViaGdiUpload(int capLeft, int capTop, int capW, int capH)
+    // Dirty/move rectangles describe changes since the last acquired frame. If metadata
+    // is missing, invalid or unavailable, copy conservatively rather than risk stale glass.
+    private unsafe bool RegionMayHaveChanged(uint metadataBytes, PixelRegion region)
     {
+        if (_duplication is null || metadataBytes == 0 || metadataBytes > 16 * 1024 * 1024) return true;
+        int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
+        int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
+        if (_moveRects.Length < maxMoves) _moveRects = new OutduplMoveRect[maxMoves];
+        if (_dirtyRects.Length < maxDirty) _dirtyRects = new RawRect[maxDirty];
+
+        if (!_duplication.GetFrameMoveRects((uint)(_moveRects.Length * sizeof(OutduplMoveRect)), _moveRects, out uint moveBytes).Success)
+            return true;
+        if (!_duplication.GetFrameDirtyRects((uint)(_dirtyRects.Length * sizeof(RawRect)), _dirtyRects, out uint dirtyBytes).Success)
+            return true;
+        int moveCount = (int)(moveBytes / sizeof(OutduplMoveRect));
+        int dirtyCount = (int)(dirtyBytes / sizeof(RawRect));
+        if (moveCount > _moveRects.Length || dirtyCount > _dirtyRects.Length) return true;
+
+        for (int i = 0; i < moveCount; i++)
+        {
+            var d = _moveRects[i].DestinationRect;
+            if (region.Intersects(new PixelRegion(d.Left, d.Top, d.Right, d.Bottom))) return true;
+        }
+        for (int i = 0; i < dirtyCount; i++)
+        {
+            var d = _dirtyRects[i];
+            if (region.Intersects(new PixelRegion(d.Left, d.Top, d.Right, d.Bottom))) return true;
+        }
+        return false;
+    }
+
+    private bool CaptureGdiIfChanged(int x, int y, int w, int h, bool force)
+    {
+        if (!CaptureViaGdiUpload(x, y, w, h, force, out bool changed)) return false;
+        CaptureBackend = "GDI BitBlt (SRCCOPY)";
+        _hasCapture = true;
+        _hasCapturedOnce = true;
+        return changed;
+    }
+
+    private unsafe bool CaptureViaGdiUpload(int capLeft, int capTop, int capW, int capH, bool force, out bool changed)
+    {
+        changed = false;
         if (_ctx11 is null || _captureTex is null) return false;
 
         EnsureGdiBuffers(capW, capH);
         if (_memDc == IntPtr.Zero || _dibBits == IntPtr.Zero) return false;
 
+        new Span<byte>((void*)_dibBits, checked(capW * capH * 4)).Clear();
         IntPtr screenDc = Win32Interop.GetDC(IntPtr.Zero);
         if (screenDc == IntPtr.Zero) return false;
         try
         {
-            if (!Win32Interop.BitBlt(_memDc, 0, 0, capW, capH, screenDc, capLeft, capTop, Win32Interop.SRCCOPY))
+            if (!Win32Interop.CopyDesktopRegion(_memDc, screenDc, capLeft, capTop, capW, capH))
                 return false;
         }
         finally
@@ -432,7 +684,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             Win32Interop.ReleaseDC(IntPtr.Zero, screenDc);
         }
 
+        int count = checked(capW * capH * 4);
+        var pixels = new ReadOnlySpan<byte>((void*)_dibBits, count);
+        if (!force && _hasCapturedOnce && pixels.SequenceEqual(_lastGdiPixels)) return true;
+        if (_lastGdiPixels.Length != count) _lastGdiPixels = new byte[count];
+        pixels.CopyTo(_lastGdiPixels);
         _ctx11.UpdateSubresource(_captureTex, 0, null, _dibBits, (uint)(capW * 4), 0);
+        changed = true;
         return true;
     }
 
@@ -443,7 +701,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         double dpiScale,
         float bezelPx,
         float sweepPos,
-        PluginSettings settings)
+        PluginSettings settings, bool updateBlur)
     {
         var ctx = _ctx11!;
         ctx.IASetInputLayout(null);
@@ -453,24 +711,28 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
 
-        // Pass 1: Horizontal Gaussian Blur -> _blurHRtv
-        UpdateBlurCB(1.0f / capW, 1.0f / capH, 1.0f, 0.0f, blurPx);
-        ctx.RSSetViewport(0, 0, capW, capH);
-        ctx.OMSetRenderTargets(_blurHRtv!);
-        ctx.PSSetShader(_blurPS);
-        ctx.PSSetConstantBuffer(0, _blurCB);
-        ctx.PSSetShaderResource(0, _captureSrv!);
-        ctx.Draw(3, 0);
+        if (updateBlur && blurPx > 0.25f)
+        {
+            // Pass 1: Horizontal Gaussian Blur -> _blurHRtv
+            UpdateBlurCB(1.0f / capW, 1.0f / capH, 1.0f, 0.0f, blurPx);
+            ctx.RSSetViewport(0, 0, _blurW, _blurH);
+            ctx.OMSetRenderTargets(_blurHRtv!);
+            ctx.PSSetShader(_blurPS);
+            ctx.PSSetConstantBuffer(0, _blurCB);
+            ctx.PSSetShaderResource(0, _captureSrv!);
+            ctx.Draw(3, 0);
 
-        // Unbind SRV before using as RTV
-        ctx.PSSetShaderResource(0, null!);
+            // Unbind SRV before using as RTV
+            ctx.PSSetShaderResource(0, null!);
 
-        // Pass 2: Vertical Gaussian Blur -> _blurVRtv
-        UpdateBlurCB(1.0f / capW, 1.0f / capH, 0.0f, 1.0f, blurPx);
-        ctx.OMSetRenderTargets(_blurVRtv!);
-        ctx.PSSetShaderResource(0, _blurHSrv!);
-        ctx.Draw(3, 0);
-        ctx.PSSetShaderResource(0, null!);
+            // Pass 2: Vertical Gaussian Blur -> _blurVRtv
+            UpdateBlurCB(1.0f / capW, 1.0f / capH, 0.0f, 1.0f, blurPx);
+            ctx.OMSetRenderTargets(_blurVRtv!);
+            ctx.PSSetShaderResource(0, _blurHSrv!);
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResource(0, null!);
+
+        }
 
         // Pass 3: Apple Liquid Glass Optical Shader -> _outputRtv11 (shared with D3D9Ex -> D3DImage)
         UpdateGlassCB(winW, winH, padLeft, padTop, capW, capH, dpiScale, bezelPx, sweepPos, settings);
@@ -478,12 +740,11 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         ctx.OMSetRenderTargets(_outputRtv11!);
         ctx.PSSetShader(_liquidGlassPS);
         ctx.PSSetConstantBuffer(0, _glassCB);
-        ctx.PSSetShaderResource(0, _blurVSrv!);
+        ctx.PSSetShaderResource(0, blurPx > 0.25f ? _blurVSrv! : _captureSrv!);
         ctx.Draw(3, 0);
 
         ctx.PSSetShaderResource(0, null!);
         ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!);
-        ctx.Flush();
     }
 
     private void UpdateBlurCB(float invW, float invH, float dirX, float dirY, float blurPx)
@@ -556,54 +817,46 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _ctx11.Unmap(_glassCB!, 0);
     }
 
-    private unsafe void UpdateAverageLuminance()
+    public bool HasPendingLuminance => _lumaPending;
+
+    private void QueueLuminance()
     {
-        if (_ctx11 is null || _outputTex11 is null || _stagingLumaTex is null) return;
+        if (_ctx11 is null || _captureTex is null || _stagingLumaTex is null) return;
+        var box = new Box(_capW / 2, _capH / 2, 0, _capW / 2 + 1, _capH / 2 + 1, 1);
+        _ctx11.CopySubresourceRegion(_stagingLumaTex, 0, 0, 0, 0, _captureTex, 0, box);
+        _lumaPending = true;
+    }
+
+    private unsafe bool TryReadLuminance()
+    {
+        if (!_lumaPending || _ctx11 is null || _stagingLumaTex is null) return false;
+        var result = _ctx11.Map(_stagingLumaTex, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.DoNotWait, out var mapped);
+        if (!result.Success)
+        {
+            // DXGI_ERROR_WAS_STILL_DRAWING is expected for a pending GPU readback.
+            if (result.Code == unchecked((int)0x887A000A)) return false;
+            result.CheckError();
+            return false;
+        }
         try
         {
-            // Sample center pixel from output or blurV (1x1 copy from _blurVTex center)
-            var box = new Box(_capW / 2, _capH / 2, 0, _capW / 2 + 1, _capH / 2 + 1, 1);
-            _ctx11.CopySubresourceRegion(_stagingLumaTex, 0, 0, 0, 0, _captureTex!, 0, box);
-            var mapped = _ctx11.Map(_stagingLumaTex, 0, MapMode.Read);
-            try
-            {
-                byte* px = (byte*)mapped.DataPointer;
-                double b = px[0] / 255.0;
-                double g = px[1] / 255.0;
-                double r = px[2] / 255.0;
-                double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                _sampledLuminance = _sampledLuminance * 0.6 + luma * 0.4;
-            }
-            finally
-            {
-                _ctx11.Unmap(_stagingLumaTex, 0);
-            }
+            byte* px = (byte*)mapped.DataPointer;
+            double luma = (0.2126 * px[2] + 0.7152 * px[1] + 0.0722 * px[0]) / 255.0;
+            bool changed = Math.Abs(luma - _sampledLuminance) > 0.001;
+            _sampledLuminance = luma;
+            return changed;
         }
-        catch { }
-    }
-
-    private void EnsureDesktopCache(int w, int h, Vortice.DXGI.Format fmt)
-    {
-        if (_desktopCacheTex != null && _desktopCacheW == w && _desktopCacheH == h) return;
-        _desktopCacheTex?.Dispose();
-        _desktopCacheW = w;
-        _desktopCacheH = h;
-        _desktopCacheTex = _dev11!.CreateTexture2D(new Texture2DDescription
+        finally
         {
-            Width = (uint)w,
-            Height = (uint)h,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = fmt,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.None
-        });
+            _ctx11.Unmap(_stagingLumaTex, 0);
+            _lumaPending = false;
+        }
     }
 
-    private void EnsureCaptureTargets(int capW, int capH)
+    private void EnsureCaptureTargets(int capW, int capH, float blurPx)
     {
-        if (_captureTex != null && _capW == capW && _capH == capH) return;
+        int blurW = RenderingPolicy.BlurTargetSize(capW, blurPx), blurH = RenderingPolicy.BlurTargetSize(capH, blurPx);
+        if (_captureTex != null && _capW == capW && _capH == capH && _blurW == blurW && _blurH == blurH) return;
 
         _captureSrv?.Dispose(); _captureTex?.Dispose();
         _blurHSrv?.Dispose(); _blurHRtv?.Dispose(); _blurHTex?.Dispose();
@@ -611,6 +864,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         _capW = capW;
         _capH = capH;
+        _blurW = blurW; _blurH = blurH;
+        _hasCapture = false; _hasCapturedOnce = false;
+        _blurValid = false; _outputValid = false;
 
         var desc = new Texture2DDescription
         {
@@ -627,6 +883,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _captureTex = _dev11!.CreateTexture2D(desc);
         _captureSrv = _dev11.CreateShaderResourceView(_captureTex);
 
+        desc.Width = (uint)blurW; desc.Height = (uint)blurH;
         _blurHTex = _dev11.CreateTexture2D(desc);
         _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
         _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
@@ -654,25 +911,22 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private void EnsureOutputTargets(int winW, int winH)
     {
         if (_outputTex11 != null && _outW == winW && _outH == winH) return;
+        _journal.Write("GPU", $"Resize shared presentation surface {_outW}x{_outH} -> {winW}x{winH}");
 
+        // RenderFrame holds the presentation lease. Detach and replace within
+        // that same lease, never publish an intermediate empty back buffer.
         var d3dImg = _d3dImage ??= new D3DImage();
-        d3dImg.Lock();
-        try
-        {
-            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
-        }
-        finally
-        {
-            d3dImg.Unlock();
-        }
+        d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
 
         _sharedSurf9?.Dispose(); _sharedSurf9 = null;
         _sharedTex9?.Dispose(); _sharedTex9 = null;
         _outputRtv11?.Dispose(); _outputRtv11 = null;
         _outputTex11?.Dispose(); _outputTex11 = null;
 
+        _presentedSurface = IntPtr.Zero;
         _outW = winW;
         _outH = winH;
+        _outputValid = false;
 
         _outputTex11 = _dev11!.CreateTexture2D(new Texture2DDescription
         {
@@ -687,6 +941,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             MiscFlags = ResourceOptionFlags.Shared
         });
         _outputRtv11 = _dev11.CreateRenderTargetView(_outputTex11);
+        // A newly shared texture must never be exposed with undefined pixels.
+        _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
+        _ctx11.Flush();
 
         using var dxgiRes = _outputTex11.QueryInterface<IDXGIResource>();
         IntPtr sharedHandle = dxgiRes.SharedHandle;
@@ -697,13 +954,16 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
                 Vortice.Direct3D9.Format.A8R8G8B8, Pool.Default, ref sharedHandle);
             _sharedSurf9 = _sharedTex9.GetSurfaceLevel(0);
         }
-        catch (Exception ex) when (_dxgiSupported)
+        catch (Exception ex) when (!_usingDefaultAdapter)
         {
             // On hybrid-GPU laptops where the display adapter != D3D9 adapter 0, fall back to default D3D11 device + BitBlt GPU upload.
-            _api.LogWarn(nameof(GpuLiquidGlassRenderer), $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.");
+            LastFailure = $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.";
+            _journal.Write("GPU-WARN", LastFailure);
+            _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
             _dxgiSupported = false;
             _duplication?.Dispose(); _duplication = null;
-            _desktopCacheTex?.Dispose(); _desktopCacheTex = null;
+            _usingDefaultAdapter = true;
+            _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false; _lumaDirty = true; _blurValid = false;
             _sharedSurf9?.Dispose(); _sharedSurf9 = null;
             _sharedTex9?.Dispose(); _sharedTex9 = null;
             _outputRtv11?.Dispose(); _outputRtv11 = null;
@@ -719,35 +979,29 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _fullscreenVS?.Dispose(); _fullscreenVS = null;
             _blurPS?.Dispose(); _blurPS = null;
             _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
+            _passTimer.Dispose();
             _ctx11?.Dispose(); _ctx11 = null;
             _dev11?.Dispose(); _dev11 = null;
 
             D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _dev11).CheckError();
             _ctx11 = _dev11!.ImmediateContext;
-            CompileShaders();
+            _windowCaptureProtection = false;
+            UpdateAdapterName();
+            if (!CompileShaders()) throw new InvalidOperationException("GPU fallback shader compilation failed.");
             _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
             _blurCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<BlurParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
             _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
-            EnsureCaptureTargets(_capW, _capH);
+            EnsureCaptureTargets(_capW, _capH, _blurW < _capW ? 8f : 0f);
             EnsureOutputTargets(winW, winH);
             return;
         }
 
-        d3dImg.Lock();
-        try
-        {
-            d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
-        }
-        finally
-        {
-            d3dImg.Unlock();
-        }
     }
 
     private void EnsureGdiBuffers(int w, int h)
     {
-        if (_memDc != IntPtr.Zero && _gdiW == w && _gdiH == h) return;
+        if (_memDc != IntPtr.Zero && _dibBits != IntPtr.Zero && _gdiW == w && _gdiH == h) return;
         ReleaseGdiBuffers();
 
         _gdiW = w;
@@ -789,6 +1043,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
     private void CleanupResources()
     {
+        _presentedSurface = IntPtr.Zero;
+        _windowCaptureProtection = false; RenderDeferred = false;
+        ConsecutivePresentationDeferrals = 0;
         ReleaseGdiBuffers();
 
         if (_d3dImage != null && _d3dImage.CheckAccess())
@@ -796,8 +1053,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             try
             {
                 _d3dImage.Lock();
-                _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
-                _d3dImage.Unlock();
+                try { _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero); }
+                finally { _d3dImage.Unlock(); }
             }
             catch { }
         }
@@ -816,7 +1073,11 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _blurVSrv?.Dispose(); _blurVSrv = null;
         _blurVRtv?.Dispose(); _blurVRtv = null;
         _blurVTex?.Dispose(); _blurVTex = null;
-        _desktopCacheTex?.Dispose(); _desktopCacheTex = null;
+        _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false;
+        _blurValid = false; _outputValid = false; _lumaDirty = false; _duplicationLost = false;
+        _lastGdiPixels = []; _lastGdiTickMs = 0; _sampledLuminance = 0.2;
+        _dxgiSupported = false; _outputBounds = default;
+        _dirtyRects = new RawRect[64]; _moveRects = new OutduplMoveRect[64];
 
         _duplication?.Dispose(); _duplication = null;
         _blurCB?.Dispose(); _blurCB = null;
@@ -826,6 +1087,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _blurPS?.Dispose(); _blurPS = null;
         _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
 
+        _passTimer.Dispose();
         _dev9?.Dispose(); _dev9 = null;
         _d3d9?.Dispose(); _d3d9 = null;
         _ctx11?.Dispose(); _ctx11 = null;

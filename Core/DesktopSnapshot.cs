@@ -1,0 +1,102 @@
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Vortice.Direct3D11;
+using Flow.Launcher.Plugin.LiquidGlassPro.Native;
+
+namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+// An immutable pixel region from a hidden desktop or composed window capture.
+// Pixel buffers stay in memory; the visible launcher is never sampled.
+internal sealed class DesktopSnapshot
+{
+    internal PixelRegion Bounds { get; }
+    internal byte[] Pixels { get; }
+    private ID3D11Texture2D? _gpuTexture;
+    private readonly Action<ID3D11Texture2D>? _recycle;
+    internal ID3D11Texture2D? GpuTexture => Volatile.Read(ref _gpuTexture);
+    internal IntPtr GpuDevice { get; }
+    internal long GpuRevision { get; }
+    internal bool IsGpu => GpuDevice != IntPtr.Zero;
+    internal void ReleaseGpu()
+    {
+        var texture = Interlocked.Exchange(ref _gpuTexture, null);
+        if (texture != null) { if (_recycle != null) _recycle(texture); else texture.Dispose(); }
+    }
+    internal int Stride => (Bounds.Right - Bounds.Left) * 4;
+    internal long CapturedAt { get; } = Stopwatch.GetTimestamp();
+    internal double AgeSeconds => Stopwatch.GetElapsedTime(CapturedAt).TotalSeconds;
+    internal string Trigger { get; }
+    internal IntPtr SourceWindow { get; }
+    internal int SourceCount { get; }
+    internal bool IsPartial { get; }
+    internal bool IsDda { get; }
+    internal bool IsLive => IsDda || SourceWindow != IntPtr.Zero;
+    internal string Backend => IsDda ? "DXGI Desktop Duplication (experimental WCA; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
+        $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
+
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false)
+    {
+        Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
+        IsDda = isDda; SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
+        _gpuTexture = gpuTexture; GpuDevice = gpuDevice; GpuRevision = gpuRevision; _recycle = recycle;
+    }
+
+    internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)
+    {
+        detail = "Snapshot unavailable: HWND is neither hidden nor DWM-cloaked, or display is unknown.";
+        if (hwnd == IntPtr.Zero || !Win32Interop.TryGetMonitorInfo(monitor, out var info)) return null;
+        var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        var bounds = requested.HasValue ? RenderingPolicy.Intersect(display, requested.Value) : display;
+        int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
+        // Bound memory use, including unusual virtual-monitor resolutions.
+        if (width <= 0 || height <= 0 || (long)width * height > 34_000_000)
+        {
+            detail = "Snapshot display size exceeds the supported memory budget.";
+            return null;
+        }
+
+        // Wait for DWM to finish hiding/cloaking the launcher before reading pixels.
+        if (Win32Interop.DwmFlush() < 0) { detail = "DWM composition sync failed."; return null; }
+        if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
+
+        IntPtr screen = Win32Interop.GetDC(IntPtr.Zero), dc = IntPtr.Zero;
+        IntPtr bitmap = IntPtr.Zero, old = IntPtr.Zero;
+        if (screen == IntPtr.Zero) { detail = "GetDC failed."; return null; }
+        try
+        {
+            dc = Win32Interop.CreateCompatibleDC(screen);
+            if (dc == IntPtr.Zero) { detail = "CreateCompatibleDC failed."; return null; }
+            var bmi = new Win32Interop.BITMAPINFO();
+            bmi.bmiHeader.biSize = (uint)Marshal.SizeOf<Win32Interop.BITMAPINFOHEADER>();
+            bmi.bmiHeader.biWidth = width; bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32;
+            bitmap = Win32Interop.CreateDIBSection(dc, ref bmi, 0, out var bits, IntPtr.Zero, 0);
+            if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) { detail = "CreateDIBSection failed."; return null; }
+            old = Win32Interop.SelectObject(dc, bitmap);
+            if (old == IntPtr.Zero || old == new IntPtr(-1)) { detail = "SelectObject failed."; return null; }
+            if (!Win32Interop.IsWindowCaptureHidden(hwnd)) return null;
+            bool ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top,
+                Win32Interop.SRCCOPY | Win32Interop.CAPTUREBLT);
+            if (!ok) ok = Win32Interop.BitBlt(dc, 0, 0, width, height, screen, bounds.Left, bounds.Top, Win32Interop.SRCCOPY);
+            if (!ok || !Win32Interop.IsWindowCaptureHidden(hwnd)) { detail = "Desktop snapshot BitBlt failed or launcher became visible."; return null; }
+
+            if (!Win32Interop.GdiFlush() || !Win32Interop.IsWindowCaptureHidden(hwnd))
+            { detail = "GDI sync failed or launcher became visible."; return null; }
+            var pixels = new byte[checked(width * height * 4)];
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            // BitBlt does not define the alpha bytes of a 32-bit desktop DIB.
+            // Normalize them so identical RGB captures compare identically.
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            detail = $"Captured {info.Device} ({width}x{height}) while hidden/cloaked; trigger: {trigger}.";
+            return new DesktopSnapshot(bounds, pixels, trigger);
+        }
+        finally
+        {
+            if (old != IntPtr.Zero && old != new IntPtr(-1)) Win32Interop.SelectObject(dc, old);
+            if (bitmap != IntPtr.Zero) Win32Interop.DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) Win32Interop.DeleteDC(dc);
+            Win32Interop.ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+}

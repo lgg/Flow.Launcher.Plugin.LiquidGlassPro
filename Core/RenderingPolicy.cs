@@ -1,0 +1,224 @@
+namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+internal readonly record struct PixelRegion(int Left, int Top, int Right, int Bottom)
+{
+    public bool IsEmpty => Right <= Left || Bottom <= Top;
+    public bool Contains(PixelRegion other) => !other.IsEmpty && !IsEmpty &&
+        other.Left >= Left && other.Top >= Top && other.Right <= Right && other.Bottom <= Bottom;
+    public bool Intersects(PixelRegion other) => !IsEmpty && !other.IsEmpty &&
+        Left < other.Right && other.Left < Right && Top < other.Bottom && other.Top < Bottom;
+}
+
+// Schedule against the compositor clock, not the duration of a preceding GPU
+// pass. Keep fractional frame intervals instead of rounding 60 Hz down to 30.
+internal sealed class CompositionFramePacer
+{
+    private double _nextMs = double.NaN, _lastMs = double.NaN;
+    private int _fps = -1;
+
+    internal void Reset() { _nextMs = _lastMs = double.NaN; _fps = -1; }
+
+    internal bool ShouldPresent(double timeMs, int fps, bool requested)
+    {
+        if (timeMs == _lastMs) return false;
+        if (fps != _fps || timeMs < _lastMs)
+        {
+            _nextMs = double.NaN;
+            _fps = fps;
+        }
+        _lastMs = timeMs;
+        if (fps <= 0) return requested;
+        double interval = 1000.0 / fps;
+        if (double.IsNaN(_nextMs)) _nextMs = timeMs;
+        if (timeMs + 0.5 < _nextMs) return false;
+        // Never catch up by presenting multiple frames at the same timestamp.
+        _nextMs += interval * Math.Max(1, Math.Floor((timeMs - _nextMs + 0.5) / interval) + 1);
+        return true;
+    }
+}
+
+internal enum DdaProbeOutcome { Passed, Interrupted, Inconclusive, Rejected }
+
+// UI-thread retry policy: movement is not a hardware failure. Debounce the
+// physical bounds and bound retries of genuine inconclusive probe results.
+internal sealed class DdaProbeRetry
+{
+    internal const double SettleMs = 400;
+    internal const int MaximumFailures = 3;
+    private double _stableAt = double.PositiveInfinity, _retryAt;
+    internal int Failures { get; private set; }
+    internal bool Exhausted { get; private set; }
+
+    internal void Reset(double now)
+    {
+        Failures = 0; Exhausted = false; _retryAt = now;
+        GeometryChanged(now);
+    }
+
+    internal void GeometryChanged(double now) => _stableAt = now + SettleMs;
+    internal double WaitMs(double now) => Math.Max(0, Math.Max(_stableAt, _retryAt) - now);
+    internal bool Ready(double now) => !Exhausted && WaitMs(now) == 0;
+
+    internal void Complete(DdaProbeOutcome outcome, double now)
+    {
+        switch (outcome)
+        {
+            case DdaProbeOutcome.Passed:
+                Failures = 0; Exhausted = false; _retryAt = now;
+                break;
+            case DdaProbeOutcome.Interrupted:
+                GeometryChanged(now);
+                break;
+            case DdaProbeOutcome.Inconclusive:
+                Failures++;
+                Exhausted = Failures >= MaximumFailures;
+                _retryAt = now + 750 * (1 << Math.Min(Failures - 1, 2));
+                break;
+            case DdaProbeOutcome.Rejected:
+                Exhausted = true;
+                break;
+        }
+    }
+}
+
+internal static class RenderingPolicy
+{
+    internal static bool CanCapture(bool affinityAccepted, bool layeredGdiVerified, bool insideVerifiedMonitor) =>
+        affinityAccepted || (layeredGdiVerified && insideVerifiedMonitor);
+
+    // External snapshots already use the default D3D11/D3D9 adapter pair.
+    // Moving to a different output does not change that device selection.
+    internal static bool CanReuseSnapshotDevice(bool initialized, bool failed, bool defaultAdapter, bool previousSnapshotMode, bool nextSnapshotMode) =>
+        initialized && !failed && defaultAdapter && previousSnapshotMode && nextSnapshotMode;
+
+    internal static bool CoversRegion(PixelRegion required, IEnumerable<PixelRegion> outputs)
+    {
+        if (required.IsEmpty) return false;
+        var remaining = new List<PixelRegion> { required };
+        foreach (var output in outputs)
+        {
+            remaining = remaining.SelectMany(piece => Subtract(piece, output)).ToList();
+            if (remaining.Count == 0) return true;
+            if (remaining.Count > 64) return false;
+        }
+        return false;
+    }
+
+    internal static int BlurTargetSize(int size, float radius) =>
+        radius >= 8f ? Math.Max(1, (size + 1) / 2) : size;
+
+    internal static bool SupportsCaptureExclusion(int build) => build >= 19041;
+    internal static bool SupportsDdaExclusion(int build) => build >= 16299;
+
+    // A positive control followed by an absent marker permits the experimental
+    // capture trial. Black may be real background or OS masking; the probe
+    // cannot distinguish those cases, so actual visual validation is required.
+    internal static bool DdaMarkerExcluded(uint baseline, uint excluded, uint expected) =>
+        MatchesColor(baseline, expected) && !MatchesColor(excluded, expected);
+
+    internal static bool DdaProbeSampleMatches(uint a, uint b, uint expectedA, uint expectedB, bool exclusionPhase) =>
+        exclusionPhase ? !MatchesColor(a, expectedA) && !MatchesColor(b, expectedB) :
+            MatchesColor(a, expectedA) && MatchesColor(b, expectedB);
+
+    internal const int DdaProbeMaxFrames = 12;
+    internal const int DdaProbeTimeoutMs = 1200;
+
+    internal static bool SupportsSystemBackdrop(int build, bool layered) => build >= 22621 && !layered;
+    internal static bool SupportsLegacyAcrylic(int build) => build >= 17134;
+
+    internal static bool MatchesColor(uint color, uint expected, int tolerance = 8)
+    {
+        for (int shift = 0; shift < 24; shift += 8)
+            if (Math.Abs((int)((color >> shift) & 255) - (int)((expected >> shift) & 255)) > tolerance) return false;
+        return true;
+    }
+
+    internal static bool ProbeMarkerMatches(uint inclusive, uint exclusive, uint expected) =>
+        MatchesColor(inclusive, expected) && !MatchesColor(exclusive, expected);
+
+    internal static bool CanUseSnapshot(PixelRegion snapshot, PixelRegion window, double ageSeconds, double maxAgeSeconds) =>
+        ageSeconds >= 0 && ageSeconds <= maxAgeSeconds && snapshot.Contains(window);
+
+    internal const double PreShowMaxAgeSeconds = 0.75;
+    internal const double SnapshotMoveDebounceMs = 16;
+    internal const double SourceKeepAliveMs = 750;
+    internal const double TransitionHoldMs = 750;
+    internal const int MaximumBackgroundFps = 60;
+    internal const int SnapshotPaddingPx = 128;
+    internal const int WindowCaptureFirstFrameTimeoutMs = 500;
+    internal const double SnapshotAutoIntervalMs = 1000.0 / MaximumBackgroundFps;
+    internal const int MaximumCaptureWindows = 4;
+    internal static double BackgroundCaptureInterval(int fps, int failures) =>
+        Math.Max(1000.0 / Math.Clamp(fps, 1, MaximumBackgroundFps), failures > 0 ? Math.Min(500, SnapshotAutoIntervalMs * (1 << Math.Min(failures, 4))) : 0);
+
+    // Non-overlapping rectangles remaining after the front window claims its pixels.
+    internal static IEnumerable<PixelRegion> Subtract(PixelRegion area, PixelRegion cover)
+    {
+        var hit = Intersect(area, cover);
+        if (hit.IsEmpty) { if (!area.IsEmpty) yield return area; yield break; }
+        var pieces = new[] {
+            new PixelRegion(area.Left, area.Top, area.Right, hit.Top),
+            new PixelRegion(area.Left, hit.Bottom, area.Right, area.Bottom),
+            new PixelRegion(area.Left, hit.Top, hit.Left, hit.Bottom),
+            new PixelRegion(hit.Right, hit.Top, area.Right, hit.Bottom)
+        };
+        foreach (var piece in pieces) if (!piece.IsEmpty) yield return piece;
+    }
+
+    internal static void CopyBgraRegion(byte[] source, PixelRegion sourceBounds, byte[] destination, PixelRegion destinationBounds, PixelRegion part)
+    {
+        if (!sourceBounds.Contains(part) || !destinationBounds.Contains(part)) throw new ArgumentOutOfRangeException(nameof(part));
+        int bytes = checked((part.Right - part.Left) * 4);
+        int sourceStride = checked((sourceBounds.Right - sourceBounds.Left) * 4);
+        int destStride = checked((destinationBounds.Right - destinationBounds.Left) * 4);
+        int sourceOffset = checked((part.Top - sourceBounds.Top) * sourceStride + (part.Left - sourceBounds.Left) * 4);
+        int destOffset = checked((part.Top - destinationBounds.Top) * destStride + (part.Left - destinationBounds.Left) * 4);
+        for (int y = 0; y < part.Bottom - part.Top; y++)
+            source.AsSpan(sourceOffset + y * sourceStride, bytes).CopyTo(destination.AsSpan(destOffset + y * destStride, bytes));
+    }
+
+    internal static PixelRegion Union(PixelRegion a, PixelRegion b) => a.IsEmpty ? b : b.IsEmpty ? a :
+        new(Math.Min(a.Left, b.Left), Math.Min(a.Top, b.Top), Math.Max(a.Right, b.Right), Math.Max(a.Bottom, b.Bottom));
+
+    internal static bool ShouldRefreshSnapshot(bool liveCapture, bool visible, bool pending, double dueMs,
+        bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
+        !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
+
+    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 8 : 3;
+
+    internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
+        sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;
+
+    internal static bool IsFrameSizeValid(int width, int height) => width > 0 && height > 0 && (long)width * height <= 16_000_000;
+
+    internal static PixelRegion? ResolveFrameBounds(int width, int height, params PixelRegion[] candidates)
+    {
+        if (!IsFrameSizeValid(width, height)) return null;
+        foreach (var candidate in candidates)
+            if (!candidate.IsEmpty && candidate.Right - candidate.Left == width && candidate.Bottom - candidate.Top == height)
+                return candidate;
+        return null;
+    }
+
+    internal static bool IsCaptureRegionCovered(PixelRegion target, PixelRegion required) => target.Contains(required);
+
+    internal static PixelRegion Intersect(PixelRegion a, PixelRegion b) =>
+        new(Math.Max(a.Left, b.Left), Math.Max(a.Top, b.Top), Math.Min(a.Right, b.Right), Math.Min(a.Bottom, b.Bottom));
+
+    internal static bool CanAcceptCapture(long requestedGeneration, long currentGeneration, bool visible, bool liveCapture) =>
+        requestedGeneration == currentGeneration && visible && !liveCapture;
+
+    internal static PixelRegion ClipCapture(int x, int y, int width, int height, int padding, PixelRegion desktop) =>
+        new(Math.Max(desktop.Left, x - padding), Math.Max(desktop.Top, y - padding),
+            Math.Min(desktop.Right, x + width + padding), Math.Min(desktop.Bottom, y + height + padding));
+
+    internal static int EffectiveFps(int requested, bool gpu, bool pendingReadback)
+    {
+        int fps = Math.Clamp(requested, 0, 120);
+        if (fps == 0) return gpu && pendingReadback ? 15 : 0;
+        return gpu ? fps : Math.Min(fps, 15);
+    }
+
+    internal static bool ShouldRender(int fps, bool force, double elapsedMs) =>
+        force || (fps > 0 && elapsedMs >= 1000.0 / fps - 0.5);
+}

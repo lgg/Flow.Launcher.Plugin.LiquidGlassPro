@@ -17,6 +17,8 @@ public sealed class BackdropCapture : IDisposable
     private IntPtr _dibBits;
     private IntPtr _oldBitmap;
     private byte[] _blurScratch = [];
+    private byte[] _lastPixels = [];
+    private int _lastBlur = -1;
     private bool _disposed;
 
     public WriteableBitmap? Bitmap => _bitmap;
@@ -54,10 +56,8 @@ public sealed class BackdropCapture : IDisposable
 
         try
         {
-            bool ok = Win32Interop.BitBlt(
-                _memDc, 0, 0, width, height,
-                screenDc, srcX, srcY,
-                Win32Interop.SRCCOPY);
+            new Span<byte>((void*)_dibBits, checked(width * height * 4)).Clear();
+            bool ok = Win32Interop.CopyDesktopRegion(_memDc, screenDc, srcX, srcY, width, height);
 
             if (!ok)
                 return false;
@@ -68,9 +68,31 @@ public sealed class BackdropCapture : IDisposable
         }
 
         double dpiScale = width / Math.Max(1.0, target.ActualWidth);
-        int blurPx = (int)Math.Round(Math.Clamp(blurRadiusDip * dpiScale, 0, 40));
+        return ProcessPixels(width, height, blurRadiusDip * dpiScale);
+    }
 
-        int byteCount = width * height * 4;
+    internal unsafe bool CaptureSnapshot(DesktopSnapshot snapshot, PixelRegion region, double blurRadiusPx)
+    {
+        if (_disposed || region.IsEmpty || !snapshot.Bounds.Contains(region)) return false;
+        int width = region.Right - region.Left, height = region.Bottom - region.Top;
+        EnsureBuffers(width, height);
+        if (_dibBits == IntPtr.Zero || _bitmap == null) return false;
+        int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
+        var dest = new Span<byte>((void*)_dibBits, checked(width * height * 4));
+        for (int y = 0; y < height; y++)
+            snapshot.Pixels.AsSpan(offset + y * snapshot.Stride, width * 4).CopyTo(dest.Slice(y * width * 4, width * 4));
+        return ProcessPixels(width, height, blurRadiusPx);
+    }
+
+    private unsafe bool ProcessPixels(int width, int height, double blurRadiusPx)
+    {
+        if (_bitmap == null) return false;
+        int blurPx = (int)Math.Round(Math.Clamp(blurRadiusPx, 0, 40));
+
+        int byteCount = checked(width * height * 4);
+        var pixels = new ReadOnlySpan<byte>((void*)_dibBits, byteCount);
+        if (_lastBlur == blurPx && pixels.SequenceEqual(_lastPixels)) return true;
+        if (_lastPixels.Length != byteCount) _lastPixels = new byte[byteCount];
         _bitmap.Lock();
         try
         {
@@ -84,6 +106,8 @@ public sealed class BackdropCapture : IDisposable
                 ApplyGaussianLikeBlurBgra(ptr, _blurScratch, width, height, blurPx);
             }
             _bitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
+            pixels.CopyTo(_lastPixels);
+            _lastBlur = blurPx;
         }
         finally
         {
@@ -209,13 +233,15 @@ public sealed class BackdropCapture : IDisposable
 
     private void EnsureBuffers(int width, int height)
     {
-        if (_bitmap != null && _width == width && _height == height)
+        if (_bitmap != null && _dibBits != IntPtr.Zero && _width == width && _height == height)
             return;
 
         ReleaseGdiBuffers();
 
         _width = width;
         _height = height;
+        _lastPixels = [];
+        _lastBlur = -1;
 
         IntPtr screenDc = Win32Interop.GetDC(IntPtr.Zero);
         try

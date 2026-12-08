@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
+    <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
+    <Compile Include="../../Core/CaptureWorker.cs" Link="CaptureWorker.cs" />
+  </ItemGroup>
+</Project>

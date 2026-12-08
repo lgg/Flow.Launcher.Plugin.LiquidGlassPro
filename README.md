@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest">
-    <img src="https://img.shields.io/github/v/release/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro?style=for-the-badge&color=38BDF8&labelColor=0F172A" alt="Latest Release" />
+  <a href="https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro/releases">
+    <img src="https://img.shields.io/github/v/release/lgg/Flow.Launcher.Plugin.LiquidGlassPro?style=for-the-badge&color=38BDF8&labelColor=0F172A" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Flow%20Launcher-v2.0%2B-A855F7?style=for-the-badge&labelColor=0F172A" alt="Flow Launcher v2.0+" />
   <img src="https://img.shields.io/badge/.NET-9.0%20WPF-512BD4?style=for-the-badge&labelColor=0F172A" alt=".NET 9.0" />
@@ -57,7 +57,7 @@ Standard Flow Launcher `.xaml` themes can only toggle Windows DWM Acrylic/Mica b
 
 | Capability | Implementation |
 | :--- | :--- |
-| **Zero-Copy GPU Pipeline** | `IDXGIOutputDuplication` (with automatic `BitBlt` GPU upload fallback) → 2-pass bilinear-merged separable Gaussian blur (`BlurH` → `BlurV`) → `ps_5_0` optical shader → `D3DImage` at VSync (0% GPU/CPU when hidden). |
+| **GPU-direct Pipeline** | DXGI Desktop Duplication or Windows Graphics Capture feeds GPU textures without per-frame CPU pixel transfers where supported. Dirty/move rectangles and cached blur/optical passes reduce redundant work. Rendering pauses when hidden. |
 | **Quartic Squircle + Snell Refraction** | Models the glass bezel as $f(x) = (1 - (1 - x)^4)^{1/4}$ and ray-traces BK7 crown glass ($n_d = 1.5168$) weighted by $(1 - \text{Fresnel})$ with padded capture bounds (`u_PaddingPx`) so rim refraction never clips. |
 | **BK7 Cauchy Edge Dispersion** | Applies Fraunhofer spectral ratios ($656\text{nm}$ Red, $588\text{nm}$ Green, $486\text{nm}$ Blue) strictly inside the curved bezel while keeping the interior razor-sharp. |
 | **Adaptive Luminance Compression** | Uses Control Center-calibrated tone compression ($0.58L + 34/255$) plus live backdrop sampling so white or dark typography remains legible over bright apps or dark wallpapers. |
@@ -76,9 +76,10 @@ Press **`Alt+Space`** and type **`lg`** to control everything on the fly:
 - **Preset: Clear Dark (Crystal)** — Crisp low-blur crystal lens (`3.5px`) with luminous rim highlight
 - **Preset: Regular Light (Arctic Frost)** — Airy `#F8F8FA` frosted glass with dark typography
 - **Preset: Prism Edge (Hero)** — Exaggerated BK7 Cauchy RGB edge dispersion & deep convex lens
+- **Preset: Eco (15 FPS)** — lower refresh rate, static highlights and lighter blur for integrated GPUs
 - **Toggle Liquid Glass On / Off**, **Switch Dark ↔ Light Frost**, **Toggle Adaptive Contrast**, or **Open Settings**
 
-You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell Refraction**, **Cauchy Dispersion**, **Neutral Scrim Opacity**, **Specular Rim**, **Backdrop Saturation**, and **GPU Refresh Rate (VSync / FPS)** in **Flow Launcher Settings → Plugins → Liquid Glass Pro**.
+You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell Refraction**, **Cauchy Dispersion**, **Neutral Scrim Opacity**, **Specular Rim**, **Backdrop Saturation**, and **GPU Refresh Rate (FPS; 0 = update on open/geometry/settings only)** in **Flow Launcher Settings → Plugins → Liquid Glass Pro**.
 
 ---
 
@@ -88,12 +89,12 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 1. Open Flow Launcher (`Alt+Space`).
 2. Run:
    ```text
-   pm install https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases/latest/download/Flow.Launcher.Plugin.LiquidGlassPro.zip
+   pm install <URL of the ZIP asset from the selected release>
    ```
 3. Restart Flow Launcher when prompted.
 
 ### Option 2: Manual Install
-1. Download `Flow.Launcher.Plugin.LiquidGlassPro.zip` from [Releases](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro/releases).
+1. Download `Flow.Launcher.Plugin.LiquidGlassPro.zip` from [Releases](https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro/releases).
 2. Extract it into `%APPDATA%\FlowLauncher\Plugins\Liquid Glass Pro\`.
 3. Restart Flow Launcher.
 
@@ -107,20 +108,47 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 
 ---
 
+## Rendering and Windows compatibility
+
+The plugin selects a capture path based on the capabilities of the launcher window and display:
+
+| Backend | Behavior |
+| --- | --- |
+| Desktop Duplication with display affinity | Uses the supported Windows exclusion path when the launcher accepts it. |
+| Experimental DXGI exclusion | Uses `WCA_EXCLUDED_FROM_DDA` after the launcher passes a two-phase marker probe. Successful checks are cached for the current attachment and display topology. Adjacent verified outputs on the same renderer adapter can be composed directly on the GPU. |
+| Windows Graphics Capture | Composes up to four opaque background windows; GPU-direct where possible, CPU transfer otherwise. Windows 10 may show the system capture indicator. |
+| GDI and static snapshot | Verified layered GDI capture or a clean pre-show image, when available. |
+| Safe tint | Rounded translucent fallback when no trustworthy optical source is available. |
+
+Experimental DXGI is enabled by default and can be toggled with `lg dda`. The two-phase probe checks marker disappearance, not visual correctness of the entire background: black samples can pass because they may be genuine background. If the result is black, recursive, or otherwise incorrect, disable it. The compatibility attribute affects the launcher's own Desktop Duplication visibility while active; no global capture settings are changed. Unsupported outputs, rotated displays, gaps in the virtual desktop and driver failures can require WGC. Windows 10 layered windows may reject ordinary display affinity. Native Acrylic is disabled for layered windows to avoid rectangular spill.
+
+## Performance and multiple displays
+
+- The default D3D11/D3D9 snapshot device is retained across monitor movement and hidden launcher periods; capture sessions stop while hidden. Device failures and display topology changes invalidate resources. Shader bytecode is cached within the plugin session.
+- Verified DXGI outputs retain desktop textures for movement over stationary content. Dirty and move rectangles update cached textures when reliable; the composition copies only the required region (with padding where available). A dedicated serial capture worker avoids per-frame thread-pool scheduling. Native calls can still stall in a driver.
+- Optical rendering and background capture have independent frame pacing. WPF presentation retains the last valid frame during short contention. Large blur radii use half-resolution intermediate textures; refraction and output retain full resolution.
+- The configured FPS is a target, not a hardware guarantee. DisplayLink, mixed DPI, different adapters and protected windows require real-machine validation. Uncovered WGC regions use an opening snapshot or neutral tint; diagnostics report partial coverage.
+
+## Diagnostics
+
+Use `lg diagnostics` to copy or save the active backend, GPU adapter, monitor/DPI, marker verification and cached outputs, retry state, capture and presentation rates, CPU submission time, and sampled GPU pass time. GPU timestamp queries are nonblocking; unavailable measurements are reported as such. Use `lg retry` to reset the renderer and probe cache, or `lg live` to toggle background refresh.
+
+The startup and rendering journal is enabled by default. Local rotating files under `%LOCALAPPDATA%\\FlowLauncher\\LiquidGlassPro\\Diagnostics` retain five sessions (about 3 MiB each). The report includes the first 100 and latest 1,400 current events and an excerpt of the previous session. No screenshots, search queries or window titles are logged; only two marker sample colors are recorded. Disk errors do not disable rendering.
+
 ## Building from Source
 
-Requires the [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows:
+Requires the [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows:
 
 ```powershell
-git clone https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro.git
+git clone https://github.com/lgg/Flow.Launcher.Plugin.LiquidGlassPro.git
 cd Flow.Launcher.Plugin.LiquidGlassPro
+dotnet run --project tests/RenderingPolicy.Tests -c Release
+dotnet run --project tests/WpfRegression.Tests -c Release
 dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publish
 ```
 
-*(Note: `D3DCompiler_47.dll` ships natively with Windows 10/11 — no external `fxc.exe` or Windows SDK installation required.)*
-
----
+See [hardware validation](docs/rendering-validation.md) for GPU and monitor checks.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).

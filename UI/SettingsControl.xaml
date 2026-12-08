@@ -63,6 +63,7 @@
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetFrostedObsidian" Content="Clear Dark (Crystal)" />
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetArcticFrost" Content="Regular Light (Arctic Frost)" />
                 <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetPrismEdge" Content="Prism Edge (Hero)" />
+                <Button Margin="0,0,8,8" Padding="14,7" Click="OnPresetEco" Content="Eco (15 FPS)" />
             </WrapPanel>
 
             <!-- Style Mode & Mirror Sweep -->
@@ -149,6 +150,10 @@
                         Checked="OnSettingChanged"
                         Content="Smooth open animation on Alt+Space"
                         Unchecked="OnSettingChanged" />
+                    <CheckBox x:Name="SnapshotAutoRefreshCheck" Margin="0,6,0,0"
+                        Content="Live background window refresh (up to 60 FPS)"
+                        ToolTip="Compose up to four underlying opaque application windows without hiding the launcher. Background capture is capped by optical FPS and 60 FPS. Windows may show capture indicators."
+                        Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
                 </StackPanel>
             </Border>
 
