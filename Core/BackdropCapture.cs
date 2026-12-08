@@ -68,7 +68,26 @@ public sealed class BackdropCapture : IDisposable
         }
 
         double dpiScale = width / Math.Max(1.0, target.ActualWidth);
-        int blurPx = (int)Math.Round(Math.Clamp(blurRadiusDip * dpiScale, 0, 40));
+        return ProcessPixels(width, height, blurRadiusDip * dpiScale);
+    }
+
+    internal unsafe bool CaptureSnapshot(DesktopSnapshot snapshot, PixelRegion region, double blurRadiusPx)
+    {
+        if (_disposed || region.IsEmpty || !snapshot.Bounds.Contains(region)) return false;
+        int width = region.Right - region.Left, height = region.Bottom - region.Top;
+        EnsureBuffers(width, height);
+        if (_dibBits == IntPtr.Zero || _bitmap == null) return false;
+        int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
+        var dest = new Span<byte>((void*)_dibBits, checked(width * height * 4));
+        for (int y = 0; y < height; y++)
+            snapshot.Pixels.AsSpan(offset + y * snapshot.Stride, width * 4).CopyTo(dest.Slice(y * width * 4, width * 4));
+        return ProcessPixels(width, height, blurRadiusPx);
+    }
+
+    private unsafe bool ProcessPixels(int width, int height, double blurRadiusPx)
+    {
+        if (_bitmap == null) return false;
+        int blurPx = (int)Math.Round(Math.Clamp(blurRadiusPx, 0, 40));
 
         int byteCount = checked(width * height * 4);
         var pixels = new ReadOnlySpan<byte>((void*)_dibBits, byteCount);

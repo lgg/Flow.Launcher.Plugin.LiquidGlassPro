@@ -110,7 +110,7 @@ You can fine-tune **Corner Radius**, **Gaussian Blur**, **Bezel Width**, **Snell
 
 ## Rendering diagnostics and Windows compatibility
 
-Run `lg diagnostics` to open a copyable report of the active backend, capture exclusion result and Win32 error, GPU adapter, monitor/DPI, front buffer, image source, preset and measured GPU output update rate. Run `lg retry` to reset the renderer. The native fallback is a best-effort material request, not proof of optical refraction.
+Run `lg diagnostics` to open a copyable report of the active backend, capture exclusion result and Win32 error, GPU adapter, monitor/DPI, front buffer, image source, preset and measured GPU output update rate. The diagnostics window follows the selected light/dark glass mode and respects system high contrast. Run `lg retry` to reset the renderer. The native fallback is a best-effort material request, not proof of optical refraction.
 
 Windows 10 2004+ supports WDA_EXCLUDEFROMCAPTURE, but layered WPF windows can reject it. In that case the plugin briefly displays two tiny colored test markers and verifies that GDI SRCCOPY omits them while CAPTUREBLT includes them. Only a successful probe permits GDI-only optical rendering on that display (no DXGI). Otherwise Windows 10 uses a dynamically resolved legacy Acrylic/Blur accent request, falling back to a translucent WPF tint or opaque high-contrast safety tint. Windows 11 build 22621+ can request the documented system backdrop on non-layered windows. Legacy accent policy is not a supported public contract; its visual success depends on OS and drivers. No capture is attempted without an exclusion path.
 
@@ -135,3 +135,5 @@ dotnet publish Flow.Launcher.Plugin.LiquidGlassPro.csproj -c Release -o ./publis
 ## License
 
 Released under the [MIT License](LICENSE).
+
+When live exclusion fails, a hidden-window snapshot may be captured before the launcher opens (or immediately after it hides). The snapshot is kept only in memory and cropped to the correct display region. GPU optical effects can run on a static backdrop without sampling the visible launcher. The background will not reflect desktop movement until a new snapshot is captured; stale snapshots are rejected on opening. A spanning window or unavailable snapshot falls back to native material/tint.

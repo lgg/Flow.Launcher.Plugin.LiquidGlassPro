@@ -45,6 +45,25 @@ internal static class Win32Interop
     }
 
     [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WINDOWPOS
+    {
+        public IntPtr Hwnd, InsertAfter;
+        public int X, Y, Width, Height;
+        public uint Flags;
+    }
+
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmFlush();
+
+    [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
 
     [DllImport("user32.dll")]

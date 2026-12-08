@@ -28,6 +28,9 @@ internal static class RenderingPolicy
     internal static bool ProbeMarkerMatches(uint inclusive, uint exclusive, uint expected) =>
         MatchesColor(inclusive, expected) && !MatchesColor(exclusive, expected);
 
+    internal static bool CanUseSnapshot(PixelRegion snapshot, PixelRegion window, double ageSeconds, double maxAgeSeconds) =>
+        ageSeconds >= 0 && ageSeconds <= maxAgeSeconds && snapshot.Contains(window);
+
     internal static PixelRegion ClipCapture(int x, int y, int width, int height, int padding, PixelRegion desktop) =>
         new(Math.Max(desktop.Left, x - padding), Math.Max(desktop.Top, y - padding),
             Math.Min(desktop.Right, x + width + padding), Math.Min(desktop.Bottom, y + height + padding));
