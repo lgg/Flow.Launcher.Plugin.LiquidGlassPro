@@ -147,3 +147,5 @@ The GPU-direct path uses a shared D3D11 device with multithread protection and c
 Composition textures are pooled and returned only after the renderer has submitted its copy or a result has been discarded. The WPF presentation step uses a non-blocking lock and retains the previous frame when the compositor is busy. Diagnostics include the last capture worker duration and presentation deferrals. GPU-direct capture can fall back to CPU transfer while retaining GPU optical rendering.
 
 WPF presentation now balances every completed D3DImage.TryLock call, including timeouts. A 3 ms wait increases to 8 ms after repeated contention; no unbounded wait is introduced in the per-frame path. Capture polling no longer invokes a second optical presentation loop, and resize detaches the old back buffer only under the acquired presentation lease. Diagnostics expose consecutive deferrals and lock duration.
+
+The optical frame scheduler uses WPF composition timestamps and suppresses duplicate callbacks. Capture polling is independent and can request new frames without presenting twice per compositor tick.

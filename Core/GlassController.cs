@@ -35,7 +35,7 @@ internal sealed class GlassController : IDisposable
     private IntPtr _lastOpticalMonitor;
     private bool _holdingTransition;
     private double _lastWorkerMs;
-    private TimeSpan? _lastCompositionTime;
+    private readonly CompositionFramePacer _compositionPacer = new();
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
     private long _captureGeneration, _snapshotChanges;
@@ -541,11 +541,11 @@ internal sealed class GlassController : IDisposable
     {
         if (_renderingHooked) return;
         _backgroundTimer ??= new DispatcherTimer(DispatcherPriority.Background, _window!.Dispatcher)
-        { Interval = TimeSpan.FromMilliseconds(16) };
+        { Interval = TimeSpan.FromMilliseconds(8) };
         _backgroundTimer.Tick -= OnBackgroundTimer;
         _backgroundTimer.Tick += OnBackgroundTimer;
         _backgroundTimer.Start();
-        _lastCompositionTime = null;
+        _compositionPacer.Reset();
         CompositionTarget.Rendering += OnCompositionRendering;
         _renderingHooked = true;
     }
@@ -586,12 +586,9 @@ internal sealed class GlassController : IDisposable
 
         // Optical FPS is independent of the slower background refresh schedule.
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
-        if (e is RenderingEventArgs rendering)
-        {
-            if (_lastCompositionTime == rendering.RenderingTime) return;
-            _lastCompositionTime = rendering.RenderingTime;
-        }
-        if (!RenderingPolicy.ShouldRender(fps, _settings.RefreshFps == 0 && (refreshDue || _forceNextRender || _geometryDirty), _frameClock.Elapsed.TotalMilliseconds - _lastRenderMs)) return;
+        double compositionMs = e is RenderingEventArgs rendering ? rendering.RenderingTime.TotalMilliseconds : _frameClock.Elapsed.TotalMilliseconds;
+        if (!_compositionPacer.ShouldPresent(compositionMs, fps,
+            refreshDue || _forceNextRender || _geometryDirty)) return;
         RenderFrameNow();
     }
 

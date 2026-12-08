@@ -65,11 +65,13 @@ internal static class Program
         bool available = false;
         bool TryPresent() { lockDepth++; return available && lockDepth == 1; }
         void Unlock() { lockDepth--; }
+        bool allDeferred = true;
         for (int attempt = 0; attempt < 100; attempt++)
         {
             using var failed = PresentationLock.TryAcquire(TryPresent, Unlock);
-            Check(!failed.Acquired, "Contended presentation skips drawing");
+            allDeferred &= !failed.Acquired;
         }
+        Check(allDeferred, "Contended presentation skips drawing");
         Check(lockDepth == 0, "Failed WPF TryLock attempts never leak lock depth");
         available = true;
         using (var recovered = PresentationLock.TryAcquire(TryPresent, Unlock))
@@ -78,8 +80,16 @@ internal static class Program
         var realImage = new System.Windows.Interop.D3DImage();
         using (var real = PresentationLock.TryAcquire(realImage, 3))
             Check(real.Acquired, "Real WPF D3DImage lease acquires");
+        realImage.Lock();
+        try
+        {
+            // WPF nested TryLock returns false but still increments the count.
+            using var nested = PresentationLock.TryAcquire(realImage, 3);
+            Check(!nested.Acquired, "Real WPF nested TryLock reports false");
+        }
+        finally { realImage.Unlock(); }
         using (var real = PresentationLock.TryAcquire(realImage, 3))
-            Check(real.Acquired, "Real WPF lease reacquires after release");
+            Check(real.Acquired, "Real WPF lease reacquires after nested false result");
         Console.WriteLine("WPF layout, presentation and clipboard checks passed.");
     }
 }
