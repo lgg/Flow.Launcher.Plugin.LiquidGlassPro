@@ -91,3 +91,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Restart Flow Launcher and verify previous startup/recent events appear. Check local files persist, bounded memory and rotating disk segments, and graceful degradation if the log directory is inaccessible. Confirm no captured image content or launcher queries enter logs.
 
 - On a monitor with a successful DXGI trial, move the launcher continuously across two outputs, then stop completely inside the destination. Check that the journal reports stabilization and interrupted probes without exhausting the retry budget. Repeat back and forth and close/reopen after a cancellation; DXGI should retry automatically when eligible. An unsupported output must not retry indefinitely. Inspect worker cancellations and verify there is no concurrent probe readback after a canceled probe.
+
+## Multi-output DXGI and retained GPU resources
+
+- Verify each monitor individually, then move repeatedly between verified adjacent outputs. In diagnostics inspect cached outputs and active DXGI; no WGC session should be required for fully covered regions. Repeat on unverified, rotated or different-adapter outputs to confirm safe fallback. Test mixed DPI and display topology changes, which invalidate verification.
+- Close and reopen the launcher several times on a verified display. No capture should continue while hidden; the default GPU device should remain initialized. Verify no previous-opening content is presented and the GPU initialization count stays stable.
+- Scroll the test page and compare GPU pass time, CPU submission time, worker delay, capture FPS and presented FPS. Repeat with Blur 2 and Blur 12; wide-blur intermediate downsampling must preserve the optical effect visually. Timestamp queries may be unavailable; they must never block rendering.

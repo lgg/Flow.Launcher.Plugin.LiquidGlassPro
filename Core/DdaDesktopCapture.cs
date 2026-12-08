@@ -10,19 +10,31 @@ using Vortice.Mathematics;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-// Owns the duplication session for one unrotated output on the renderer's
+// Owns duplication sessions for verified unrotated outputs on the renderer's
 // D3D11 adapter. Only used after the real launcher exclusion probe passes.
 // All frame operations are serialized by BackgroundCaptureService.
 internal sealed class DdaDesktopCapture
 {
     private readonly DiagnosticJournal _journal;
     internal DdaDesktopCapture(DiagnosticJournal journal) => _journal = journal;
-    private IDXGIOutputDuplication? _duplication;
+    private sealed class OutputState : IDisposable
+    {
+        internal readonly PixelRegion Bounds;
+        internal readonly IDXGIOutputDuplication Duplication;
+        internal ID3D11Texture2D? Texture;
+        internal long Revision;
+        internal RawRect[] Dirty = new RawRect[64];
+        internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
+        internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
+        { Bounds = bounds; Duplication = duplication; }
+        public void Dispose() { Texture?.Dispose(); Duplication.Dispose(); }
+    }
+
+    private readonly Dictionary<PixelRegion, OutputState> _outputs = new();
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
-    private PixelRegion _bounds;
     private long _revision;
-    private bool _hasFrame;
+    private string _lastKey = "";
     private readonly object _poolGate = new();
     private readonly List<ID3D11Texture2D> _pool = new();
     private long _poolGeneration;
@@ -44,81 +56,156 @@ internal sealed class DdaDesktopCapture
                 return output1.DuplicateOutput(device);
             }
         }
-        throw new InvalidOperationException("No matching unrotated DXGI output on the renderer adapter (possibly indirect DisplayLink output or spanning monitors).");
+        throw new InvalidOperationException("No matching unrotated DXGI output on the renderer adapter.");
     }
 
-    private void EnsureOpen(ID3D11Device device, PixelRegion required)
+    private void EnsureDevice(ID3D11Device device)
     {
-        if (_duplication != null && _device?.NativePointer == device.NativePointer && _bounds.Contains(required)) return;
+        if (_device?.NativePointer == device.NativePointer) return;
         Close();
+        _device = device.QueryInterface<ID3D11Device>();
+        _context = _device.ImmediateContext;
+    }
+
+    private static Texture2DDescription TextureDescription(int width, int height) => new()
+    {
+        Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
+        Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+        Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
+    };
+
+    private unsafe bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, uint metadataBytes, PixelRegion interest, out bool relevant)
+    {
+        relevant = false;
+        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return false;
+        int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
+        int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
+        if (output.Moves.Length < maxMoves) output.Moves = new OutduplMoveRect[maxMoves];
+        if (output.Dirty.Length < maxDirty) output.Dirty = new RawRect[maxDirty];
+        if (!output.Duplication.GetFrameMoveRects((uint)(output.Moves.Length * sizeof(OutduplMoveRect)), output.Moves, out uint moveBytes).Success ||
+            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return false;
+        int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
+        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty > 32 || moves + dirty == 0) return false;
+        var local = new PixelRegion(0, 0, output.Bounds.Right - output.Bounds.Left, output.Bounds.Bottom - output.Bounds.Top);
+        var changed = new List<PixelRegion>(moves + dirty);
+        for (int i = 0; i < moves + dirty; i++)
+        {
+            var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i - moves];
+            var part = new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            if (!local.Contains(part)) return false;
+            changed.Add(part);
+        }
+        // Copy final desktop pixels at move destinations and dirty rectangles.
+        // This avoids overlapping self-copies and preserves pixels outside the crop.
+        foreach (var part in changed)
+        {
+            _context!.CopySubresourceRegion(output.Texture!, 0, (uint)part.Left, (uint)part.Top, 0, frame, 0,
+                new Box(part.Left, part.Top, 0, part.Right, part.Bottom, 1));
+            relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
+                part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
+        }
+        return true;
+    }
+
+    private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated)
+    {
+        accumulated = 0;
+        var res = output.Duplication.AcquireNextFrame(0, out var info, out var resource);
+        if (res == Vortice.DXGI.ResultCode.WaitTimeout) { resource?.Dispose(); return output.Texture != null; }
+        if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
         try
         {
-            _device = device.QueryInterface<ID3D11Device>();
-            _context = _device.ImmediateContext;
-            _duplication = OpenOutput(_device, required, out _bounds);
-            _journal.Write("DDA-CAPTURE", $"Duplication opened; output={_bounds}; required={required}");
-            if (!RenderingPolicy.IsFrameSizeValid(_bounds.Right - _bounds.Left, _bounds.Bottom - _bounds.Top))
-                throw new InvalidOperationException("DXGI output exceeds capture memory budget.");
+            if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
+            if (output.Texture != null && info.LastPresentTime == 0) return true;
+            using var frame = resource.QueryInterface<ID3D11Texture2D>();
+            int width = output.Bounds.Right - output.Bounds.Left, height = output.Bounds.Bottom - output.Bounds.Top;
+            if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
+                frame.Description.Format != Format.B8G8R8A8_UNorm)
+                throw new InvalidOperationException("Unexpected DXGI output texture geometry or format.");
+            bool relevant = true;
+            bool partial = output.Texture != null && CopyChangedRects(output, frame, info.TotalMetadataBufferSize, interest, out relevant);
+            if (!partial)
+            {
+                output.Texture ??= _device!.CreateTexture2D(TextureDescription(width, height));
+                _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
+                relevant = true;
+            }
+            if (relevant) output.Revision++;
+            accumulated = info.AccumulatedFrames;
+            return true;
         }
-        catch { Close(); throw; }
+        finally { resource?.Dispose(); output.Duplication.ReleaseFrame().CheckError(); }
     }
 
-    internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, DesktopSnapshot? previous,
-        out string detail, out bool failed)
+    internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
+        PixelRegion[] verifiedOutputs, DesktopSnapshot? previous, out string detail, out bool failed)
     {
         failed = false;
-        DesktopSnapshot? newSnapshot = null;
         detail = "DXGI frame pending.";
         try
         {
-            EnsureOpen(device, required);
-            bool reusable = _hasFrame && previous is { IsDda: true, GpuTexture: not null } &&
-                previous.GpuDevice == device.NativePointer && previous.Bounds == _bounds && previous.GpuRevision == _revision;
-            var res = _duplication!.AcquireNextFrame(0, out var info, out var resource);
-            if (res == Vortice.DXGI.ResultCode.WaitTimeout)
+            EnsureDevice(device);
+            var usable = verifiedOutputs.Distinct().Where(x => x.Intersects(wanted)).ToArray();
+            if (!RenderingPolicy.CoversRegion(required, usable))
+                throw new InvalidOperationException("Required desktop area is not covered by verified DXGI outputs.");
+            // Padding is optional; do not capture unverified pixels or virtual desktop gaps.
+            var bounds = RenderingPolicy.CoversRegion(wanted, usable) ? wanted : required;
+            var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
+            if (selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
+                selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) > 16_000_000 ||
+                !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+                throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
+            foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).ToArray())
             {
-                if (reusable) { detail = "DXGI desktop unchanged; experimental GPU-direct."; return previous; }
-                return null;
+                _outputs[old].Dispose(); _outputs.Remove(old);
+                _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }
-            if (!res.Success) throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}");
+            bool ready = true;
+            uint accumulated = 0;
+            foreach (var region in selected)
+            {
+                if (!_outputs.TryGetValue(region, out var output))
+                {
+                    var duplicate = OpenOutput(_device!, region, out var actual);
+                    if (actual != region) { duplicate.Dispose(); throw new InvalidOperationException("DXGI output geometry changed."); }
+                    output = new OutputState(region, duplicate); _outputs.Add(region, output);
+                    _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
+                }
+                ready &= UpdateOutput(output, bounds, out uint frames);
+                accumulated += frames;
+            }
+            if (!ready) return null;
+            var key = bounds.ToString() + ":" + string.Join("|", selected.Select(x => $"{x}:{_outputs[x].Revision}"));
+            if (previous is { IsDda: true, GpuTexture: not null } && previous.GpuDevice == device.NativePointer &&
+                previous.GpuRevision == _revision && _lastKey == key)
+            {
+                detail = $"DXGI experimental GPU-direct unchanged; {selected.Length} output(s).";
+                return previous;
+            }
+            int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
+            long generation = _poolGeneration;
+            var texture = Rent(width, height);
+            bool published = false;
             try
             {
-                if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
-                if (reusable && info.LastPresentTime == 0)
-                { detail = "DXGI pointer-only frame; experimental GPU-direct."; return previous; }
-                using var frame = resource.QueryInterface<ID3D11Texture2D>();
-                int width = _bounds.Right - _bounds.Left, height = _bounds.Bottom - _bounds.Top;
-                if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
-                    frame.Description.Format != Format.B8G8R8A8_UNorm)
-                    throw new InvalidOperationException("Unexpected DXGI output texture geometry or format.");
-                long generation = _poolGeneration;
-                var texture = Rent(width, height);
-                bool published = false;
-                try
+                foreach (var region in selected)
                 {
-                    // Retain one complete desktop image in GPU memory. This
-                    // also allows moving the launcher over a static desktop
-                    // without needing a new desktop-present event.
-                    _context!.CopySubresourceRegion(texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
-                    _revision++;
-                    _hasFrame = true;
-                    detail = $"DXGI experimental GPU-direct; {width}x{height}; accumulated frames {info.AccumulatedFrames}.";
-                    newSnapshot = new DesktopSnapshot(_bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
-                        gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
-                    published = true;
-                    return newSnapshot;
+                    var part = RenderingPolicy.Intersect(bounds, region);
+                    int x = part.Left - region.Left, y = part.Top - region.Top;
+                    _context!.CopySubresourceRegion(texture, 0, (uint)(part.Left - bounds.Left), (uint)(part.Top - bounds.Top), 0,
+                        _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
                 }
-                finally { if (!published) Recycle(texture, generation); }
+                _revision++; _lastKey = key;
+                detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}.";
+                var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
+                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
+                published = true;
+                return snapshot;
             }
-            finally
-            {
-                resource?.Dispose();
-                _duplication.ReleaseFrame().CheckError();
-            }
+            finally { if (!published) Recycle(texture, generation); }
         }
         catch (Exception ex)
         {
-            newSnapshot?.ReleaseGpu();
             failed = true;
             detail = $"DXGI capture unavailable: {ex.Message} (0x{ex.HResult:X8}).";
             _journal.Write("DDA-CAPTURE", detail);
@@ -131,18 +218,14 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            if (_pool.Count > 0)
+            while (_pool.Count > 0)
             {
                 var tex = _pool[^1]; _pool.RemoveAt(_pool.Count - 1);
-                return tex;
+                if (tex.Description.Width == (uint)width && tex.Description.Height == (uint)height) return tex;
+                tex.Dispose();
             }
         }
-        return _device!.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
-        });
+        return _device!.CreateTexture2D(TextureDescription(width, height));
     }
 
     private void Recycle(ID3D11Texture2D texture, long generation)
@@ -156,18 +239,18 @@ internal sealed class DdaDesktopCapture
 
     internal void Close()
     {
-        if (_duplication == null && _context == null && _device == null) return;
-        _journal.Write("DDA-CAPTURE", $"Close duplication; output={_bounds}; revision={_revision}; hasFrame={_hasFrame}");
+        if (_device == null && _outputs.Count == 0) return;
+        _journal.Write("DDA-CAPTURE", $"Close duplication; outputs={_outputs.Count}; revision={_revision}");
         lock (_poolGate)
         {
             _poolGeneration++;
             foreach (var tex in _pool) tex.Dispose();
             _pool.Clear();
         }
-        _duplication?.Dispose(); _duplication = null;
+        foreach (var output in _outputs.Values) output.Dispose();
+        _outputs.Clear(); _lastKey = "";
         _context?.Dispose(); _context = null;
         _device?.Dispose(); _device = null;
-        _hasFrame = false; _bounds = default;
     }
 
     // The diagnostic uses a separate device on the same adapter. Its staging
