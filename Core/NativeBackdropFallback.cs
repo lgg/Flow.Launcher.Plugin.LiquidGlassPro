@@ -27,6 +27,11 @@ internal sealed class NativeBackdropFallback
         Mode = "WPF translucent tint";
         Detail = "Native material unavailable or not requested.";
         if (hwnd == IntPtr.Zero || SystemParameters.HighContrast) return;
+        if (Win32Interop.IsLayered(hwnd))
+        {
+            Detail = "Native Acrylic disabled on layered WPF windows to avoid rectangular spill.";
+            return;
+        }
 
         if (RenderingPolicy.SupportsSystemBackdrop(Environment.OSVersion.Version.Build, Win32Interop.IsLayered(hwnd)))
         {

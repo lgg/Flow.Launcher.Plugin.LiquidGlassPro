@@ -68,4 +68,9 @@ Check(RenderingPolicy.Intersect(primary, new PixelRegion(-10, 10, 100, 100)) == 
 Check(RenderingPolicy.Intersect(primary, new PixelRegion(-100, 10, -10, 100)).IsEmpty, "Off-monitor worker region is empty");
 Check(RenderingPolicy.IsCaptureRegionCovered(primary, new PixelRegion(10, 10, 100, 100)), "Single opaque window covers launcher");
 Check(!RenderingPolicy.IsCaptureRegionCovered(primary, new PixelRegion(-10, 10, 100, 100)), "Partial window overlap is not accepted as a backdrop");
+Check(RenderingPolicy.ResolveFrameBounds(1920, 1080, new PixelRegion(3840, -3, 5760, 1077), new PixelRegion(3832, -11, 5768, 1085)) == new PixelRegion(3840, -3, 5760, 1077), "Maximized window content maps to physical visible frame");
+Check(RenderingPolicy.ResolveFrameBounds(1936, 1096, new PixelRegion(3840, -3, 5760, 1077), new PixelRegion(3832, -11, 5768, 1085)) == new PixelRegion(3832, -11, 5768, 1085), "Allocated outer frame maps to outer bounds");
+Check(RenderingPolicy.ResolveFrameBounds(1910, 1000, primary) == null, "Unknown WGC geometry must not be stretched");
+Check(!RenderingPolicy.IsFrameSizeValid(0, 1080), "Empty content rejected");
+Check(!RenderingPolicy.IsFrameSizeValid(10000, 10000), "Oversized frame rejected");
 Console.WriteLine("Rendering policy checks passed.");
