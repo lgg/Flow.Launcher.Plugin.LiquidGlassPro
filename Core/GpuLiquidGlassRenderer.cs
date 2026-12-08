@@ -73,6 +73,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private IntPtr _monitor;
     private bool _usingDefaultAdapter;
     private bool _gdiOnly;
+    private DesktopSnapshot? _uploadedSnapshot;
     private long _presentedFrames;
     public long PresentedFrames => _presentedFrames;
     public string AdapterName { get; private set; } = "Not initialized";
@@ -318,6 +319,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _monitor = IntPtr.Zero;
         CaptureBackend = "None";
         LastFailure = "";
+        _uploadedSnapshot = null;
     }
 
     public bool RenderFrame(
@@ -327,7 +329,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int winPxH,
         double dpiScale,
         float sweepPos,
-        PluginSettings settings, bool force = false, bool gdiOnly = false)
+        PluginSettings settings, bool force = false, bool gdiOnly = false, DesktopSnapshot? snapshot = null)
     {
         if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
@@ -349,7 +351,12 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int virtualRight = virtualLeft + Win32Interop.GetSystemMetrics(78);
         int virtualBottom = virtualTop + Win32Interop.GetSystemMetrics(79);
         var desktop = new PixelRegion(virtualLeft, virtualTop, virtualRight, virtualBottom);
-        if (gdiOnly)
+        if (snapshot != null)
+        {
+            desktop = snapshot.Bounds;
+            if (!desktop.Contains(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH))) return false;
+        }
+        else if (gdiOnly)
         {
             if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified)) return false;
             var bounds = verified.Monitor;
@@ -367,7 +374,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             capW != _lastCapW || capH != _lastCapH;
         EnsureCaptureTargets(capW, capH);
         EnsureOutputTargets(winPxW, winPxH);
-        if (geometryChanged || force)
+        if (geometryChanged || force || !ReferenceEquals(_uploadedSnapshot, snapshot))
         {
             _hasCapture = false;
             _hasCapturedOnce = false;
@@ -380,18 +387,27 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         long nowMs = Environment.TickCount64;
         bool changed = false;
         bool pollCapture = settings.RefreshFps != 0 || force || geometryChanged || !_hasCapture;
-        if (pollCapture && useDxgi)
+        if (snapshot != null)
+        {
+            if (!_hasCapture || !ReferenceEquals(_uploadedSnapshot, snapshot))
+            {
+                changed = UploadSnapshot(snapshot, capture);
+                if (!changed) return false;
+            }
+        }
+        else if (pollCapture && useDxgi)
         {
             changed = CaptureViaDxgi(capLeft, capTop, capW, capH);
             if (!_hasCapture && !changed)
                 changed = CaptureGdiIfChanged(capLeft, capTop, capW, capH, true);
             if (!_dxgiSupported) useDxgi = false;
         }
-        if (pollCapture && !useDxgi && (!_hasCapture || geometryChanged || force || nowMs - _lastGdiTickMs >= 33))
+        if (snapshot == null && pollCapture && !useDxgi && (!_hasCapture || geometryChanged || force || nowMs - _lastGdiTickMs >= 33))
         {
             changed |= CaptureGdiIfChanged(capLeft, capTop, capW, capH, geometryChanged || !_hasCapture);
             _lastGdiTickMs = nowMs;
         }
+        _uploadedSnapshot = snapshot;
         _lastCapLeft = capLeft; _lastCapTop = capTop;
         _lastCapW = capW; _lastCapH = capH;
         if (!_hasCapture) { if (string.IsNullOrEmpty(LastFailure)) LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
@@ -425,6 +441,18 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _presentedFrames++;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
+        return true;
+    }
+
+    private unsafe bool UploadSnapshot(DesktopSnapshot snapshot, PixelRegion region)
+    {
+        if (_captureTex == null || _ctx11 == null || !snapshot.Bounds.Contains(region)) return false;
+        int offset = checked((region.Top - snapshot.Bounds.Top) * snapshot.Stride + (region.Left - snapshot.Bounds.Left) * 4);
+        fixed (byte* pixels = snapshot.Pixels)
+            _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
+        _hasCapture = true;
+        _hasCapturedOnce = false;
+        CaptureBackend = "Hidden-window desktop snapshot (static)";
         return true;
     }
 

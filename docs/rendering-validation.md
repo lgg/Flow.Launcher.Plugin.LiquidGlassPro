@@ -31,3 +31,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 - Move to another monitor and change DPI; a previous probe must not authorize capture on a different display. Spanning windows without WDA use the native/tint fallback.
 - Run `lg retry`, disable/re-enable the plugin, switch presets and close during the probe; confirm no markers or native material remain after detach.
 - Compare diagnostics with actual visual output, especially D3DImage on layered WPF windows and Windows 10 DisplayLink. Native API success is not proof of blur.
+
+## Static snapshot and diagnostics appearance
+
+- On Windows 10 with failed WDA, open over a patterned desktop. Verify `Static snapshot: True` and `capture: Hidden-window desktop snapshot (static)` or inspect the diagnostic reason if unavailable.
+- Move between monitors and reopen after a long pause; verify no image from the wrong display or stale snapshot is used. Change presets while open and confirm optical settings apply to the static background.
+- Run diagnostics with dark and light presets, check text contrast, copy/close buttons and native title bar; also verify Windows high contrast.

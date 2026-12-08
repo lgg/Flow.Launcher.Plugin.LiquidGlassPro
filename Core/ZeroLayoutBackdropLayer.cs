@@ -11,7 +11,9 @@ internal sealed class ZeroLayoutBackdropLayer : Decorator
 {
     protected override Size MeasureOverride(Size constraint)
     {
-        Child?.Measure(new Size(0, 0));
+        // Measure the image with the actual available width/height, but report zero
+        // to the host. A zero measure can collapse WPF Image before it is arranged.
+        Child?.Measure(constraint);
         return new Size(0, 0);
     }
 

@@ -46,4 +46,9 @@ Check(!RenderingPolicy.ProbeMarkerMatches(0xB135F1, 0xB135F1, 0xB135F1), "Self-c
 Check(!RenderingPolicy.ProbeMarkerMatches(0x111111, 0x222222, 0xB135F1), "Unproven marker rejected");
 Check(RenderingPolicy.MatchesColor(0xB235EF, 0xB135F1), "Minor color variation tolerated");
 Check(!RenderingPolicy.MatchesColor(0xB135E0, 0xB135F1), "Different color rejected");
+Check(RenderingPolicy.CanUseSnapshot(primary, new PixelRegion(10, 10, 100, 100), 0.1, 30), "Fresh snapshot covers visible region");
+Check(!RenderingPolicy.CanUseSnapshot(primary, new PixelRegion(10, 10, 100, 100), 31, 30), "Stale snapshot rejected on open");
+Check(!RenderingPolicy.CanUseSnapshot(primary, new PixelRegion(-10, 10, 100, 100), 0.1, 30), "Snapshot cannot cover spanning window");
+Check(!RenderingPolicy.CanUseSnapshot(primary, new PixelRegion(-100, 10, -10, 100), 0.1, 30), "Snapshot cannot cover other monitor");
+Check(!RenderingPolicy.CanUseSnapshot(primary, new PixelRegion(10, 10, 100, 100), -1, 30), "Invalid snapshot age rejected");
 Console.WriteLine("Rendering policy checks passed.");

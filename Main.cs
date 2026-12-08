@@ -183,7 +183,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             string report = _controller?.GetDiagnostics() ?? "Renderer is not initialized.";
-            var dialog = new DiagnosticsWindow(report);
+            var dialog = new DiagnosticsWindow(report, _settings.StyleMode == GlassStyleMode.DarkGlass);
             dialog.Show();
             dialog.Activate();
         }));
