@@ -410,6 +410,23 @@ Check(bench.Summary().Contains("async fallback=True"), "Benchmark records fallba
 Check(bench.Advance(25000) && bench.Current.Name == "crop" && bench.Summary().Contains("async fallback=False"), "Benchmark advances and resets per-mode flags");
 var mixed = System.Text.Json.JsonSerializer.Deserialize<PluginSettings>("{\"DdaLowLatency\":false,\"DdaDirectOverride\":true,\"DdaCompactOverride\":true}")!;
 Check(!mixed.DdaWait && mixed.DdaDirect && mixed.DdaCompact, "Mixed persisted options retain independent settings");
+var pausedBench = new PerformanceBenchmark(0);
+Check(!pausedBench.Add(6000, 1, 50, 40, (50,16,20,33,1,0)), "Partial benchmark recorded");
+pausedBench.Pause();
+Check(!pausedBench.Add(100000, 94, 999, 999, (1,1,1,1,0,0)) && pausedBench.MeasuredSeconds == 1, "Hidden time never enters benchmark");
+pausedBench.Resume(100000);
+Check(pausedBench.Index == 0 && pausedBench.MeasurementRemaining == 19 && pausedBench.WarmupRemaining(100000) == 5, "Resume keeps stage progress and rewarms");
+Check(!pausedBench.Add(104000, 1, 999, 999, (1,1,1,1,0,0)) && pausedBench.MeasuredSeconds == 1, "Resume warmup excluded");
+Check(!pausedBench.Add(106000, 1, 50, 40, (50,16,20,33,1,0)) && pausedBench.MeasuredSeconds == 2, "Resume continues measured time");
+Check(PerformanceBenchmark.MatchesQuery(" LG benchmark ", "lg benchmark") &&
+    !PerformanceBenchmark.MatchesQuery("lg be", "lg benchmark") &&
+    !PerformanceBenchmark.MatchesQuery("", "lg benchmark"), "Exact active command detects query erasure");
+Check(PerformanceBenchmark.DecideQuery(false, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Hidden query clearing pauses instead of cancelling");
+Check(PerformanceBenchmark.DecideQuery(true, false, true, false, false) == PerformanceBenchmark.QueryAction.Wait, "Reopen with cleared query remains paused");
+Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen on same query resumes");
+Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Cancel, "Erasing visible active query cancels");
+Check(PerformanceBenchmark.DecideQuery(true, false, false, true, false) == PerformanceBenchmark.QueryAction.Wait &&
+    PerformanceBenchmark.DecideQuery(true, false, false, true, true) == PerformanceBenchmark.QueryAction.Cancel, "Canonical query selection has bounded wait");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }
