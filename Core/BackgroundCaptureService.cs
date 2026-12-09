@@ -93,7 +93,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long pendingSince = Environment.TickCount64;
                 long lastRefreshRevision = request.RefreshRevision;
                 PixelRegion lastRequired = request.Required, lastRegion = request.Region;
-                double next = 0;
+                double next = 0, lastProducedMs = double.NegativeInfinity;
                 var clock = Stopwatch.StartNew();
                 while (epoch == Volatile.Read(ref _epoch))
                 {
@@ -133,11 +133,16 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (snapshot != null)
                     {
                         pendingSince = Environment.TickCount64;
+                        lastProducedMs = clock.Elapsed.TotalMilliseconds;
                         Interlocked.Increment(ref _streamProduced);
                         PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed)));
                     }
                     else if (_dda.LastCaptureUnchanged)
+                    {
                         pendingSince = Environment.TickCount64;
+                        double after = clock.Elapsed.TotalMilliseconds;
+                        next = RenderingPolicy.NextEmptyDdaPoll(next, after, interval, after - lastProducedMs);
+                    }
                     else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {
                         PublishDdaPacket(epoch, new(current.Generation, new(null, false, detail, elapsed, true)));

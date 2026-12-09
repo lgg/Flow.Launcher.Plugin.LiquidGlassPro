@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+    paths:
+      - plugin.json
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -43,10 +50,22 @@ jobs:
           Copy-Item -Path "Images" -Destination "./publish/" -Recurse -Force
           Compress-Archive -Path "./publish/*" -DestinationPath "Flow.Launcher.Plugin.LiquidGlassPro.zip" -Force
 
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content plugin.json -Raw | ConvertFrom-Json).Version
+          $projectVersion = ([xml](Get-Content Flow.Launcher.Plugin.LiquidGlassPro.csproj -Raw)).Project.PropertyGroup.Version
+          if ($version -ne $projectVersion) { throw 'Plugin and project versions differ' }
+          if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "v$version") { throw 'Tag and plugin versions differ' }
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: Flow.Launcher.Plugin.LiquidGlassPro.zip
           generate_release_notes: true
         env:

@@ -255,4 +255,9 @@ try
     }
 }
 finally { try { Directory.Delete(journalRoot, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+Check(Math.Abs(RenderingPolicy.NextEmptyDdaPoll(16, 0, 1000.0 / 60, 10) - 1000.0 / 120) < 0.001, "Active 60 FPS desktop retries an empty acquisition between presentation deadlines");
+Check(RenderingPolicy.NextEmptyDdaPoll(16, 0, 1000.0 / 60, 300) == 16, "Static desktop retains normal capture rate");
+Check(RenderingPolicy.NextEmptyDdaPoll(33, 0, 1000.0 / 30, 10) == 33, "Low FPS presets retain their polling budget");
+Check(RenderingPolicy.NextEmptyDdaPoll(1, 0, 1000.0 / 60, 10) == 1, "An empty retry cannot delay an earlier deadline");
+Check(!RenderingPolicy.DeferWgc(false, true, RenderingPolicy.DdaPreferenceMs, RenderingPolicy.DdaPreferenceMs), "DXGI preference has a finite fallback deadline");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

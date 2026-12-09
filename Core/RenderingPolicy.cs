@@ -201,6 +201,14 @@ internal static class RenderingPolicy
     internal const double SourceKeepAliveMs = 750;
     internal const double TransitionHoldMs = 750;
     internal const int MaximumBackgroundFps = 60;
+    internal const double DdaPreferenceMs = 2000;
+
+    // Retry an empty nonblocking acquisition half a frame later while the
+    // desktop is active. Successful acquisitions keep the requested cadence;
+    // stationary desktops do not incur the additional polling.
+    internal static double NextEmptyDdaPoll(double next, double now, double interval, double sinceProducedMs) =>
+        interval <= 1000.0 / 60 + 0.01 && sinceProducedMs >= 0 && sinceProducedMs < 250
+            ? Math.Min(next, now + interval / 2) : next;
     internal const int SnapshotPaddingPx = 128;
     internal const int WindowCaptureFirstFrameTimeoutMs = 500;
     internal const double SnapshotAutoIntervalMs = 1000.0 / MaximumBackgroundFps;
