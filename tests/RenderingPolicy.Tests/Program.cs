@@ -583,6 +583,15 @@ Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0
 Check(Math.Abs(RenderingPolicy.AlignCaptureDeadline(20, 10, 2, 16, 2)-21.5)<.001,
     "Phase alignment correction is bounded");
 Check(RenderingPolicy.AlignCaptureDeadline(20, 10, 100, 16, 2)==20, "Stale pulse cannot alter capture cadence");
+var arrivals = new WgcArrivalLatch();
+Check(!arrivals.Pending && !arrivals.Consume(), "No empty WGC event work");
+Parallel.For(0, 100, _ => arrivals.Signal());
+Check(arrivals.Pending && arrivals.Signals == 100 && arrivals.Consume() && !arrivals.Pending, "WGC notifications coalesce into one pending drain");
+arrivals.Signal();
+Check(arrivals.Pending && WgcArrivalLatch.ShouldRequest(true, true, false, 1, true), "New arrival wakes next eligible worker");
+Check(!WgcArrivalLatch.ShouldRequest(true, false, false, 20, true) &&
+    WgcArrivalLatch.ShouldRequest(true, false, false, 125, true) &&
+    WgcArrivalLatch.ShouldRequest(true, false, true, 0, true), "Idle capture uses watchdog, explicit geometry overrides");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

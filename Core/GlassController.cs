@@ -767,7 +767,9 @@ internal sealed class GlassController : IDisposable
     }
 
     private bool SnapshotRefreshDue(double now) =>
-        !_snapshotCaptureInProgress && (!_backgroundCapture.DdaStreamActive || _snapshotRefreshPending) && RenderingPolicy.ShouldRefreshSnapshot(CanCapture, _logicalVisible, _snapshotRefreshPending,
+        !_snapshotCaptureInProgress && (!_backgroundCapture.DdaStreamActive || _snapshotRefreshPending) &&
+        (_ddaVerified || WgcArrivalLatch.ShouldRequest(_settings.ExperimentalWgcEvents, _backgroundCapture.WgcFramePending, _snapshotRefreshPending,
+            now - _lastSnapshotAttemptMs, _desktopSnapshot?.IsLive == true)) && RenderingPolicy.ShouldRefreshSnapshot(CanCapture, _logicalVisible, _snapshotRefreshPending,
             _snapshotRefreshDueMs, _settings.LiveWindowBackgroundRefresh && !SystemParameters.HighContrast,
             _settings.RefreshFps, _lastSnapshotAttemptMs, now, _consecutiveCaptureFailures);
 
@@ -1384,7 +1386,8 @@ internal sealed class GlassController : IDisposable
                 (windowRegion.Top + windowRegion.Bottom) / 2) : null;
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
                 _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device,
-                _settings.BackgroundSource == BackgroundSourceMode.MonitorGraphicsCapture ? monitor : IntPtr.Zero);
+                _settings.BackgroundSource == BackgroundSourceMode.MonitorGraphicsCapture ? monitor : IntPtr.Zero,
+                _settings.ExperimentalWgcEvents);
             if (task == null) { _snapshotCaptureInProgress = false; return; }
             _ = CompleteSnapshotCaptureAsync(task, generation, hwnd, _window!.Dispatcher);
         }
@@ -2328,6 +2331,7 @@ internal sealed class GlassController : IDisposable
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             "DirectComposition production backend: unsupported — " + DirectCompositionHostPolicy.UnsupportedReason(_window?.AllowsTransparency == true, false, true, true, _pixelWidth, _pixelHeight),
+            $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
             $"DDA capture copies={_backgroundCapture.DdaCaptureWork.Copies}; bytes={_backgroundCapture.DdaCaptureWork.Bytes}; direct ROI frames={_backgroundCapture.DirectRoiFrames}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",

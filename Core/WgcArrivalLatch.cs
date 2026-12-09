@@ -1,0 +1,17 @@
+namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+// Callbacks only signal; all frame acquisition and disposal stays on the owner worker.
+internal sealed class WgcArrivalLatch
+{
+    private long _signaled, _consumed;
+    internal long Signals => Interlocked.Read(ref _signaled);
+    internal bool Pending => Signals != Interlocked.Read(ref _consumed);
+    internal void Signal() => Interlocked.Increment(ref _signaled);
+    internal bool Consume()
+    {
+        long current = Signals;
+        return Interlocked.Exchange(ref _consumed, current) != current;
+    }
+    internal static bool ShouldRequest(bool enabled, bool pending, bool forced, double ageMs, bool hasFrame)
+        => !enabled || pending || forced || !hasFrame || ageMs >= 125;
+}

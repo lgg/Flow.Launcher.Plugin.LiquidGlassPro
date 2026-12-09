@@ -328,15 +328,19 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal BackgroundCaptureService(DiagnosticJournal journal, GpuAccessGate? gpuAccess = null)
     {
         _gpuAccess = gpuAccess ?? new GpuAccessGate();
-        _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal, _gpuAccess);
+        _journal = journal; _capture = new WindowGraphicsCapture(journal, _gpuAccess); _dda = new DdaDesktopCapture(journal, _gpuAccess);
     }
     private int _busy, _stopRequested = 1, _disposed;
     private long _epoch;
+    internal bool WgcFramePending => _capture.FramePending;
+    internal long WgcArrivals => _capture.Arrivals;
+    internal long WgcFrames => _capture.Frames;
+    internal (long Copies, long Bytes) WgcCopyWork => _capture.CopyWork;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
         PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice,
-        IntPtr monitorWgc = default)
+        IntPtr monitorWgc = default, bool eventDriven = false)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -347,7 +351,6 @@ internal sealed class BackgroundCaptureService : IDisposable
         {
             lock (_gate)
             {
-                using var access = _gpuAccess.EnterWorker();
                 IntPtr oldContext = IntPtr.Zero;
                 bool initialized = false;
                 var clock = Stopwatch.StartNew();
@@ -369,6 +372,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         _lastMode = false;
                     }
                     _dda.Close();
+                    _capture.BeginRequest(eventDriven);
                     bool Canceled() => epoch != Volatile.Read(ref _epoch);
                     bool monitorHandled = false;
                     snapshot = null; detail = "";
