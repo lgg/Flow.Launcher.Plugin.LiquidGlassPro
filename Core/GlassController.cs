@@ -121,6 +121,7 @@ internal sealed class GlassController : IDisposable
     private string _benchmarkQuery = "", _benchmarkStatus = "";
     private bool _benchmarkAwaitingQuery;
     private double _benchmarkQueryDeadline;
+    private double _quickDeadline;
     private PixelRegion _benchmarkWindow, _benchmarkStageWindow, _benchmarkMonitorBounds;
     private double _benchmarkDpi;
     private bool _benchmarkRelocated;
@@ -1926,6 +1927,7 @@ internal sealed class GlassController : IDisposable
     {
         _benchmarkAwaitingQuery = true;
         _benchmarkQueryDeadline = _frameClock.Elapsed.TotalMilliseconds + 3000;
+        if (_benchmark?.Quick == true) _quickDeadline = _frameClock.Elapsed.TotalMilliseconds + PerformanceBenchmark.QuickLimitSeconds * 1000;
         try { _api.ChangeQuery(_benchmarkQuery, true); }
         catch (Exception ex)
         {
@@ -2035,6 +2037,16 @@ internal sealed class GlassController : IDisposable
         double now = _frameClock.Elapsed.TotalMilliseconds;
         if (benchmark != null)
         {
+            if (benchmark.Quick && (!benchmark.Paused || _benchmarkAwaitingQuery) && now >= _quickDeadline)
+            {
+                if (benchmark.MeasuredSeconds > 0 && benchmark.CompletedStages == benchmark.Index)
+                {
+                    benchmark.MarkFallback();
+                    _benchmarkResults += $"Timed-out stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + Environment.NewLine;
+                }
+                CancelBenchmark("quick time limit", BenchmarkVisible);
+                return;
+            }
             var action = PerformanceBenchmark.DecideQuery(visible, matches, benchmark.Paused,
                 _benchmarkAwaitingQuery, now >= _benchmarkQueryDeadline);
             if (action == PerformanceBenchmark.QueryAction.Pause) PauseBenchmark(visible ? "query changed" : "window hidden");
@@ -2115,7 +2127,8 @@ internal sealed class GlassController : IDisposable
         var original = _benchmarkOriginal!;
         int total = _benchmark.TotalStages;
         bool choiceAvailableForCompletion = false;
-        if (reason == "complete")
+        bool exportResults = reason == "complete" || reason == "quick time limit";
+        if (exportResults)
         {
             var choice = _benchmarkRelocated ? null : _benchmark.BestChoice();
             if (choice != null)
@@ -2129,7 +2142,7 @@ internal sealed class GlassController : IDisposable
             }
             _benchmarkResults += (_benchmarkRelocated ? "Recommendation unavailable: window position changed; compare stages only if the background workload was equivalent." : _benchmark.Recommendation()) + Environment.NewLine;
             _lastCompletedBenchmark = $"{DateTimeOffset.UtcNow:O}; {typeof(GlassController).Assembly.GetName().Version}; " +
-                $"requested profile={(_benchmark.Quick ? "quick-" : "")}{(_benchmarkFull ? "full" : "compact")}; actual window={_benchmarkWindow.Right - _benchmarkWindow.Left}x{_benchmarkWindow.Bottom - _benchmarkWindow.Top}; stages={total}" +
+                $"requested profile={(_benchmark.Quick ? "quick-" : "")}{(_benchmarkFull ? "full" : "compact")}; actual window={_benchmarkWindow.Right - _benchmarkWindow.Left}x{_benchmarkWindow.Bottom - _benchmarkWindow.Top}; stages={_benchmark.CompletedStages}/{total}; outcome={reason}" +
                 Environment.NewLine + _benchmarkResults;
             if (!BenchmarkHistory.Save(_journal.RootPath, _lastCompletedBenchmark))
                 Trace("BENCHMARK", "Completed report could not be saved to disk; kept in memory.");
@@ -2137,23 +2150,30 @@ internal sealed class GlassController : IDisposable
                 typeof(GlassController).Assembly.GetName().Version?.ToString() ?? "unknown",
                 (_benchmark.Quick ? "quick" : _benchmark.Optics ? "optics" : _benchmark.Sources ? "sources" : "render") + (_benchmarkFull ? "-full" : "-compact"),
                 _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top,
-                _benchmarkDpi, _benchmarkRelocated, _benchmarkRelocated ? "Unavailable: relocated" : _benchmark.Recommendation(), Stopwatch.Frequency, _benchmark.Measurements, _benchmark.Quick ? GetDiagnostics() : null, _benchmark.WarmupSeconds, _benchmark.MeasurementSeconds);
+                _benchmarkDpi, _benchmarkRelocated, _benchmarkRelocated ? "Unavailable: relocated" : _benchmark.Recommendation(), Stopwatch.Frequency, _benchmark.Measurements, _benchmark.Quick ? CaptureQuickDiagnostics() : null, _benchmark.WarmupSeconds, _benchmark.MeasurementSeconds, total, reason);
             if (!BenchmarkHistory.SaveExport(_journal.RootPath, export))
                 Trace("BENCHMARK", "JSON/CSV export could not be saved completely.");
         }
+        int completed = _benchmark.CompletedStages;
         _benchmark = null; _benchmarkOriginal = null; _benchmarkAdvanceQueued = false;
         _savedBenchmark = null; ClearBenchmarkCheckpoint();
         _benchmarkModeApplied = _benchmarkAwaitingQuery = false;
         _settings = original; ResetCompositionClock();
-        _benchmarkStatus = reason == "complete" ? $"Complete {total}/{total} · {(choiceAvailableForCompletion ? "apply or view report" : "lg test last")}" : $"Stopped · {reason}";
+        _benchmarkStatus = reason == "complete" ? $"Complete {total}/{total} · {(choiceAvailableForCompletion ? "apply or view report" : "lg test last")}" : exportResults ? $"Time limit · {completed}/{total} · lg test last" : $"Stopped · {reason}";
         _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
         Trace("BENCHMARK", $"Finished: {reason}; original settings restored.");
         if (apply) UpdateSettings(original);
-        if (reason == "complete" && BenchmarkVisible && BenchmarkQueryMatches)
+        if (exportResults && BenchmarkVisible && BenchmarkQueryMatches)
         {
             try { _api.ChangeQuery(_benchmarkQuery, true); }
             catch (Exception ex) { Trace("BENCHMARK", $"Result refresh failed: {ex.Message}"); }
         }
+    }
+
+    private string CaptureQuickDiagnostics()
+    {
+        try { return GetDiagnostics(); }
+        catch (Exception ex) { return "Diagnostic snapshot unavailable: " + ex.GetType().Name; }
     }
 
     private void RecordBenchmark(double now, double seconds, int optical, int accepted,

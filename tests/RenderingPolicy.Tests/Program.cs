@@ -548,7 +548,7 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var quickBench = new PerformanceBenchmark(0, quick: true);
-Check(quickBench.TotalStages == 21 && quickBench.Remaining(0) == 294 && quickBench.MeasurementSeconds == 9, "Quick profile covers all 21 modes within five minutes nominally");
+Check(quickBench.TotalStages == 21 && quickBench.Remaining(0) == 294 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 21 modes within five minutes nominally");
 var quickNames = new List<string>();
 for (int stage = 0; stage < quickBench.TotalStages; stage++)
 {
@@ -567,6 +567,7 @@ for (int stage = 0; stage < quickBench.TotalStages; stage++)
 Check(quickNames.Distinct().Count() == 21 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
 var quickPartial = new PerformanceBenchmark(0, quick: true);
 quickPartial.Add(6000, 1, 50, 45, (50,16,20,33,1,0));
+Check(quickPartial.Recommendation().StartsWith("Incomplete quick screening"), "Incomplete quick results are explicitly identified");
 var quickRestored = PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint(), 100000);
 Check(quickRestored is { Quick: true, Paused: true, MeasurementSeconds: 9 } && quickRestored.MeasuredSeconds == 1, "Quick checkpoint restores timing and progress");
 Check(PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint() with { Cycles = 2 }, 0) == null, "Reject multi-cycle quick checkpoints");

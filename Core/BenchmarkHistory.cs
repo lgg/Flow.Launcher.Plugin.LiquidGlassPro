@@ -111,7 +111,7 @@ internal static class BenchmarkHistory
 
     internal sealed record Export(int Version, DateTimeOffset CompletedAt, string PluginVersion, string Profile,
         int Width, int Height, double Dpi, bool Relocated, string Recommendation, long QpcFrequency,
-        PerformanceBenchmark.Measurement[] Stages, string? Diagnostics = null, int WarmupSeconds = 5, int MeasurementSeconds = 20);
+        PerformanceBenchmark.Measurement[] Stages, string? Diagnostics = null, int WarmupSeconds = 5, int MeasurementSeconds = 20, int PlannedStages = 0, string CompletionReason = "complete");
 
     internal static bool SaveExport(string root, Export report)
     {

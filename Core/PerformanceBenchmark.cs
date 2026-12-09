@@ -60,6 +60,7 @@ internal sealed class PerformanceBenchmark
     internal bool Quick { get; }
     internal bool CurrentSources => Sources || (Quick && Index >= Modes.Length && Index < Modes.Length + SourceModes.Length);
     internal bool CurrentOptics => Optics || (Quick && Index >= Modes.Length + SourceModes.Length);
+    internal const int QuickLimitSeconds = 350;
     internal int WarmupSeconds => 5;
     internal int MeasurementSeconds => Quick ? 9 : 20;
     internal void ApplyCurrentTo(PluginSettings settings)
@@ -273,7 +274,7 @@ internal sealed class PerformanceBenchmark
         return run;
     }
 
-    internal string Recommendation() => Quick ? "Quick screening only: compare render, capture and optics groups separately; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
+    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? "Incomplete quick screening: " : "Quick screening only: ") + " compare render, capture and optics groups separately; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
         ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)
