@@ -22,7 +22,7 @@ internal sealed class ResourceViewCache<T> : IDisposable where T : class, IDispo
         Misses++;
         // A single oversized view is retained until the next use. Never return
         // an already disposed object, and never cache more than one such view.
-        while (_items.Count > 0 && (_items.Count >= _limit || _pixels + pixels > _budget))
+        while (_items.Count > 0 && (_items.Count >= _limit || pixels > _budget - _pixels))
         {
             var old = _items[0]; _items.RemoveAt(0); _pixels -= old.Pixels; old.Value.Dispose();
         }

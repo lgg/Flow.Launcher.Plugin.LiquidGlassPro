@@ -87,7 +87,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(tests, term, "Pause performance benchmark", "Keep completed stages and measured progress", "benchmark pause", 142,
             () => { _controller?.RequestBenchmarkPause(); return false; });
         AddResult(tests, term, "Resume performance benchmark", "Continue the existing profile after warmup", "benchmark resume", 141,
-            () => { _controller?.RequestBenchmarkResume(); return false; });
+            () => { _controller?.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
         AddResult(tests, term, "Stop performance benchmark", "Discard unfinished run and restore original settings", "benchmark stop", 140,
             () => { _controller?.StopBenchmark(); return false; });
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
@@ -99,16 +99,21 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return applyResults;
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
+        if (testScope && term == "benchmark running") return BenchmarkMeasurementResults(query);
+        if (testScope && (term is "benchmark optics" or "benchmark optics repeat"))
+            return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, optics: true);
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Performance benchmark", "Eight modes, compact window; Enter starts/resumes, Esc pauses",
+        AddResult(tests, term, "Performance benchmark", "Eleven modes, compact window; explicit start, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
         AddResult(tests, term, "Performance benchmark — repeat", "Two cycles in opposite order",
             "benchmark repeat", 158, () => { StartBenchmark(query, false, 2); return false; });
+        AddResult(tests, term, "Optics benchmark", "Original vs Optimized, identical appearance and capture settings", "benchmark optics", 154,
+            () => { StartBenchmark(query, false, 1, optics: true); return false; });
         AddResult(tests, term, "Capture source benchmark", "Auto, WGC windows, WGC monitor; report actual backend and fallback", "benchmark sources", 156,
             () => { StartBenchmark(query, false, 1, sources: true); return false; });
         AddResult(tests, term, "Capture source benchmark — repeat", "Two reversed-order source cycles", "benchmark sources repeat", 155,
@@ -160,12 +165,18 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddToggle(results, query, term, "ddasinglepoll", "DXGI single poll per frame",
             "Skip intermediate empty-poll retries; compare capture freshness and contention", "single poll capture", 125,
             () => _settings.DdaSinglePoll, value => _settings.DdaSinglePoll = value);
+        AddToggle(results, query, term, "ddaroi", "Direct DXGI ROI (experimental)",
+            "One capture copy for settled compact single-output regions; otherwise use compositor", "region capture", 125,
+            () => _settings.ExperimentalDirectRoi, value => _settings.ExperimentalDirectRoi = value);
         AddToggle(results, query, term, "ddadirect", "Direct GPU snapshot sampling",
             "Skip intermediate crop copy; reuse SRV", "direct texture", 125,
             () => _settings.DdaDirect, value => _settings.DdaDirect = value);
         AddToggle(results, query, term, "asyncgpu", "Async optical GPU trial",
             "Dedicated GPU command worker with bounded private frame slots; experimental", "optical worker", 125,
             () => _settings.ExperimentalAsyncOptical, value => _settings.ExperimentalAsyncOptical = value);
+        AddToggle(results, query, term, "optimizedoptics", "Optimized optics (experimental)",
+            "Separate shader variant; Original remains default", "optics shader", 125,
+            () => _settings.ExperimentalOptimizedOptics, value => _settings.ExperimentalOptimizedOptics = value);
         AddToggle(results, query, term, "compclock", "Compositor-aligned clock",
             "Independent timer with late-tick compositor assistance", "compositor", 125,
             () => _settings.ExperimentalCompositionPacing, value => _settings.ExperimentalCompositionPacing = value);
@@ -283,7 +294,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (route.Scope == CommandScope.Root) return basic;
         if (route.Scope == CommandScope.Test) return tests;
         results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddaroi", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
@@ -301,28 +312,46 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return term is "benchmark" or "bench" or "benchmark full" or "benchmark repeat" or "benchmark full repeat";
     }
 
-    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false)
+    private static string BenchmarkQuery(Query query) =>
+        (string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword) + " test benchmark running";
+
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false) =>
+        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics);
+
+    private List<Result> BenchmarkMeasurementResults(Query query)
     {
-        string keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword;
-        string command = keyword + " test benchmark" + (sources ? " sources" : full ? " full" : "") + (cycles > 1 ? " repeat" : "");
-        _controller?.StartBenchmark(command, cycles, full, sources);
+        var results = new List<Result>();
+        if (_controller?.HasBenchmark != true)
+        {
+            AddRecommendation(results, query);
+            AddResult(results, "", "View benchmark report", "Completed results; use lg test benchmark to select a new profile", "", 160, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
+            return results;
+        }
+        int rows = _controller.BenchmarkFull ? 7 : 1;
+        for (int i = 0; i < rows; i++)
+            AddResult(results, "", i == 0 ? "Benchmark measurement" : $"Measurement row {i + 1}",
+                "Keep the launcher stationary · use lg test benchmark resume to continue", "", 160 - i, () => false);
+        return results;
     }
 
-    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false)
+    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false, bool optics = false)
     {
         var results = new List<Result>();
         AddRecommendation(results, query);
-        if (results.Count > 0) AddResult(results, "", "View benchmark report", "Read the last completed results", "", 190, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
-        Func<bool> execute = () => { StartBenchmark(query, full, cycles, sources); return false; };
-        AddResult(results, "", (sources ? "Capture source benchmark" : "Performance benchmark") + (full ? " — full window" : ""),
-            $"{cycles} cycle(s) · Enter starts/resumes · Esc pauses · keep stationary", "", 160, execute);
-        if (full)
+        AddResult(results, "", "View benchmark report", "Read the last completed results", "", 150, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
+        if (_controller?.HasBenchmark == true)
         {
-            for (int i = 1; i < Math.Min(7, PerformanceBenchmark.Modes.Length); i++)
-            {
-                var mode = PerformanceBenchmark.Modes[i];
-                AddResult(results, "", $"Stage {i + 1}: {mode.Name}", "Part of the same benchmark · Enter starts/resumes the run", "", 160 - i, execute);
-            }
+            AddResult(results, "", "Resume benchmark", "Continue unfinished session after warmup", "", 210,
+                () => { _controller.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
+            AddResult(results, "", "Pause benchmark", "Restore original rendering options and save progress", "", 145,
+                () => { _controller.RequestBenchmarkPause(); return false; });
+            AddResult(results, "", "Stop benchmark", "Discard unfinished session; completed report is retained", "", 140,
+                () => { _controller.StopBenchmark(); return false; });
+        }
+        else
+        {
+            AddResult(results, "", "Start new " + (optics ? "optics benchmark" : sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
+                $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics); return false; });
         }
         return results;
     }
@@ -331,7 +360,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     {
         if (_controller?.BenchmarkChoice is not { } choice) return;
         AddResult(results, "", $"Apply recommended configuration: {choice.Mode.Name}",
-            "Save measured capture and rendering options; visual settings unchanged", "", 200, () =>
+            "Save measured capture and rendering options · " + _controller.RecommendationProvenance, "", 200, () =>
             {
                 Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
                 {

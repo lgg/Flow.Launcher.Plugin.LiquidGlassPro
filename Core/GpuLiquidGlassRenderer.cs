@@ -69,7 +69,11 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
 
     private ID3D11VertexShader? _fullscreenVS;
     private ID3D11PixelShader? _blurPS;
-    private ID3D11PixelShader? _liquidGlassPS;
+    private ID3D11PixelShader? _liquidGlassPS, _optimizedGlassPS;
+    private byte[]? _optimizedGlassBytecode;
+    private bool _optimizedCompileAttempted;
+    internal bool OptimizedOpticsAvailable => _optimizedGlassPS != null;
+    internal string OpticsStatus { get; private set; } = "Original";
     private ID3D11SamplerState? _linearClamp;
     private ID3D11Buffer? _blurCB;
     private ID3D11Buffer? _glassCB;
@@ -78,7 +82,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private IDXGIOutputDuplication? _duplication;
     private RawRect _outputBounds;
     private IntPtr _monitor;
-    private bool _usingDefaultAdapter;
+    private bool _usingDefaultAdapter, _forceDefaultAdapter;
     private byte[]? _vsBytecode, _blurBytecode, _glassBytecode;
     private int _blurW, _blurH;
     private double _lastSubmitMs;
@@ -92,8 +96,10 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private bool _gdiOnly;
     private DesktopSnapshot? _uploadedSnapshot;
     private readonly ResourceViewCache<ID3D11ShaderResourceView> _directViews = new(6, 8_000_000);
-    internal string DirectViewDiagnostics => $"SRV cache hits={_directViews.Hits}; misses={_directViews.Misses}";
+    internal string DirectViewDiagnostics => $"SRV cache hits={_directViews.Hits}; misses={_directViews.Misses}; idle renderer texture bytes={_surfaceCache.TotalCost + _fullCaptureCache.TotalCost + _halfCaptureCache.TotalCost}";
     private bool _lastDirectSampling, _directSamplingFailed;
+    internal bool IsDirectSampling => _lastDirectSampling;
+    internal bool AsyncOpticalActive => _asyncOptical != null && !_asyncFailed;
     internal long DirectSamples { get; private set; }
     private static readonly Vector4 IdentityUv = new(0, 0, 1, 1);
     private void ClearDirectView()
@@ -111,6 +117,10 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     }
     private long _presentedFrames;
     internal long LastPresentedSourceAt { get; private set; }
+    internal long LastPresentedFrameId { get; private set; }
+    private long _opticalSubmissions, _cropCopies, _cropBytes, _sharedCopies, _sharedBytes;
+    internal (long Optical, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes) WorkCounters =>
+        (Interlocked.Read(ref _opticalSubmissions), _cropCopies, _cropBytes, _sharedCopies, _sharedBytes);
     public long PresentedFrames => _presentedFrames;
     public string AdapterName { get; private set; } = "Not initialized";
     public string CaptureBackend { get; private set; } = "None";
@@ -206,30 +216,38 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
     }
 
-    private readonly SizedResourceCache<CachedSurface> _surfaceCache = new(3, 3_000_000);
-    private sealed record CachedCapture(ID3D11Texture2D Capture, ID3D11ShaderResourceView CaptureView,
-        ID3D11Texture2D Horizontal, ID3D11RenderTargetView HorizontalTarget, ID3D11ShaderResourceView HorizontalView,
-        ID3D11Texture2D Vertical, ID3D11RenderTargetView VerticalTarget, ID3D11ShaderResourceView VerticalView) : IDisposable
+    private readonly SizedResourceCache<CachedSurface> _surfaceCache = new(3, 24_000_000);
+    private CachedSurface? _pendingSurface;
+    private int _pendingWidth, _pendingHeight;
+    private sealed record CachedCapture(ID3D11Texture2D? Capture, ID3D11ShaderResourceView? CaptureView,
+        ID3D11Texture2D? Horizontal, ID3D11RenderTargetView? HorizontalTarget, ID3D11ShaderResourceView? HorizontalView,
+        ID3D11Texture2D? Vertical, ID3D11RenderTargetView? VerticalTarget, ID3D11ShaderResourceView? VerticalView) : IDisposable
     {
         public void Dispose()
         {
-            CaptureView.Dispose(); Capture.Dispose();
-            HorizontalView.Dispose(); HorizontalTarget.Dispose(); Horizontal.Dispose();
-            VerticalView.Dispose(); VerticalTarget.Dispose(); Vertical.Dispose();
+            CaptureView?.Dispose(); Capture?.Dispose();
+            HorizontalView?.Dispose(); HorizontalTarget?.Dispose(); Horizontal?.Dispose();
+            VerticalView?.Dispose(); VerticalTarget?.Dispose(); Vertical?.Dispose();
         }
     }
 
-    private readonly SizedResourceCache<CachedCapture> _fullCaptureCache = new(6, 4_000_000);
-    private readonly SizedResourceCache<CachedCapture> _halfCaptureCache = new(6, 4_000_000);
+    private readonly SizedResourceCache<CachedCapture> _fullCaptureCache = new(6, 24_000_000);
+    private readonly SizedResourceCache<CachedCapture> _halfCaptureCache = new(6, 24_000_000);
     internal int CaptureAllocations { get; private set; }
     internal int CaptureCacheHits { get; private set; }
 
     private void CacheCurrentCapture()
     {
-        if (_captureTex == null || _captureSrv == null || _blurHTex == null || _blurHRtv == null || _blurHSrv == null ||
-            _blurVTex == null || _blurVRtv == null || _blurVSrv == null) return;
+        if (_captureTex == null && _blurHTex == null && _blurVTex == null) return;
+        // Never cache a partial allocation left by a failed device call.
+        if ((_captureTex == null) != (_captureSrv == null) ||
+            (_blurHTex != null || _blurVTex != null) &&
+            (_blurHTex == null || _blurHRtv == null || _blurHSrv == null ||
+             _blurVTex == null || _blurVRtv == null || _blurVSrv == null)) return;
         var cache = _blurW < _capW || _blurH < _capH ? _halfCaptureCache : _fullCaptureCache;
-        cache.Store(_capW, _capH, new(_captureTex, _captureSrv, _blurHTex, _blurHRtv, _blurHSrv, _blurVTex, _blurVRtv, _blurVSrv));
+        long bytes = (_captureTex != null ? (long)_capW*_capH*4 : 0) +
+            (_blurHTex != null ? (long)_blurW*_blurH*8 : 0);
+        cache.Store(_capW, _capH, new(_captureTex, _captureSrv, _blurHTex, _blurHRtv, _blurHSrv, _blurVTex, _blurVRtv, _blurVSrv), bytes);
         _captureTex = null; _captureSrv = null;
         _blurHTex = null; _blurHRtv = null; _blurHSrv = null;
         _blurVTex = null; _blurVRtv = null; _blurVSrv = null;
@@ -240,9 +258,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private void CacheCurrentSurface()
     {
         if (_outputTex11 != null && _outputRtv11 != null && _opticalTex != null && _opticalRtv != null &&
-            _sharedTex9 != null && _sharedSurf9 != null && _usingDefaultAdapter)
+            _sharedTex9 != null && _sharedSurf9 != null)
         {
-            _surfaceCache.Store(_outW, _outH, new(_outputTex11, _outputRtv11, _opticalTex, _opticalRtv, _sharedTex9, _sharedSurf9));
+            _surfaceCache.Store(_outW, _outH, new(_outputTex11, _outputRtv11, _opticalTex, _opticalRtv, _sharedTex9, _sharedSurf9), (long)_outW*_outH*8);
             _outputTex11 = null; _outputRtv11 = null; _opticalTex = null; _opticalRtv = null;
             _sharedTex9 = null; _sharedSurf9 = null;
         }
@@ -328,7 +346,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         IDXGIAdapter1? chosenAdapter = null;
         IDXGIOutput? chosenOutput = null;
 
-        for (uint a = 0; !_gdiOnly && factory.EnumAdapters1(a, out var adapter).Success; a++)
+        for (uint a = 0; !_gdiOnly && !_forceDefaultAdapter && factory.EnumAdapters1(a, out var adapter).Success; a++)
         {
             bool keepAdapter = false;
             for (uint o = 0; adapter.EnumOutputs(o, out var output).Success; o++)
@@ -393,7 +411,17 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             chosenAdapter?.Dispose();
         }
 
-        _d3d9 = Direct3DCreate9Ex();
+        CreateMatchingD3D9Device();
+        return _dev11 != null && _ctx11 != null && _dev9 != null;
+    }
+
+    private void CreateMatchingD3D9Device()
+    {
+        _dev9?.Dispose(); _dev9 = null;
+        _d3d9?.Dispose(); _d3d9 = Direct3DCreate9Ex();
+        using var dxgiDevice = _dev11!.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgiDevice.GetAdapter();
+        uint ordinal = AdapterIdentity.FindD3D9Ordinal(adapter.NativePointer, _d3d9.NativePointer);
         var pp = new Vortice.Direct3D9.PresentParameters
         {
             Windowed = true,
@@ -403,10 +431,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             BackBufferWidth = 1,
             BackBufferHeight = 1
         };
-        _dev9 = _d3d9.CreateDeviceEx(0, DeviceType.Hardware, IntPtr.Zero,
+        _dev9 = _d3d9.CreateDeviceEx(ordinal, DeviceType.Hardware, IntPtr.Zero,
             CreateFlags.HardwareVertexProcessing | CreateFlags.Multithreaded | CreateFlags.FpuPreserve, pp);
-
-        return _dev11 != null && _ctx11 != null && _dev9 != null;
+        _journal.Write("GPU", $"D3D9Ex adapter ordinal={ordinal}; matched DXGI LUID.");
     }
 
     private void UpdateAdapterName()
@@ -456,6 +483,19 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _fullscreenVS = _dev11!.CreateVertexShader(vsBytes);
         _blurPS = _dev11.CreatePixelShader(blurBytes);
         _liquidGlassPS = _dev11.CreatePixelShader(glassBytes);
+        // Original is independently buildable. A failed experiment cannot
+        // disable the renderer or replace the reference shader.
+        try
+        {
+            if (!_optimizedCompileAttempted)
+            {
+                _optimizedCompileAttempted = true;
+                _optimizedGlassBytecode = ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassOptimizedPS", "ps_5_0", out var optimizedError);
+                if (_optimizedGlassBytecode == null) _journal.Write("GPU-WARN", "Optimized optics unavailable: " + optimizedError);
+            }
+            if (_optimizedGlassBytecode != null) _optimizedGlassPS = _dev11.CreatePixelShader(_optimizedGlassBytecode);
+        }
+        catch (Exception ex) { _journal.Write("GPU-WARN", "Optimized optics unavailable: " + ex.Message); }
         return true;
     }
 
@@ -471,7 +511,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _resetPending = false;
         if (_initialized || _dev11 != null || _failedPermanently)
             _journal.Write("GPU", $"Reset adapter={AdapterName}; monitor=0x{_monitor.ToInt64():X}; source={CaptureBackend}; lastFailure={LastFailure}; presented={PresentedFrames}");
-        CleanupResources();
+        CleanupResources(presentation?.Acquired == true);
         _failedPermanently = false;
         _monitor = IntPtr.Zero;
         CaptureBackend = "None";
@@ -482,6 +522,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private void SelectOutput(IntPtr monitor, bool snapshotMode)
     {
         if (monitor == _monitor && snapshotMode == _gdiOnly) return;
+        if (_monitor != IntPtr.Zero && monitor != _monitor) _forceDefaultAdapter = false;
         if (RenderingPolicy.CanReuseSnapshotDevice(_initialized, _failedPermanently, _usingDefaultAdapter, _gdiOnly, snapshotMode))
         {
             DeviceReuses++;
@@ -502,7 +543,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         if (!_gdiOnly) { Reset(); return; }
         StopAsyncOptical();
         _uploadedSnapshot = null;
-        using (var access = _gpuAccess.TryEnterUi()) if (access.Acquired) ClearDirectView();
+        using (var access = _gpuAccess.TryEnterUi()) if (access.Acquired) { ClearDirectView(); TrimIdleCaches(); }
         _hasCapture = false; _hasCapturedOnce = false;
         _blurValid = false; _outputValid = false; _privateOpticalPending = false;
         _lumaDirty = true; _sampledLuminance = 0.2;
@@ -615,9 +656,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         bool geometryChanged = capLeft != _lastCapLeft || capTop != _lastCapTop ||
             capW != _lastCapW || capH != _lastCapH;
         float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
-        EnsureCaptureTargets(capW, capH, blurPx);
         var directView = DirectView(snapshot, settings.DdaDirect);
         bool direct = directView != null;
+        EnsureCaptureTargets(capW, capH, blurPx, needUpload: !direct, needBlur: false, needLuma: settings.AdaptiveContrast);
         Vector4 inputUv = IdentityUv;
         if (direct)
         {
@@ -625,6 +666,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             inputUv = new Vector4(uv.X, uv.Y, uv.W, uv.H);
         }
         bool resizeOutput = _outputTex11 == null || _outW != winPxW || _outH != winPxH;
+        if (!resizeOutput) DiscardPendingSurface();
         if (geometryChanged || (force && snapshot == null) || !ReferenceEquals(_uploadedSnapshot, snapshot) || direct != _lastDirectSampling)
         {
             _hasCapture = false;
@@ -691,9 +733,10 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             var key = new AsyncFrameKey(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), settingsRevision);
             var glass = BuildGlassParams(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings,
                 blurPx > .25f ? IdentityUv : inputUv, blurPx > .25f ? new Vector2(.5f / _blurW, .5f / _blurH) : new Vector2(.5f / capW, .5f / capH), _sampledLuminance);
-            if (TryRenderAsync(key, snapshot!, capture, blurPx, inputUv, glass, out bool asyncResult)) return asyncResult;
+            if (TryRenderAsync(key, snapshot!, capture, blurPx, inputUv, glass, settings.ExperimentalOptimizedOptics, out bool asyncResult)) return asyncResult;
         }
         else { StopAsyncOptical(); if (!settings.ExperimentalAsyncOptical) _asyncFailed = false; }
+        if (blurPx > .25f) EnsureBlurTargets();
         bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
         bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
         if (!opticalChanged) return true;
@@ -702,8 +745,27 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         // compositor lock is needed only for the final copy and dirty rect.
         bool reusePending = RenderingPolicy.CanReusePrivateOptical(_privateOpticalPending, resizeOutput, blurChanged,
             force, lumaChanged, geometryChanged, _pendingSweepPos, sweepPos);
-        if (!resizeOutput && !reusePending)
-            RenderOptical();
+        if (resizeOutput)
+        {
+            try
+            {
+                PrepareOutputSurface(winPxW, winPxH);
+                RenderOptical(_pendingSurface!.OpticalView);
+                // The new surface has never been attached to WPF; no
+                // compositor lease is required for rendering or copying it.
+                CopyToShared(_pendingSurface.Optical, _pendingSurface.Shared, winPxW, winPxH);
+            }
+            catch (Exception ex) when (!_usingDefaultAdapter)
+            {
+                LastFailure = $"Shared surface unavailable on display adapter: {ex.Message}; retrying matched default adapter.";
+                _journal.Write("GPU-WARN", LastFailure);
+                _forceDefaultAdapter = true;
+                Reset();
+                RenderDeferred = true;
+                return _presentedSurface != IntPtr.Zero;
+            }
+        }
+        else if (!reusePending) RenderOptical();
         var d3dImg = _d3dImage ??= new D3DImage();
         var wait = System.Diagnostics.Stopwatch.StartNew();
         using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, snapshot?.IsDda == true));
@@ -712,7 +774,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         if (!lease.Acquired)
         {
             RenderDeferred = true; RecordPresentationDeferred();
-            if (resizeOutput) _blurValid &= !blurChanged;
+            if (resizeOutput) _privateOpticalPending = false;
             // Steady-size private optical passes have already completed their
             // blur submission; a deferred shared-surface lease need not rerun it.
             _outputValid = false;
@@ -720,45 +782,48 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
         RecordPresentationAcquired();
         {
-            // Resize only under an acquired lease, so a failed lock cannot
-            // detach the visible surface before the replacement is ready.
-            long prepareStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            EnsureOutputTargets(winPxW, winPxH);
-            ReportSlowPresentation("output allocation", System.Diagnostics.Stopwatch.GetElapsedTime(prepareStarted).TotalMilliseconds);
-            if (!_hasCapture)
+            if (resizeOutput)
             {
-                _outputValid = false;
-                return false;
+                var ready = _pendingSurface!;
+                // Change back buffer directly from old to initialized new.
+                // Keep old native resources until SetBackBuffer succeeds.
+                d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, ready.Surface9.NativePointer, true);
+                CommitPendingSurface();
+                _presentedSurface = _sharedSurf9!.NativePointer;
             }
-            if (resizeOutput) RenderOptical();
-            long copyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            CopyToShared(_opticalTex!);
-            ReportSlowPresentation("shared copy and flush", System.Diagnostics.Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
-            // Publish the new shared surface only after its first complete frame.
-            if (_presentedSurface != _sharedSurf9!.NativePointer)
+            else
             {
-                d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
-                _presentedSurface = _sharedSurf9.NativePointer;
+                long copyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                CopyToShared(_opticalTex!);
+                ReportSlowPresentation("shared copy and flush", System.Diagnostics.Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
+                if (_presentedSurface != _sharedSurf9!.NativePointer)
+                {
+                    d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
+                    _presentedSurface = _sharedSurf9.NativePointer;
+                }
             }
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         _presentedFrames++; LastPresentedSourceAt = snapshot?.SourcePresentAt ?? 0;
+        LastPresentedFrameId = snapshot?.FrameId ?? 0;
         _privateOpticalPending = false;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
         return true;
 
-        void RenderOptical()
+        void RenderOptical(ID3D11RenderTargetView? target = null)
         {
             var submission = System.Diagnostics.Stopwatch.StartNew();
             _passTimer.Begin(_dev11!, _ctx11!);
             try
             {
                 RunGpuPasses(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH,
-                    dpiScale, bezelPx, sweepPos, settings, blurChanged, directView ?? _captureSrv!, inputUv);
+                    dpiScale, bezelPx, sweepPos, settings, blurChanged, directView ?? _captureSrv!, inputUv, target);
             }
             finally { _passTimer.End(_ctx11!); }
             _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            Interlocked.Increment(ref _opticalSubmissions);
+            if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot?.FrameId ?? 0, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
             ReportSlowPresentation("optical submission", _lastSubmitMs);
             _blurValid = true;
             _lastBlurPx = blurPx;
@@ -766,12 +831,13 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
     }
 
-    private void CopyToShared(ID3D11Texture2D source)
+    private void CopyToShared(ID3D11Texture2D source, ID3D11Texture2D? destination = null, int width = 0, int height = 0)
     {
+        if (destination == null) { destination = _outputTex11!; width = _outW; height = _outH; }
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool measureGpu = _asyncOptical == null && (_retiringAsync == null || _retiringAsync.CleanupComplete);
         if (measureGpu) _sharedCopyTimer.Begin(_dev11!, _ctx11!);
-        try { _ctx11!.CopyResource(_outputTex11!, source); }
+        try { _ctx11!.CopyResource(destination, source); _sharedCopies++; _sharedBytes += (long)width * height * 4; }
         finally { if (measureGpu) _sharedCopyTimer.End(_ctx11!); }
         _ctx11!.Flush();
         _sharedCopyCpu.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
@@ -798,6 +864,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             fixed (byte* pixels = snapshot.Pixels)
                 _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
         }
+        _cropCopies++; _cropBytes += (long)(region.Right-region.Left)*(region.Bottom-region.Top)*4;
         _hasCapture = true;
         _hasCapturedOnce = false;
         CaptureBackend = snapshot.Backend;
@@ -930,7 +997,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         double dpiScale,
         float bezelPx,
         float sweepPos,
-        PluginSettings settings, bool updateBlur, ID3D11ShaderResourceView input, Vector4 inputUv)
+        PluginSettings settings, bool updateBlur, ID3D11ShaderResourceView input, Vector4 inputUv, ID3D11RenderTargetView? target = null)
     {
         var ctx = _ctx11!;
         ctx.IASetInputLayout(null);
@@ -967,8 +1034,10 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         UpdateGlassCB(winW, winH, padLeft, padTop, capW, capH, dpiScale, bezelPx, sweepPos, settings,
             blurPx > 0.25f ? IdentityUv : inputUv, blurPx > 0.25f ? new Vector2(.5f / _blurW, .5f / _blurH) : new Vector2(.5f / capW, .5f / capH));
         ctx.RSSetViewport(0, 0, winW, winH);
-        ctx.OMSetRenderTargets(_opticalRtv!);
-        ctx.PSSetShader(_liquidGlassPS);
+        ctx.OMSetRenderTargets(target ?? _opticalRtv!);
+        bool optimized = settings.ExperimentalOptimizedOptics && _optimizedGlassPS != null;
+        ctx.PSSetShader(optimized ? _optimizedGlassPS : _liquidGlassPS);
+        OpticsStatus = optimized ? "Optimized" : settings.ExperimentalOptimizedOptics ? "Original (optimized unavailable)" : "Original";
         ctx.PSSetConstantBuffer(0, _glassCB);
         ctx.PSSetShaderResource(0, blurPx > 0.25f ? _blurVSrv! : input);
         ctx.Draw(3, 0);
@@ -1096,185 +1165,136 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
     }
 
-    private void EnsureCaptureTargets(int capW, int capH, float blurPx)
+    private Texture2DDescription CaptureDescription(int w, int h) => new()
+    {
+        Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
+        Format = Vortice.DXGI.Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+        Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
+    };
+
+    private void EnsureCaptureTargets(int capW, int capH, float blurPx,
+        bool needUpload = true, bool needBlur = true, bool needLuma = true)
     {
         int blurW = RenderingPolicy.BlurTargetSize(capW, blurPx), blurH = RenderingPolicy.BlurTargetSize(capH, blurPx);
-        if (_captureTex != null && _capW == capW && _capH == capH && _blurW == blurW && _blurH == blurH) return;
-
-        CacheCurrentCapture();
-        _captureSrv?.Dispose(); _captureSrv = null; _captureTex?.Dispose(); _captureTex = null;
-        _blurHSrv?.Dispose(); _blurHSrv = null; _blurHRtv?.Dispose(); _blurHRtv = null; _blurHTex?.Dispose(); _blurHTex = null;
-        _blurVSrv?.Dispose(); _blurVSrv = null; _blurVRtv?.Dispose(); _blurVRtv = null; _blurVTex?.Dispose(); _blurVTex = null;
-
-        _capW = capW;
-        _capH = capH;
-        _blurW = blurW; _blurH = blurH;
-        _hasCapture = false; _hasCapturedOnce = false;
-        _blurValid = false; _outputValid = false; _privateOpticalPending = false;
-
-        var cache = blurW < capW || blurH < capH ? _halfCaptureCache : _fullCaptureCache;
-        if (cache.Take(capW, capH) is { } cached)
+        if (_capW != capW || _capH != capH || _blurW != blurW || _blurH != blurH)
         {
-            _captureTex = cached.Capture; _captureSrv = cached.CaptureView;
-            _blurHTex = cached.Horizontal; _blurHRtv = cached.HorizontalTarget; _blurHSrv = cached.HorizontalView;
-            _blurVTex = cached.Vertical; _blurVRtv = cached.VerticalTarget; _blurVSrv = cached.VerticalView;
-            CaptureCacheHits++;
-        }
-        else
-        {
-            var desc = new Texture2DDescription
+            CacheCurrentCapture();
+            _captureSrv?.Dispose(); _captureSrv = null; _captureTex?.Dispose(); _captureTex = null;
+            _blurHSrv?.Dispose(); _blurHSrv = null; _blurHRtv?.Dispose(); _blurHRtv = null; _blurHTex?.Dispose(); _blurHTex = null;
+            _blurVSrv?.Dispose(); _blurVSrv = null; _blurVRtv?.Dispose(); _blurVRtv = null; _blurVTex?.Dispose(); _blurVTex = null;
+            _capW = capW; _capH = capH; _blurW = blurW; _blurH = blurH;
+            _hasCapture = _hasCapturedOnce = _blurValid = _outputValid = _privateOpticalPending = false;
+            var cache = blurW < capW || blurH < capH ? _halfCaptureCache : _fullCaptureCache;
+            if (cache.Take(capW, capH) is { } cached)
             {
-                Width = (uint)capW,
-                Height = (uint)capH,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default,
-                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
-            };
-
-            _captureTex = _dev11!.CreateTexture2D(desc);
+                _captureTex = cached.Capture; _captureSrv = cached.CaptureView;
+                _blurHTex = cached.Horizontal; _blurHRtv = cached.HorizontalTarget; _blurHSrv = cached.HorizontalView;
+                _blurVTex = cached.Vertical; _blurVRtv = cached.VerticalTarget; _blurVSrv = cached.VerticalView;
+                CaptureCacheHits++;
+            }
+        }
+        if (needUpload && _captureTex == null)
+        {
+            _captureTex = _dev11!.CreateTexture2D(CaptureDescription(capW, capH));
             _captureSrv = _dev11.CreateShaderResourceView(_captureTex);
-
-            desc.Width = (uint)blurW; desc.Height = (uint)blurH;
-            _blurHTex = _dev11.CreateTexture2D(desc);
-            _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
-            _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
-
-            _blurVTex = _dev11.CreateTexture2D(desc);
-            _blurVRtv = _dev11.CreateRenderTargetView(_blurVTex);
-            _blurVSrv = _dev11.CreateShaderResourceView(_blurVTex);
-            CaptureAllocations++;
+            _hasCapture = false; CaptureAllocations++;
         }
-
-        if (_stagingLumaTex is null)
+        if (needBlur && blurPx > .25f) EnsureBlurTargets();
+        if (needLuma && _stagingLumaTex == null)
         {
-            _stagingLumaTex = _dev11.CreateTexture2D(new Texture2DDescription
+            _stagingLumaTex = _dev11!.CreateTexture2D(new Texture2DDescription
             {
-                Width = 1,
-                Height = 1,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Staging,
-                CPUAccessFlags = CpuAccessFlags.Read
+                Width = 1, Height = 1, MipLevels = 1, ArraySize = 1,
+                Format = Vortice.DXGI.Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Staging, CPUAccessFlags = CpuAccessFlags.Read
             });
         }
     }
 
-    private void EnsureOutputTargets(int winW, int winH)
+    private void EnsureBlurTargets()
     {
-        if (_outputTex11 != null && _outW == winW && _outH == winH) return;
-        _journal.Write("GPU", $"Resize shared presentation surface {_outW}x{_outH} -> {winW}x{winH}");
+        if (_blurHTex != null && _blurVTex != null && _blurHRtv != null && _blurHSrv != null && _blurVRtv != null && _blurVSrv != null) return;
+        var desc = CaptureDescription(_blurW, _blurH);
+        _blurHTex = _dev11!.CreateTexture2D(desc);
+        _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
+        _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
+        _blurVTex = _dev11.CreateTexture2D(desc);
+        _blurVRtv = _dev11.CreateRenderTargetView(_blurVTex);
+        _blurVSrv = _dev11.CreateShaderResourceView(_blurVTex);
+        _blurValid = false;
+        CaptureAllocations++;
+    }
 
-        // RenderFrame holds the presentation lease. Detach and replace within
-        // that same lease, never publish an intermediate empty back buffer.
-        var d3dImg = _d3dImage ??= new D3DImage();
-        d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
+    private void TrimIdleCaches()
+    {
+        var memory = GC.GetGCMemoryInfo();
+        bool pressure = memory.HighMemoryLoadThresholdBytes > 0 && memory.MemoryLoadBytes >= memory.HighMemoryLoadThresholdBytes;
+        _surfaceCache.TrimTo(pressure ? 0 : 8_000_000);
+        _fullCaptureCache.TrimTo(pressure ? 0 : 8_000_000);
+        _halfCaptureCache.TrimTo(pressure ? 0 : 8_000_000);
+    }
+
+    private void DiscardPendingSurface()
+    {
+        _pendingSurface?.Dispose(); _pendingSurface = null;
+        _pendingWidth = _pendingHeight = 0;
+    }
+
+    private void PrepareOutputSurface(int width, int height)
+    {
+        if (_pendingSurface != null && _pendingWidth == width && _pendingHeight == height) return;
+        DiscardPendingSurface();
+        if (!RenderingPolicy.IsFrameSizeValid(width, height))
+            throw new InvalidOperationException("Presentation surface exceeds supported size.");
+        _journal.Write("GPU", $"Prepare shared presentation surface {_outW}x{_outH} -> {width}x{height}");
+        var cached = _surfaceCache.Take(width, height);
+        if (cached != null) { _pendingSurface = cached; SurfaceCacheHits++; }
+        else
+        {
+            ID3D11Texture2D? shared = null, optical = null;
+            ID3D11RenderTargetView? sharedView = null, opticalView = null;
+            IDirect3DTexture9? texture9 = null;
+            IDirect3DSurface9? surface9 = null;
+            try
+            {
+                var desc = CaptureDescription(width, height);
+                desc.MiscFlags = ResourceOptionFlags.Shared;
+                shared = _dev11!.CreateTexture2D(desc);
+                sharedView = _dev11.CreateRenderTargetView(shared);
+                desc.MiscFlags = ResourceOptionFlags.None;
+                optical = _dev11.CreateTexture2D(desc);
+                opticalView = _dev11.CreateRenderTargetView(optical);
+                _ctx11!.ClearRenderTargetView(sharedView, new Vortice.Mathematics.Color4(0f,0f,0f,0f));
+                _ctx11.Flush();
+                using var resource = shared.QueryInterface<IDXGIResource>();
+                IntPtr handle = resource.SharedHandle;
+                texture9 = _dev9!.CreateTexture((uint)width, (uint)height, 1, Vortice.Direct3D9.Usage.RenderTarget,
+                    Vortice.Direct3D9.Format.A8R8G8B8, Pool.Default, ref handle);
+                surface9 = texture9.GetSurfaceLevel(0);
+                _pendingSurface = new(shared, sharedView, optical, opticalView, texture9, surface9);
+                shared = optical = null; sharedView = opticalView = null; texture9 = null; surface9 = null;
+                SurfaceAllocations++;
+            }
+            finally
+            {
+                surface9?.Dispose(); texture9?.Dispose(); opticalView?.Dispose(); optical?.Dispose();
+                sharedView?.Dispose(); shared?.Dispose();
+            }
+        }
+        _pendingWidth = width; _pendingHeight = height;
+    }
+
+    private void CommitPendingSurface()
+    {
+        var ready = _pendingSurface ?? throw new InvalidOperationException("No prepared presentation surface.");
         CacheCurrentSurface();
-
-        _sharedSurf9?.Dispose(); _sharedSurf9 = null;
-        _sharedTex9?.Dispose(); _sharedTex9 = null;
-        _opticalRtv?.Dispose(); _opticalRtv = null;
-        _opticalTex?.Dispose(); _opticalTex = null;
-        _outputRtv11?.Dispose(); _outputRtv11 = null;
-        _outputTex11?.Dispose(); _outputTex11 = null;
-
-        _presentedSurface = IntPtr.Zero;
-        _outW = winW;
-        _outH = winH;
-        _outputValid = false;
-
-        if (_surfaceCache.Take(winW, winH) is { } cached)
-        {
-            _outputTex11 = cached.Shared; _outputRtv11 = cached.SharedView;
-            _opticalTex = cached.Optical; _opticalRtv = cached.OpticalView;
-            _sharedTex9 = cached.Texture9; _sharedSurf9 = cached.Surface9;
-            SurfaceCacheHits++;
-            _journal.Write("GPU", $"Reused shared surface {winW}x{winH}; cached={_surfaceCache.Count}");
-            return;
-        }
-
-        _outputTex11 = _dev11!.CreateTexture2D(new Texture2DDescription
-        {
-            Width = (uint)winW,
-            Height = (uint)winH,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-            MiscFlags = ResourceOptionFlags.Shared
-        });
-        _outputRtv11 = _dev11.CreateRenderTargetView(_outputTex11);
-        var opticalDesc = _outputTex11.Description;
-        opticalDesc.MiscFlags = ResourceOptionFlags.None;
-        _opticalTex = _dev11.CreateTexture2D(opticalDesc);
-        _opticalRtv = _dev11.CreateRenderTargetView(_opticalTex);
-        // A newly shared texture must never be exposed with undefined pixels.
-        _ctx11!.ClearRenderTargetView(_outputRtv11, new Vortice.Mathematics.Color4(0f, 0f, 0f, 0f));
-        _ctx11.Flush();
-
-        using var dxgiRes = _outputTex11.QueryInterface<IDXGIResource>();
-        IntPtr sharedHandle = dxgiRes.SharedHandle;
-
-        try
-        {
-            _sharedTex9 = _dev9!.CreateTexture((uint)winW, (uint)winH, 1, Vortice.Direct3D9.Usage.RenderTarget,
-                Vortice.Direct3D9.Format.A8R8G8B8, Pool.Default, ref sharedHandle);
-            _sharedSurf9 = _sharedTex9.GetSurfaceLevel(0);
-            SurfaceAllocations++;
-        }
-        catch (Exception ex) when (!_usingDefaultAdapter)
-        {
-            // On hybrid-GPU laptops where the display adapter != D3D9 adapter 0, fall back to default D3D11 device + BitBlt GPU upload.
-            LastFailure = $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.";
-            _journal.Write("GPU-WARN", LastFailure);
-            _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
-            _dxgiSupported = false;
-            _duplication?.Dispose(); _duplication = null;
-            _usingDefaultAdapter = true;
-            _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
-            _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false; _lumaDirty = true; _blurValid = false;
-            _sharedSurf9?.Dispose(); _sharedSurf9 = null;
-            _sharedTex9?.Dispose(); _sharedTex9 = null;
-            _opticalRtv?.Dispose(); _opticalRtv = null;
-            _opticalTex?.Dispose(); _opticalTex = null;
-            _outputRtv11?.Dispose(); _outputRtv11 = null;
-            _outputTex11?.Dispose(); _outputTex11 = null;
-            _captureSrv?.Dispose(); _captureSrv = null;
-            _captureTex?.Dispose(); _captureTex = null;
-            _blurHSrv?.Dispose(); _blurHSrv = null; _blurHRtv?.Dispose(); _blurHRtv = null; _blurHTex?.Dispose(); _blurHTex = null;
-            _blurVSrv?.Dispose(); _blurVSrv = null; _blurVRtv?.Dispose(); _blurVRtv = null; _blurVTex?.Dispose(); _blurVTex = null;
-            _stagingLumaTex?.Dispose(); _stagingLumaTex = null;
-            _blurCB?.Dispose(); _blurCB = null;
-            _glassCB?.Dispose(); _glassCB = null;
-            _linearClamp?.Dispose(); _linearClamp = null;
-            _fullscreenVS?.Dispose(); _fullscreenVS = null;
-            _blurPS?.Dispose(); _blurPS = null;
-            _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
-            _passTimer.Dispose(); _uploadTimer.Dispose(); _sharedCopyTimer.Dispose();
-        _uploadCpu.Take(); _sharedCopyCpu.Take();
-            _ctx11?.Dispose(); _ctx11 = null;
-            _dev11?.Dispose(); _dev11 = null;
-
-            D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
-                new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out _dev11).CheckError();
-            _ctx11 = _dev11!.ImmediateContext;
-            _windowCaptureProtection = false;
-            UpdateAdapterName();
-            if (!CompileShaders()) throw new InvalidOperationException("GPU fallback shader compilation failed.");
-            _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
-            _blurCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<BlurParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
-            _glassCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<LiquidGlassParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
-            EnsureCaptureTargets(_capW, _capH, _blurW < _capW ? 8f : 0f);
-            EnsureOutputTargets(winW, winH);
-            return;
-        }
-
+        _sharedSurf9?.Dispose(); _sharedTex9?.Dispose(); _opticalRtv?.Dispose(); _opticalTex?.Dispose();
+        _outputRtv11?.Dispose(); _outputTex11?.Dispose();
+        _outputTex11 = ready.Shared; _outputRtv11 = ready.SharedView;
+        _opticalTex = ready.Optical; _opticalRtv = ready.OpticalView;
+        _sharedTex9 = ready.Texture9; _sharedSurf9 = ready.Surface9;
+        _outW = _pendingWidth; _outH = _pendingHeight;
+        _pendingSurface = null; _pendingWidth = _pendingHeight = 0;
     }
 
     private void EnsureGdiBuffers(int w, int h)
@@ -1319,9 +1339,10 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _dibBits = IntPtr.Zero;
     }
 
-    private void CleanupResources()
+    private void CleanupResources(bool presentationLocked = false)
     {
         _presentedSurface = IntPtr.Zero;
+        DiscardPendingSurface();
         _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
         _windowCaptureProtection = false; RenderDeferred = false; _privateOpticalPending = false;
         StopAsyncOptical(); _asyncFailed = false;
@@ -1333,9 +1354,15 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         {
             try
             {
-                _d3dImage.Lock();
-                try { _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero); }
-                finally { _d3dImage.Unlock(); }
+                if (presentationLocked) _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
+                else
+                {
+                    using var lease = PresentationLock.TryAcquire(_d3dImage, 0);
+                    if (lease.Acquired) _d3dImage.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
+                    // If WPF is still using the back buffer, it holds its own COM
+                    // reference. Drop our D3DImage rather than block the UI.
+                    else _d3dImage = null;
+                }
             }
             catch { }
         }
@@ -1369,8 +1396,12 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _fullscreenVS?.Dispose(); _fullscreenVS = null;
         _blurPS?.Dispose(); _blurPS = null;
         _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
+        _optimizedGlassPS?.Dispose(); _optimizedGlassPS = null;
 
-        _passTimer.Dispose();
+        _passTimer.Dispose(); _uploadTimer.Dispose(); _sharedCopyTimer.Dispose();
+        _uploadCpu.Take(); _sharedCopyCpu.Take();
+        _uploadedSnapshot = null; _capW = _capH = _blurW = _blurH = _outW = _outH = 0;
+        OpticsStatus = "Original";
         _dev9?.Dispose(); _dev9 = null;
         _d3d9?.Dispose(); _d3d9 = null;
         _ctx11?.Dispose(); _ctx11 = null;

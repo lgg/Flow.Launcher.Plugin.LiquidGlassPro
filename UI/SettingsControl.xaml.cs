@@ -37,9 +37,11 @@ public partial class SettingsControl : UserControl
             DdaWaitCheck.IsChecked = _settings.DdaWait;
             DdaCropCheck.IsChecked = _settings.DdaCompact;
             DdaAutoCropCheck.IsChecked = _settings.DdaAutoCrop;
+            DdaRoiCheck.IsChecked = _settings.ExperimentalDirectRoi;
             DdaSinglePollCheck.IsChecked = _settings.DdaSinglePoll;
             DdaDirectCheck.IsChecked = _settings.DdaDirect;
             AsyncGpuCheck.IsChecked = _settings.ExperimentalAsyncOptical;
+            OptimizedOpticsCheck.IsChecked = _settings.ExperimentalOptimizedOptics;
             CompClockCheck.IsChecked = _settings.ExperimentalCompositionPacing;
             UiProfCheck.IsChecked = _settings.TraceDispatcherOperations;
             StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
@@ -109,9 +111,11 @@ public partial class SettingsControl : UserControl
         else if (ReferenceEquals(sender, DdaWaitCheck)) _settings.DdaWait = DdaWaitCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaCropCheck)) _settings.DdaCompact = DdaCropCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaAutoCropCheck)) _settings.DdaAutoCrop = DdaAutoCropCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaRoiCheck)) _settings.ExperimentalDirectRoi = DdaRoiCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaSinglePollCheck)) _settings.DdaSinglePoll = DdaSinglePollCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaDirectCheck)) _settings.DdaDirect = DdaDirectCheck.IsChecked == true;
         else if (ReferenceEquals(sender, AsyncGpuCheck)) _settings.ExperimentalAsyncOptical = AsyncGpuCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, OptimizedOpticsCheck)) _settings.ExperimentalOptimizedOptics = OptimizedOpticsCheck.IsChecked == true;
         else if (ReferenceEquals(sender, CompClockCheck)) _settings.ExperimentalCompositionPacing = CompClockCheck.IsChecked == true;
         else if (ReferenceEquals(sender, UiProfCheck)) _settings.TraceDispatcherOperations = UiProfCheck.IsChecked == true;
         _onSettingsUpdated(false);

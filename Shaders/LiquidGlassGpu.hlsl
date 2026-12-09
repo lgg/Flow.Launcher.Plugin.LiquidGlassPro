@@ -133,7 +133,7 @@ float3 AdjustSaturation(float3 color, float sat)
     return lerp(float3(luma, luma, luma), color, sat);
 }
 
-float4 LiquidGlassPS(VSOut input) : SV_TARGET
+float4 LiquidGlassImpl(VSOut input, bool optimized)
 {
     float2 px = input.UV * u_SizePx;
     float2 halfExtents = 0.5 * u_SizePx;
@@ -150,7 +150,16 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
 
     float distFromRim = max(0.0, -dist);
     float x = saturate(distFromRim / max(u_BezelWidthPx, 1.0));
-    float2 gradOut = sdRoundedBoxGrad(p, halfExtents, radius);
+    float2 gradOut;
+    float2 q = abs(p) - halfExtents + radius;
+    // Central differences are linear on an unambiguous flat edge.
+    // Preserve the reference gradient in curved corners and at SDF transitions.
+    if (optimized && q.x > q.y + 1.0 && q.y < -0.5 && abs(p.x) > 0.5)
+        gradOut = normalize(float2(sign(p.x), 0.0) + 1e-6);
+    else if (optimized && q.y > q.x + 1.0 && q.x < -0.5 && abs(p.y) > 0.5)
+        gradOut = normalize(float2(0.0, sign(p.y)) + 1e-6);
+    else
+        gradOut = sdRoundedBoxGrad(p, halfExtents, radius);
 
     // 1. Snell Ray-Traced Refraction + Fresnel Transmittance Weighting
     float displacementPx = 0.0;
@@ -159,13 +168,29 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
     {
         float h, slope;
         EvaluateSquircle(x, h, slope);
-        float thetaS = atan(slope);
-        float sinThetaS = sin(thetaS);
-        float cosThetaS = cos(thetaS);
-        float thetaR = asin(clamp(sinThetaS / u_RefractiveIndex, -0.999, 0.999));
+        float rayTangent;
+        float cosThetaS;
+        if (optimized)
+        {
+            // atan(slope) has positive cosine. Snell's angle is principal asin.
+            cosThetaS = rsqrt(1.0 + slope * slope);
+            float sinThetaS = slope * cosThetaS;
+            float sinThetaR = clamp(sinThetaS / u_RefractiveIndex, -0.999, 0.999);
+            float cosThetaR = sqrt(max(0.0, 1.0 - sinThetaR * sinThetaR));
+            rayTangent = (sinThetaS * cosThetaR - cosThetaS * sinThetaR) /
+                         (cosThetaS * cosThetaR + sinThetaS * sinThetaR);
+        }
+        else
+        {
+            float thetaS = atan(slope);
+            float sinThetaS = sin(thetaS);
+            cosThetaS = cos(thetaS);
+            float thetaR = asin(clamp(sinThetaS / u_RefractiveIndex, -0.999, 0.999));
+            rayTangent = tan(thetaS - thetaR);
+        }
         fresnel = FresnelReflectance(cosThetaS, u_RefractiveIndex);
         float thickness = u_SlabBasePx + u_BezelWidthPx * h;
-        displacementPx = (1.0 - fresnel) * thickness * tan(thetaS - thetaR);
+        displacementPx = (1.0 - fresnel) * thickness * rayTangent;
     }
 
     float2 inwardDir = -gradOut;
@@ -181,9 +206,14 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
     float2 uvB = (baseCapturePx + inwardDir * (displacementPx * bScale)) / u_CaptureSizePx;
 
     float3 refracted;
-    refracted.r = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvR, u_GlassInputUv, u_GlassInputHalfTexel), 0).r;
-    refracted.g = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvG, u_GlassInputUv, u_GlassInputHalfTexel), 0).g;
-    refracted.b = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvB, u_GlassInputUv, u_GlassInputHalfTexel), 0).b;
+    if (optimized && (displacementPx == 0.0 || u_DispersionGain == 0.0))
+        refracted = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvG, u_GlassInputUv, u_GlassInputHalfTexel), 0).rgb;
+    else
+    {
+        refracted.r = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvR, u_GlassInputUv, u_GlassInputHalfTexel), 0).r;
+        refracted.g = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvG, u_GlassInputUv, u_GlassInputHalfTexel), 0).g;
+        refracted.b = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvB, u_GlassInputUv, u_GlassInputHalfTexel), 0).b;
+    }
 
     // 3. Saturation Boost + Adaptive Luminance Compression
     refracted = AdjustSaturation(refracted, u_Saturation);
@@ -228,4 +258,14 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
 
     float3 finalRGB = saturate(glassColor + fresnelGlow + specularHairline - flankShade);
     return float4(finalRGB * coverage, coverage);
+}
+
+float4 LiquidGlassPS(VSOut input) : SV_TARGET
+{
+    return LiquidGlassImpl(input, false);
+}
+
+float4 LiquidGlassOptimizedPS(VSOut input) : SV_TARGET
+{
+    return LiquidGlassImpl(input, true);
 }

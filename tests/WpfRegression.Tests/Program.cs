@@ -18,6 +18,11 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        Check(DirectCompositionHostPolicy.UnsupportedReason(true, true, false, true, 712, 479) != null, "Reject layered WPF HWND");
+        Check(DirectCompositionHostPolicy.UnsupportedReason(false, false, true, true, 712, 479) != null, "Reject overlapping WPF airspace");
+        Check(DirectCompositionHostPolicy.UnsupportedReason(false, true, false, false, 712, 479) != null, "Reject transformed child clipping");
+        Check(DirectCompositionHostPolicy.UnsupportedReason(false, true, false, true, 0, 479) != null, "Reject invalid physical geometry");
+        Check(DirectCompositionHostPolicy.UnsupportedReason(false, true, false, true, 1068, 719) == null, "Allow isolated opaque child at scaled DPI");
         var source = new DrawingImage(new GeometryDrawing(Brushes.Blue, null,
             new RectangleGeometry(new Rect(0, 0, 700, 2145))));
         var image = new BackdropImage { Source = source };

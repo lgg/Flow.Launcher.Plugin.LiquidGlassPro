@@ -14,7 +14,7 @@ internal sealed partial class GpuLiquidGlassRenderer
 {
     private readonly record struct AsyncFrameKey(PixelRegion Window, long SettingsRevision);
     private AsyncOpticalStage? _asyncOptical, _retiringAsync;
-    private bool _asyncFailed;
+    private bool _asyncFailed, _asyncOptimized;
     internal bool AsyncTrialFailed => _asyncFailed || _asyncOptical?.Failed == true;
     internal string AsyncDiagnostics => _asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive");
 
@@ -29,9 +29,11 @@ internal sealed partial class GpuLiquidGlassRenderer
     }
 
     private bool TryRenderAsync(AsyncFrameKey key, DesktopSnapshot snapshot, PixelRegion crop, float blurPx,
-        Vector4 inputUv, LiquidGlassParamsCB glass, out bool result)
+        Vector4 inputUv, LiquidGlassParamsCB glass, bool requestOptimized, out bool result)
     {
         result = false;
+        bool optimized = requestOptimized && _optimizedGlassPS != null && _optimizedGlassBytecode != null;
+        if (_asyncOptical != null && _asyncOptimized != optimized) StopAsyncOptical();
         if (_retiringAsync != null)
         {
             if (!_retiringAsync.CleanupComplete) return false;
@@ -40,7 +42,8 @@ internal sealed partial class GpuLiquidGlassRenderer
         if (_asyncFailed) return false;
         try
         {
-            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, _glassBytecode!, _journal, _gpuAccess);
+            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess, () => Interlocked.Increment(ref _opticalSubmissions));
+            _asyncOptimized = optimized;
             var stage = _asyncOptical;
             if (stage.Failed || stage.BusyAgeMs >= 250)
                 throw new InvalidOperationException(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.");
@@ -78,6 +81,8 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
             image.AddDirtyRect(new Int32Rect(0, 0, _outW, _outH));
             _presentedFrames++; LastPresentedSourceAt = frame.SourceAt;
+            LastPresentedFrameId = frame.FrameId;
+            OpticsStatus = optimized ? "Optimized" : requestOptimized ? "Original (optimized unavailable)" : "Original";
             _lastSubmitMs = frame.SubmitMs;
             result = true;
             return true;
@@ -100,6 +105,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly DiagnosticJournal _journal;
         private readonly CaptureWorker _worker;
         private readonly GpuAccessGate _gpuAccess;
+        private readonly Action _onSubmitted;
         private readonly System.Threading.Timer _completionTimer;
         private readonly object _gate = new();
         private readonly List<Slot> _free = new(3);
@@ -126,8 +132,9 @@ internal sealed partial class GpuLiquidGlassRenderer
         private LiquidGlassParamsCB _lastGlass;
         private float _lastRadius;
         private bool _hasLast;
-        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal, GpuAccessGate gpuAccess)
+        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal, GpuAccessGate gpuAccess, Action onSubmitted)
         {
+            _onSubmitted = onSubmitted;
             _gpuAccess = gpuAccess;
             _device = device.QueryInterface<ID3D11Device>();
             _vsCode = vs; _blurCode = blur; _glassCode = glass; _journal = journal;
@@ -166,7 +173,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
             public void Dispose() { Event.Dispose(); Target.Dispose(); Texture.Dispose(); }
         }
-        internal sealed record Completed(AsyncFrameKey Key, long CreatedAt, long SourceAt, double SubmitMs, Slot Slot);
+        internal sealed record Completed(AsyncFrameKey Key, long CreatedAt, long SourceAt, long FrameId, double SubmitMs, Slot Slot);
         internal sealed class Frame : IDisposable
         {
             private readonly AsyncOpticalStage _owner;
@@ -174,6 +181,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             internal Frame(AsyncOpticalStage owner, Completed value) { _owner = owner; _value = value; }
             internal ID3D11Texture2D Texture => _value!.Slot.Texture;
             internal long SourceAt => _value!.SourceAt;
+            internal long FrameId => _value!.FrameId;
             internal double SubmitMs => _value!.SubmitMs;
             private Completed DetachValue() => Interlocked.Exchange(ref _value, null)!;
             internal void Return() => _owner.ReturnReady(DetachValue());
@@ -251,12 +259,14 @@ internal sealed partial class GpuLiquidGlassRenderer
                     bool transferred = false;
                     try
                     {
-                        using var access = _gpuAccess.EnterWorker();
                         if (Volatile.Read(ref _closed) != 0) return false;
-                        // Poll once, then submit the newest requested frame in
-                        // this same job if the previous event has completed.
-                        // Never impose an extra idle UI tick between jobs.
-                        if (_pending != null) PollPending();
+                        // Only the immediate context is shared. Recording uses
+                        // the worker's private deferred context and source lease.
+                        if (_pending != null)
+                        {
+                            using var pollAccess = _gpuAccess.EnterWorker();
+                            PollPending();
+                        }
                         if (_pending != null || Failed || source == null) return false;
                         Initialize();
                         int w = key.Window.Right - key.Window.Left, h = key.Window.Bottom - key.Window.Top;
@@ -269,13 +279,16 @@ internal sealed partial class GpuLiquidGlassRenderer
                         Draw(snapshot, crop, blurPx, inputUv, glass, srv, slot);
                         _record!.End(slot.Event);
                         using var commands = _record.FinishCommandList(false);
+                        using var submitAccess = _gpuAccess.EnterWorker();
                         if (Volatile.Read(ref _closed) != 0) return false;
                         _immediate!.ExecuteCommandList(commands, true);
                         _immediate.Flush();
                         double submit = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                         _lastRequested = snapshot; _lastCrop = crop; _lastKey = key; _lastRadius = blurPx; _lastGlass = glass; _hasLast = true;
                         Interlocked.Increment(ref _submitted);
-                        _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, submit, slot), source, start);
+                        _onSubmitted();
+                        if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot.FrameId, Stopwatch.GetTimestamp(), 1);
+                        _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, snapshot.FrameId, submit, slot), source, start);
                         transferred = true; slot = null;
                         Volatile.Write(ref _pendingGpu, 1);
                         PollPending();

@@ -44,11 +44,24 @@ jobs:
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           $dir = Join-Path $env:RUNNER_TEMP 'liquidglass-native'
           New-Item -ItemType Directory -Force $dir | Out-Null
-          $cmd = 'call "' + $vcvars + '" && cl /nologo /EHsc /std:c++17 /W4 tests\native\ShaderCropTest.cpp /Fo:"' + $dir + '\ShaderCropTest.obj" /Fe:"' + $dir + '\ShaderCropTest.exe" d3d11.lib d3dcompiler.lib && cl /nologo /EHsc /std:c++17 /W4 experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionProbe.obj" /Fe:"' + $dir + '\DirectCompositionProbe.exe" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib'
+          $hlsl = Get-Content Shaders/LiquidGlassGpu.hlsl -Raw
+          if ($hlsl.Contains(')LGHLSL"')) { throw 'Embedded shader delimiter collision' }
+          Set-Content -Path (Join-Path $dir 'EmbeddedOptics.h') -Value ('static const char kOpticalSource[] = R"LGHLSL(' + $hlsl + ')LGHLSL";') -Encoding utf8
+          $cmd = 'call "' + $vcvars + '" && cl /nologo /EHsc /std:c++17 /W4 tests\native\ShaderCropTest.cpp /Fo:"' + $dir + '\ShaderCropTest.obj" /Fe:"' + $dir + '\ShaderCropTest.exe" d3d11.lib d3dcompiler.lib && cl /nologo /EHsc /std:c++17 /W4 /I"' + $dir + '" experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionProbe.obj" /Fe:"' + $dir + '\DirectCompositionProbe.exe" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib'
+          $cmd += ' && cl /nologo /EHsc /std:c++17 /W4 /LD /DLG_PROBE_LIBRARY /I"' + $dir + '" experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionNative.obj" /Fe:"' + $dir + '\DirectCompositionNative.dll" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib /link /IMPLIB:"' + $dir + '\DirectCompositionNative.lib"'
           & cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
-          & (Join-Path $dir 'ShaderCropTest.exe')
+          & (Join-Path $dir 'ShaderCropTest.exe') --emit-bytecode 'Shaders/Compiled'
           if ($LASTEXITCODE -ne 0) { throw 'WARP shader equivalence failed' }
+
+      - name: Build isolated WPF host probe
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'liquidglass-native'
+          dotnet publish experiments/DirectCompositionWpfHost -c Release -o "$dir/wpf-host"
+          if ($LASTEXITCODE -ne 0) { throw 'WPF probe build failed' }
+          Copy-Item "$dir/DirectCompositionNative.dll" "$dir/wpf-host/"
+          Compress-Archive "$dir/wpf-host/*" "$dir/DirectCompositionWpfHost.zip" -Force
 
       - name: Restore dependencies
         run: dotnet restore Flow.Launcher.Plugin.LiquidGlassPro.csproj
@@ -74,6 +87,8 @@ jobs:
           if ($version -ne $projectVersion) { throw 'Plugin and project versions differ' }
           if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "v$version") { throw 'Tag and plugin versions differ' }
           "tag=v$version" >> $env:GITHUB_OUTPUT
+          $notes = "docs/release-v$version.md"
+          if (Test-Path $notes) { "notes=$notes" >> $env:GITHUB_OUTPUT }
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -84,6 +99,8 @@ jobs:
           files: |
             Flow.Launcher.Plugin.LiquidGlassPro.zip
             ${{ runner.temp }}/liquidglass-native/DirectCompositionProbe.exe
+            ${{ runner.temp }}/liquidglass-native/DirectCompositionWpfHost.zip
+          body_path: ${{ steps.version.outputs.notes }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

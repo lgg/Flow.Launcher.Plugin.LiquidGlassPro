@@ -10,11 +10,11 @@
     <RootNamespace>Flow.Launcher.Plugin.LiquidGlassPro</RootNamespace>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-    <Version>2.1.32</Version>
+    <Version>2.1.33</Version>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="tests/**/*.cs" />
+    <Compile Remove="tests/**/*.cs;experiments/**/*.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -29,6 +29,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Shaders\LiquidGlass.hlsl" />
     <EmbeddedResource Include="Shaders\LiquidGlassGpu.hlsl" />
+    <EmbeddedResource Include="Shaders\Compiled\*.cso" />
   </ItemGroup>
 
   <ItemGroup>

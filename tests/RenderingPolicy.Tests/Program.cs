@@ -207,6 +207,14 @@ Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60 - (
 Check(RenderingPolicy.CanHoldMovingTransition(false, true, 100), "Brief cross-monitor transition can retain current opening's surface");
 Check(!RenderingPolicy.CanHoldMovingTransition(false, true, 151), "Cross-monitor hold is strictly bounded");
 Check(!RenderingPolicy.CanHoldMovingTransition(false, false, 100), "Opening without a valid image cannot retain old content");
+using (var byteCache = new SizedResourceCache<MemoryStream>(4, 1000))
+{
+    var a = new MemoryStream(); var b = new MemoryStream();
+    byteCache.Store(5, 5, a, 400); byteCache.Store(5, 5, b, 800);
+    Check(!a.CanRead && b.CanRead && byteCache.TotalCost == 800, "Byte budget accounts for grouped texture cost");
+    byteCache.TrimTo(100);
+    Check(!b.CanRead && byteCache.TotalCost == 0, "Idle trim disposes cached resources");
+}
 using (var surfaces = new SizedResourceCache<MemoryStream>(2, 400))
 {
     var first = new MemoryStream();
@@ -322,6 +330,9 @@ Check(RenderingPolicy.FitSnapshotCrop(new PixelRegion(0, 0, 700, 479), 24, new P
 Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, false) == 1000.0 / 30, "Static stable desktop reduces capture polling");
 Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 10, false) == 1000.0 / 60 && RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, true) == 1000.0 / 60, "Movement and first frame retain full polling cadence");
 Check(RenderingPolicy.AdaptiveDdaInterval(15, 700, 500, false) == 1000.0 / 15, "Adaptive polling respects lower preset");
+Check(RenderingPolicy.CanDirectDdaRoi(adjacentA, edgeWindow), "Small contained ROI is eligible");
+Check(!RenderingPolicy.CanDirectDdaRoi(adjacentA, adjacentA) && !RenderingPolicy.CanDirectDdaRoi(adjacentA, new PixelRegion(1850,200,2000,400)), "Full output and seam use compositor");
+Check(!RenderingPolicy.CanWarmDdaFrame(adjacentB, new PixelRegion(100,100,500,500), trialScope, 0), "Distant outputs do not warm");
 Check(RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, firstCrossing, trialScope, 0), "Warm only inactive eligible outputs");
 Check(!RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, new[] { adjacentA }, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 3), "Ineligible and repeatedly unavailable outputs are not warmed");
 Check(RenderingPolicy.CanReusePrivateOptical(true, false, false, false, false, false, 0.1f, 0.1f), "Unchanged deferred optical frame is reused");
@@ -363,7 +374,9 @@ reader1.Dispose(); reader1.Dispose(); Check(leaseReleaseCount == 0, "One remaini
 reader2.Dispose(); Check(leaseReleaseCount == 1, "Last reader releases exactly once");
 var rolling = new FrameIntervalStats();
 for (int i = 0; i < 256; i++) rolling.Add(100);
-rolling.Add(10); var roll = rolling.Take();
+rolling.Add(10); var roll = rolling.Take(out var retainedIntervals, out bool intervalsTruncated);
+Check(intervalsTruncated && retainedIntervals.Length == 256 && rolling.Take(out _, out bool nextTruncated).Count == 0 && !nextTruncated,
+    "Interval overflow is reported and reset for the next window");
 Check(roll.Count == 256 && roll.Over50 == 255, "Rolling latency sample counts only retained values");
 Check(ToggleCommand.TryParse("asyncgpu", "asyncgpu", out var toggleTarget) && toggleTarget == null &&
     ToggleCommand.Resolve(false, toggleTarget), "Bare command toggles current value");
@@ -436,7 +449,8 @@ Check(PerformanceBenchmark.MatchesQuery(" LG benchmark ", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("", "lg benchmark"), "Exact active command detects query erasure");
 Check(PerformanceBenchmark.DecideQuery(false, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Hidden query clearing pauses instead of cancelling");
 Check(PerformanceBenchmark.DecideQuery(true, false, true, false, false) == PerformanceBenchmark.QueryAction.Wait, "Reopen with cleared query remains paused");
-Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen on same query resumes");
+Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Wait &&
+    PerformanceBenchmark.DecideQuery(true, true, true, true, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen does not resume without explicit request");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Erasing visible active query pauses");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, true, false) == PerformanceBenchmark.QueryAction.Wait &&
     PerformanceBenchmark.DecideQuery(true, false, false, true, true) == PerformanceBenchmark.QueryAction.Cancel, "Canonical query selection has bounded wait");
@@ -446,25 +460,36 @@ Check(CommandRoute.Parse(" test   benchmark full repeat ").Scope == CommandScope
     CommandRoute.Parse("test benchmark full repeat").Term == "benchmark full repeat" &&
     CommandRoute.Parse("benchmark").Scope == CommandScope.Legacy && CommandRoute.Parse("").Scope == CommandScope.Root, "Test namespace and legacy compatibility");
 var repeatedBench = new PerformanceBenchmark(0, 2);
-Check(repeatedBench.TotalStages == 16 && repeatedBench.Remaining(0) == 400, "Two-cycle duration and stage count");
+Check(repeatedBench.TotalStages == 22 && repeatedBench.Remaining(0) == 550, "Two-cycle duration and stage count");
 for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
 {
     double start = repeatedBench.StartedAt;
     bool best = repeatedBench.Current.Name == "direct";
     for (int second = 6; second <= 25; second++)
-        repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
+        repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0),
+            metrics: new PerformanceBenchmark.WindowMetrics(best ? 58 : 40, best ? 2 : 0, best ? 60 : 40, 0, 0, 0, 0, 0, null, null, null, null, null, null, "WPF", "Original"));
     repeatedBench.CompleteStage();
     bool advanced = repeatedBench.Advance(start + 25000);
-    if (stage == 7) Check(repeatedBench.Current.Name == "crop+direct+singlepoll", "Second cycle reverses order");
-    Check(advanced == (stage < 15), "Repeated run advances exact stage count");
+    if (stage == 10) Check(repeatedBench.Current.Name == "crop+direct+roi", "Second cycle reverses order");
+    Check(advanced == (stage < repeatedBench.TotalStages - 1), "Repeated run advances exact stage count");
 }
 Check(repeatedBench.Recommendation().Contains("Recommended (not applied): direct"), "Complete repeated benchmark recommends best measured configuration");
 var winningChoice = repeatedBench.BestChoice();
 Check(winningChoice != null && winningChoice.Mode.Name == "direct", "Structured choice matches benchmark ranking");
-var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll = true };
+Check(!new PluginSettings().ExperimentalDirectRoi, "Direct ROI is explicitly opt-in");
+var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll = true, ExperimentalDirectRoi = true };
 winningChoice!.Mode.ApplyTo(recommendedSettings, winningChoice.Sources);
-Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll, "Apply exact measured flags without automatic crop");
+Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll && !recommendedSettings.ExperimentalDirectRoi, "Apply exact measured flags without automatic crop");
 Check(new PerformanceBenchmark(0).BestChoice() == null, "Incomplete benchmark has no applicable choice");
+var missingSources = new PerformanceBenchmark(0, optics: true);
+for (int stage = 0; stage < missingSources.TotalStages; stage++)
+{
+    double started = missingSources.StartedAt;
+    for (int second = 6; second <= 25; second++)
+        missingSources.Add(started + second * 1000, 1, 60, 60, (60,16,20,33,0,0));
+    missingSources.CompleteStage(); missingSources.Advance(started + 25000);
+}
+Check(missingSources.BestChoice() == null, "Submission-only metrics cannot generate a recommendation without distinct source evidence");
 Check(double.IsPositiveInfinity(RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, true)) &&
     RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, false) == 8, "Single poll disables only intermediate retries");
 string historyRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lg-bench-" + Guid.NewGuid().ToString("N"));
@@ -472,6 +497,39 @@ try
 {
     Check(BenchmarkHistory.Save(historyRoot, "completed test") && BenchmarkHistory.Load(historyRoot) == "completed test", "Completed report persists independently");
     Check(BenchmarkHistory.Save(historyRoot, "next complete") && BenchmarkHistory.Load(historyRoot) == "next complete", "Completed report replaced atomically");
+    var export = new BenchmarkHistory.Export(1, DateTimeOffset.UtcNow, "test", "compact", 500, 500, 1, false,
+        "test recommendation", System.Diagnostics.Stopwatch.Frequency, movedBench.Measurements);
+    Check(BenchmarkHistory.SaveExport(historyRoot, export) &&
+        System.IO.File.ReadAllText(System.IO.Path.Combine(historyRoot, "last-benchmark.csv")).Contains("displayed_fps") &&
+        System.IO.File.ReadAllText(System.IO.Path.Combine(historyRoot, "last-benchmark.json")).Contains("QpcFrequency"),
+        "Machine-readable export is present and does not invent scanout FPS");
+    string context = BenchmarkHistory.ContextKey(new PluginSettings(), false);
+    Check(BenchmarkHistory.SaveSession(historyRoot, context, true, new PixelRegion(0,0,500,500),
+        new PixelRegion(0,0,500,500), new PixelRegion(0,0,1920,1080), 1, false, "stage report", movedBench), "Session checkpoint saved");
+    var saved = BenchmarkHistory.LoadSession(historyRoot);
+    var restored = PerformanceBenchmark.Restore(saved?.State, 90000);
+    Check(saved?.Full == true && restored?.Paused == true && restored.Index == 1 && restored.WarmupRemaining(90000) == 5,
+        "Persisted session restores paused, with completed stage and fresh warmup");
+    Check(PerformanceBenchmark.Restore(movedBench.CaptureCheckpoint() with { Index = 999 }, 0) == null, "Reject corrupt stage index");
+    var recommendation = BenchmarkHistory.CreateRecommendation(context, winningChoice!);
+    Check(BenchmarkHistory.SaveRecommendation(historyRoot, recommendation) &&
+        BenchmarkHistory.LoadRecommendation(historyRoot) is { } persisted &&
+        BenchmarkHistory.ChoiceOf(persisted).Mode == winningChoice!.Mode, "Recommendation persists separately");
+    Check(BenchmarkHistory.ClearSession(historyRoot) && BenchmarkHistory.LoadSession(historyRoot) == null &&
+        BenchmarkHistory.LoadRecommendation(historyRoot) != null && BenchmarkHistory.Load(historyRoot) == "next complete",
+        "Discarding a session retains last report and recommendation");
+    var writer = new BenchmarkCheckpointWriter(historyRoot, _ => { });
+    writer.Publish(saved);
+    writer.Publish(null);
+    Check(writer.Flush(TimeSpan.FromSeconds(5)) && BenchmarkHistory.LoadSession(historyRoot) == null,
+        "Stop supersedes queued checkpoints without resurrection");
+    writer.Publish(saved);
+    Check(writer.Flush(TimeSpan.FromSeconds(5)) && BenchmarkHistory.LoadSession(historyRoot) != null,
+        "New checkpoint after stop can be persisted");
+    var changedSettings = new PluginSettings { DdaSinglePoll = true };
+    Check(BenchmarkHistory.ContextKey(changedSettings, false) == context, "Measured flags do not invalidate context");
+    changedSettings.BlurRadius += 1;
+    Check(BenchmarkHistory.ContextKey(changedSettings, false) != context, "Different optics invalidate context");
 }
 finally { if (System.IO.Directory.Exists(historyRoot)) System.IO.Directory.Delete(historyRoot, true); }
 var gpuGate = new GpuAccessGate();
@@ -491,9 +549,40 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
 Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
+var opticsBench = new PerformanceBenchmark(0, 2, optics: true);
+var opticsSettings = new PluginSettings { DdaSinglePoll = true, DdaWait = true };
+Check(opticsBench.Optics && opticsBench.TotalStages == 4 && !opticsSettings.ExperimentalOptimizedOptics, "Original optics is default; dedicated two-mode profile");
+opticsBench.Advance(25000);
+opticsBench.Current.ApplyTo(opticsSettings, false);
+Check(opticsSettings.ExperimentalOptimizedOptics && opticsSettings.DdaSinglePoll && opticsSettings.DdaWait, "Optics benchmark preserves capture flags");
 var ageBench = new PerformanceBenchmark(0);
 for (int i = 6; i <= 25; i++) ageBench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0), 35, 48, 47, 2, "DXGI");
 Check(ageBench.CompleteStage().Contains("age P95=35") && ageBench.Summary().Contains("GPU gate skips=40"), "Age, source and contention metrics are recorded");
+var distributionBench = new PerformanceBenchmark(0);
+for (int second = 6; second <= 25; second++)
+{
+    double[] raw = second == 6 ? Enumerable.Repeat(100d, 60).ToArray() : Enumerable.Repeat(10d, 20).ToArray();
+    distributionBench.Add(second * 1000, 1, raw.Length, raw.Length,
+        (raw.Length, raw[0], raw[0], raw[0], second == 6 ? raw.Length : 0, second == 6 ? raw.Length : 0), raw[0],
+        rawIntervals: raw, rawAges: raw);
+}
+Check(distributionBench.Summary().Contains("stage p50/p95/p99=10") && distributionBench.Summary().Contains("/100") &&
+    distributionBench.Summary().Contains("age P95=100"), "Stage percentiles weight individual frames instead of windows");
+distributionBench.RestartStage(30000);
+distributionBench.Add(36000, 1, 50, 45, (50,16,20,33,1,0), backend: "DXGI");
+distributionBench.Add(37000, 1, 50, 45, (50,16,20,33,1,0), backend: "WGC");
+Check(distributionBench.Summary().Contains("async fallback=True"), "Mixed actual capture backends invalidate comparison");
+distributionBench.RestartStage(38000);
+Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
+var measuredUnique = new PerformanceBenchmark.WindowMetrics(12, 48, 65, 2, 4, 1024, 60, 4096, 100, 1000, 2000, 1, 2, 3, "WPF", "Original");
+Check(measuredUnique.Valid && !(measuredUnique with { CropBytes = -1 }).Valid, "Window telemetry rejects invalid counters");
+var uniqueBench = new PerformanceBenchmark(0);
+for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique);
+uniqueBench.CompleteStage();
+Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0].Optical == 60, "Repeated presentations cannot inflate distinct source rate");
+Check(Math.Abs(RenderingPolicy.AlignCaptureDeadline(20, 10, 2, 16, 2)-21.5)<.001,
+    "Phase alignment correction is bounded");
+Check(RenderingPolicy.AlignCaptureDeadline(20, 10, 100, 16, 2)==20, "Stale pulse cannot alter capture cadence");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

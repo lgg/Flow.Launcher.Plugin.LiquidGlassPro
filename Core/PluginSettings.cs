@@ -67,6 +67,7 @@ public sealed class PluginSettings
     public bool? DdaCompactOverride { get; set; }
     public bool DdaAutoCrop { get; set; }
     public bool DdaSinglePoll { get; set; }
+    public bool ExperimentalDirectRoi { get; set; }
     public bool? DdaDirectOverride { get; set; }
     [JsonIgnore] public bool DdaWait { get => DdaWaitOverride ?? false; set => DdaWaitOverride = value; }
     [JsonIgnore] public bool DdaCompact { get => DdaCompactOverride ?? DdaLowLatency; set => DdaCompactOverride = value; }
@@ -79,6 +80,7 @@ public sealed class PluginSettings
     }
     internal PluginSettings Copy() => (PluginSettings)MemberwiseClone();
     public bool ExperimentalAsyncOptical { get; set; } = false;
+    public bool ExperimentalOptimizedOptics { get; set; } = false;
     public bool ExperimentalCompositionPacing { get; set; } = false;
     public bool TraceDispatcherOperations { get; set; } = false;
     public bool AutoSyncTheme { get; set; } = true;

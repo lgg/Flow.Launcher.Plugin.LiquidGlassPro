@@ -288,6 +288,19 @@ internal static class RenderingPolicy
     internal static double NextCaptureDeadline(double previous, double now, double interval) =>
         previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
 
+    // Adjust the next absolute deadline toward the next presentation pulse,
+    // with a bounded correction. Never create a burst to catch up missed ticks.
+    internal static double AlignCaptureDeadline(double nominal, double now, double sincePulseMs, double interval, double leadMs)
+    {
+        if (!double.IsFinite(sincePulseMs) || sincePulseMs < 0 || sincePulseMs > 2*interval ||
+            !double.IsFinite(interval) || interval <= 0 || !double.IsFinite(leadMs)) return nominal;
+        double lead = Math.Clamp(leadMs, Math.Min(.5, interval*.4), Math.Min(4, interval*.4));
+        double phase = now - sincePulseMs - lead;
+        double target = phase + Math.Round((nominal-phase)/interval)*interval;
+        double adjustment = Math.Clamp(target-nominal, -1.5, 1.5);
+        return Math.Max(now, nominal + adjustment);
+    }
+
     internal static bool DeferWgc(bool nativeHidden, bool ddaEligible, double now, double deadline) =>
         nativeHidden || (ddaEligible && now < deadline);
 
@@ -429,8 +442,19 @@ internal static class RenderingPolicy
     internal static bool CanRetainDdaAllocations(bool requested, IntPtr currentDevice, IntPtr allocationDevice) =>
         requested && currentDevice != IntPtr.Zero && currentDevice == allocationDevice;
 
+    internal static bool CanDirectDdaRoi(PixelRegion output, PixelRegion roi)
+    {
+        if (roi.IsEmpty || !output.Contains(roi)) return false;
+        long whole = (long)(output.Right-output.Left)*(output.Bottom-output.Top);
+        long area = (long)(roi.Right-roi.Left)*(roi.Bottom-roi.Top);
+        return whole > 0 && area > 0 && area <= whole / 2;
+    }
+
     internal static bool CanWarmDdaFrame(PixelRegion output, PixelRegion required, IReadOnlyList<PixelRegion> eligible, int attempts) =>
-        attempts < 3 && !output.Intersects(required) && eligible.Contains(output);
+        attempts < 3 && !output.Intersects(required) && eligible.Contains(output) &&
+        // Only a nearby monitor can become relevant during the next movement.
+        (long)output.Left <= (long)required.Right + 256 && (long)output.Right >= (long)required.Left - 256 &&
+        (long)output.Top <= (long)required.Bottom + 256 && (long)output.Bottom >= (long)required.Top - 256;
 
     internal static bool CanReusePrivateOptical(bool pending, bool resize, bool blurChanged, bool force, bool lumaChanged,
         bool geometryChanged, float previousSweep, float sweep) =>

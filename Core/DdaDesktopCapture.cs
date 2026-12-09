@@ -16,7 +16,8 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed class DdaDesktopCapture
 {
     private readonly DiagnosticJournal _journal;
-    internal DdaDesktopCapture(DiagnosticJournal journal) => _journal = journal;
+    private readonly GpuAccessGate _gpuAccess;
+    internal DdaDesktopCapture(DiagnosticJournal journal, GpuAccessGate gpuAccess) { _journal = journal; _gpuAccess = gpuAccess; }
     private sealed class OutputState : IDisposable
     {
         internal readonly PixelRegion Bounds;
@@ -35,7 +36,23 @@ internal sealed class DdaDesktopCapture
         internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
         internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
         { Bounds = bounds; Duplication = duplication; }
-        public void Dispose() { Texture?.Dispose(); Duplication.Dispose(); }
+        internal bool FrameHeld;
+        internal void ReleaseHeldFrame(bool checkResult)
+        {
+            if (!FrameHeld) return;
+            FrameHeld = false;
+            var result = Duplication.ReleaseFrame();
+            if (checkResult) result.CheckError();
+        }
+        public void Dispose()
+        {
+            try { ReleaseHeldFrame(checkResult: false); }
+            finally
+            {
+                try { Texture?.Dispose(); }
+                finally { Duplication.Dispose(); }
+            }
+        }
     }
 
     private readonly Dictionary<PixelRegion, OutputState> _outputs = new();
@@ -92,8 +109,145 @@ internal sealed class DdaDesktopCapture
     internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
     private PixelRegion _lastBounds, _lastPolledRequired, _lastPolledBounds;
     private long _lastComposedOutputRevision = -1;
+    private PixelRegion _roiCandidate, _roiOutput, _roiBounds;
+    private long _roiStableSince;
+    private DesktopSnapshot? _roiPending;
+    private bool _roiActive;
+    private long _directRoiFrames;
+    internal long DirectRoiFrames => Interlocked.Read(ref _directRoiFrames);
+    private long _captureCopies, _captureBytes;
+    internal (long Copies, long Bytes) CaptureWork => (Interlocked.Read(ref _captureCopies), Interlocked.Read(ref _captureBytes));
+    private void CountCaptureCopy(long pixels)
+    {
+        Interlocked.Increment(ref _captureCopies);
+        Interlocked.Add(ref _captureBytes, pixels * 4);
+    }
+    private sealed record CapturePlan(PixelRegion Required, PixelRegion Wanted, PixelRegion[] Verified, PixelRegion[] Physical,
+        PixelRegion Bounds, bool Gap, PixelRegion[] Selected, long Pixels, int PrimaryIndex, bool SharedWindow);
+    private CapturePlan? _plan;
+    private CapturePlan GetCapturePlan(PixelRegion required, PixelRegion wanted, PixelRegion[] verified, PixelRegion[] physical)
+    {
+        if (_plan is { } cached && cached.Required == required && cached.Wanted == wanted &&
+            cached.Verified.AsSpan().SequenceEqual(verified) && cached.Physical.AsSpan().SequenceEqual(physical)) return cached;
+        if (!RenderingPolicy.CoversDdaRegion(required, verified, physical, out bool gap))
+            throw new InvalidOperationException("Required desktop area is not covered by eligible DXGI outputs.");
+        bool padded = RenderingPolicy.CoversDdaRegion(wanted, verified, physical, out bool paddingGap) && wanted.Contains(required);
+        var bounds = padded ? wanted : required;
+        gap = padded ? paddingGap : gap;
+        var selected = verified.Distinct().Where(x => x.Intersects(bounds)).ToArray();
+        long pixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
+        if (selected.Length == 0 || selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
+            pixels > 16_000_000 || !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+            throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
+        return _plan = new(required, wanted, verified.ToArray(), physical.ToArray(), bounds, gap, selected, pixels,
+            RenderingPolicy.PrimaryDdaOutput(required, selected), selected.Count(output => output.Intersects(required)) > 1);
+    }
+
+    private void LeaveDirectRoi()
+    {
+        _roiPending?.ReleaseGpu(); _roiPending = null;
+        if (_roiActive && _outputs.Remove(_roiOutput, out var output))
+            output.Dispose(); // The full output cache may be stale; acquire fresh pixels after reopening.
+        _roiActive = false; _roiOutput = _roiBounds = default;
+        _lastComposedOutputRevision = -1;
+    }
+
+    private DesktopSnapshot? CaptureDirectRoi(ID3D11Device device, OutputState output, PixelRegion bounds,
+        int waitMs, long publishNotBefore, out string detail)
+    {
+        output.ReleaseHeldFrame(checkResult: true);
+        StageIs("direct ROI acquire");
+        long start = Stopwatch.GetTimestamp();
+        output.LastPollMs = Environment.TickCount64; output.LastWaitMs = waitMs;
+        var res = output.Duplication.AcquireNextFrame((uint)waitMs, out var info, out var resource);
+        _acquireTimes.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        if (res == Vortice.DXGI.ResultCode.WaitTimeout)
+        {
+            Interlocked.Increment(ref _timeouts); output.SampleTimeouts++; resource?.Dispose();
+        }
+        else
+        {
+            if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI ROI acquire failed: {res}"); }
+            output.FrameHeld = true;
+            bool retained = false;
+            try
+            {
+                if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
+                if (info.LastPresentTime == 0) Interlocked.Increment(ref _pointerOnly);
+                else
+                {
+                    Interlocked.Increment(ref _desktopFrames);
+                    Interlocked.Add(ref _accumulatedFrames, info.AccumulatedFrames);
+                    output.SampleFrames++; output.SampleAccumulated += info.AccumulatedFrames;
+                    output.SampleCoalesced += Math.Max(0L, (long)info.AccumulatedFrames - 1);
+                    long present = (long)info.LastPresentTime;
+                    if (output.LastPresentQpc > 0 && present > output.LastPresentQpc)
+                    {
+                        double ms = Stopwatch.GetElapsedTime(output.LastPresentQpc, present).TotalMilliseconds;
+                        output.Intervals.Add(ms);
+                        if (ms >= 4 && ms <= 100) output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? ms : .8 * output.SourceIntervalMs + .2 * ms;
+                    }
+                    output.LastPresentQpc = present;
+                    if (!MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
+                    {
+                        // A desktop update outside this crop does not make a new ROI frame.
+                        retained = true;
+                    }
+                    else
+                    {
+                    using var access = _gpuAccess.EnterWorker();
+                    StageIs("direct ROI copy");
+                    long copyStart = Stopwatch.GetTimestamp();
+                    using var frame = resource.QueryInterface<ID3D11Texture2D>();
+                    if (frame.Description.Width != (uint)(output.Bounds.Right-output.Bounds.Left) ||
+                        frame.Description.Height != (uint)(output.Bounds.Bottom-output.Bounds.Top) ||
+                        frame.Description.Format != Format.B8G8R8A8_UNorm)
+                        throw new InvalidOperationException("DXGI ROI output changed.");
+                    int w = bounds.Right-bounds.Left, h = bounds.Bottom-bounds.Top;
+                    int x = bounds.Left-output.Bounds.Left, y = bounds.Top-output.Bounds.Top;
+                    long generation = _poolGeneration;
+                    var texture = Rent(w,h);
+                    bool transferred = false;
+                    try
+                    {
+                        _context!.CopySubresourceRegion(texture,0,0,0,0,frame,0,new Box(x,y,0,x+w,y+h,1));
+                        CountCaptureCopy((long)w * h);
+                        var next = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI direct ROI", gpuTexture:texture,
+                            gpuDevice:device.NativePointer, gpuRevision:++_revision, recycle:t=>Recycle(t,generation,w,h),
+                            isDda:true, sourcePresentAt:present, isDirectRoi:true);
+                        transferred = true;
+                        _roiPending?.ReleaseGpu(); _roiPending = next;
+                        output.Revision = ++_outputRevision;
+                        // Do not retain full-output data that will no longer be updated.
+                        output.Texture?.Dispose(); output.Texture = null;
+                        Interlocked.Increment(ref _directRoiFrames);
+                        Interlocked.Increment(ref _relevantFrames); output.SampleRelevant++;
+                    }
+                    finally { if (!transferred) Recycle(texture,generation,w,h); }
+                    _copyTimes.Add(Stopwatch.GetElapsedTime(copyStart).TotalMilliseconds);
+                    }
+                }
+                retained = true;
+            }
+            finally
+            {
+                try { resource?.Dispose(); }
+                finally { if (!retained) output.ReleaseHeldFrame(checkResult:false); }
+            }
+        }
+        if (_roiPending == null || publishNotBefore > Stopwatch.GetTimestamp())
+        {
+            LastCaptureUnchanged = true;
+            detail = "DXGI direct ROI unchanged or publication paced.";
+            return null;
+        }
+        var snapshot = _roiPending; _roiPending = null;
+        _lastBounds = bounds; _lastComposedOutputRevision = output.Revision;
+        detail = $"DXGI direct ROI; one source-to-snapshot copy; {bounds.Right-bounds.Left}x{bounds.Bottom-bounds.Top}.";
+        return snapshot;
+    }
     private readonly object _poolGate = new();
-    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 8_000_000);
+    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 32_000_000);
     private long _poolGeneration;
 
     internal static PixelRegion[] GetCompatibleOutputs(ID3D11Device device)
@@ -161,6 +315,7 @@ internal sealed class DdaDesktopCapture
         EnsurePreparedTopology(device, physical);
         foreach (var region in physical)
         {
+            if (_roiActive && region == _roiOutput) continue;
             if (!RenderingPolicy.CanWarmDdaFrame(region, required, eligible,
                 _warmFrameAttempts.GetValueOrDefault(region))) continue;
             if (_outputs.TryGetValue(region, out var output) && output.Texture != null) continue;
@@ -186,6 +341,7 @@ internal sealed class DdaDesktopCapture
                 // retried on a later pass; no frame is published by warmup.
                 if (UpdateOutput(output, region, out _) && output.Texture != null)
                 {
+                    output.ReleaseHeldFrame(checkResult: true);
                     Interlocked.Increment(ref _warmFrames);
                     _journal.Write("DDA-WARMUP", $"First frame ready; output={region}; eligible=True");
                 }
@@ -213,6 +369,29 @@ internal sealed class DdaDesktopCapture
         Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
         Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
     };
+
+    private static unsafe bool MetadataMayAffectRoi(OutputState output, uint metadataBytes, PixelRegion roi)
+    {
+        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return true;
+        int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
+        int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
+        if (output.Moves.Length < maxMoves) output.Moves = new OutduplMoveRect[maxMoves];
+        if (output.Dirty.Length < maxDirty) output.Dirty = new RawRect[maxDirty];
+        if (!output.Duplication.GetFrameMoveRects((uint)(output.Moves.Length * sizeof(OutduplMoveRect)), output.Moves, out uint moveBytes).Success ||
+            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return true;
+        if (moveBytes % sizeof(OutduplMoveRect) != 0 || dirtyBytes % sizeof(RawRect) != 0) return true;
+        int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
+        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty == 0 || moves + dirty > 64) return true;
+        var local = new PixelRegion(0,0,output.Bounds.Right-output.Bounds.Left,output.Bounds.Bottom-output.Bounds.Top);
+        var interest = new PixelRegion(roi.Left-output.Bounds.Left,roi.Top-output.Bounds.Top,roi.Right-output.Bounds.Left,roi.Bottom-output.Bounds.Top);
+        for (int i=0;i<moves+dirty;i++)
+        {
+            var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i-moves];
+            var part = new PixelRegion(rect.Left,rect.Top,rect.Right,rect.Bottom);
+            if (part.IsEmpty || !local.Contains(part) || part.Intersects(interest)) return true;
+        }
+        return false;
+    }
 
     private unsafe bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, uint metadataBytes, PixelRegion interest, out bool relevant)
     {
@@ -249,6 +428,7 @@ internal sealed class DdaDesktopCapture
         {
             _context!.CopySubresourceRegion(output.Texture!, 0, (uint)merged.Left, (uint)merged.Top, 0, frame, 0,
                 new Box(merged.Left, merged.Top, 0, merged.Right, merged.Bottom, 1));
+            CountCaptureCopy(bounding);
             foreach (var part in changed) relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
                 part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
             return true;
@@ -257,6 +437,7 @@ internal sealed class DdaDesktopCapture
         {
             _context!.CopySubresourceRegion(output.Texture!, 0, (uint)part.Left, (uint)part.Top, 0, frame, 0,
                 new Box(part.Left, part.Top, 0, part.Right, part.Bottom, 1));
+            CountCaptureCopy((long)(part.Right - part.Left) * (part.Bottom - part.Top));
             relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
                 part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
         }
@@ -266,6 +447,8 @@ internal sealed class DdaDesktopCapture
     private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated, int waitMs = 0)
     {
         accumulated = 0;
+        StageIs("Release previous frame");
+        output.ReleaseHeldFrame(checkResult: true);
         StageIs("AcquireNextFrame");
         long acquiredAt = Stopwatch.GetTimestamp();
         output.LastPollMs = Environment.TickCount64; output.LastWaitMs = waitMs;
@@ -274,13 +457,15 @@ internal sealed class DdaDesktopCapture
         if (res == Vortice.DXGI.ResultCode.WaitTimeout)
         { Interlocked.Increment(ref _timeouts); output.SampleTimeouts++; resource?.Dispose(); return output.Texture != null; }
         if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
+        output.FrameHeld = true;
+        bool copied = false;
         try
         {
             if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
             if (info.LastPresentTime == 0)
             {
                 Interlocked.Increment(ref _pointerOnly);
-                if (output.Texture != null) return true;
+                if (output.Texture != null) { copied = true; return true; }
             }
             else
             {
@@ -298,6 +483,7 @@ internal sealed class DdaDesktopCapture
                 }
                 if (present > 0) output.LastPresentQpc = present;
             }
+            using var access = _gpuAccess.EnterWorker();
             StageIs("frame metadata and texture copy");
             long copyStarted = Stopwatch.GetTimestamp();
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
@@ -311,6 +497,7 @@ internal sealed class DdaDesktopCapture
             {
                 output.Texture ??= TakeOutputTexture(output.Bounds, width, height);
                 _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
+                CountCaptureCopy((long)width * height);
                 relevant = true;
             }
             if (relevant)
@@ -320,14 +507,21 @@ internal sealed class DdaDesktopCapture
             }
             _copyTimes.Add(Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
             accumulated = info.AccumulatedFrames;
+            copied = true;
             return true;
         }
-        finally { StageIs("ReleaseFrame"); resource?.Dispose(); output.Duplication.ReleaseFrame().CheckError(); }
+        finally
+        {
+            // No acquired resource escapes this scope. The independently owned
+            // output texture is used for composition after the duplication lease ends.
+            try { resource?.Dispose(); }
+            finally { if (!copied) output.ReleaseHeldFrame(checkResult: false); }
+        }
     }
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
         PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
-        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false)
+        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false, bool directRoi = false)
     {
         failed = false;
         LastCaptureUnchanged = false;
@@ -337,26 +531,33 @@ internal sealed class DdaDesktopCapture
             StageIs("device and output selection");
             EnsureDevice(device);
             EnsurePreparedTopology(device, physicalOutputs);
-            var usable = verifiedOutputs.Distinct().ToArray();
-            if (!RenderingPolicy.CoversDdaRegion(required, verifiedOutputs, physicalOutputs, out bool gap))
-                throw new InvalidOperationException("Required desktop area is not covered by eligible DXGI outputs.");
-            // Padding may be dropped if it reaches an unverified output.
-            bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap) && wanted.Contains(required);
-            var bounds = padded ? wanted : required;
-            gap = padded ? paddingGap : gap;
-            var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
-            if (selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
-                selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) > 16_000_000 ||
-                !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
-                throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
+            var plan = GetCapturePlan(required, wanted, verifiedOutputs, physicalOutputs);
+            var bounds = plan.Bounds; bool gap = plan.Gap; var selected = plan.Selected;
             long now = Environment.TickCount64;
-            long activePixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
+            bool roiEligible = directRoi && skipUnchanged && adaptive && !gap && selected.Length == 1 &&
+                RenderingPolicy.CanDirectDdaRoi(selected[0], bounds);
+            if (_roiCandidate != bounds) { _roiCandidate = bounds; _roiStableSince = now; }
+            if (_roiActive && (!roiEligible || _roiOutput != selected[0] || _roiBounds != bounds || _lastComposedOutputRevision < 0))
+            {
+                LeaveDirectRoi(); _roiStableSince = now;
+            }
+            if (roiEligible && (_roiActive || (now - _roiStableSince >= 500 && _lastBounds == bounds &&
+                _lastComposedOutputRevision >= 0 && _outputs.TryGetValue(selected[0], out var candidate) && candidate.Texture != null)))
+            {
+                _roiActive = true; _roiOutput = selected[0]; _roiBounds = bounds;
+                var direct = _outputs[_roiOutput]; direct.LastUsedMs = now;
+                int wait = RenderingPolicy.AdaptivePrimaryWait(primaryWaitMs,
+                    direct.LastPresentQpc > 0 ? Stopwatch.GetElapsedTime(direct.LastPresentQpc).TotalMilliseconds : double.NaN,
+                    direct.SourceIntervalMs, false);
+                return CaptureDirectRoi(device, direct, bounds, wait, publishNotBefore, out detail);
+            }
+            long activePixels = plan.Pixels;
             int retained = selected.Length;
             foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).OrderByDescending(x => _outputs[x].LastUsedMs).ToArray())
             {
                 long pixels = (long)(old.Right - old.Left) * (old.Bottom - old.Top);
                 if (verifiedOutputs.Contains(old) && retained < 4 && activePixels + pixels <= 16_000_000)
-                { retained++; activePixels += pixels; continue; }
+                { _outputs[old].ReleaseHeldFrame(checkResult: true); retained++; activePixels += pixels; continue; }
                 _outputs[old].Dispose(); _outputs.Remove(old); _warmFrameAttempts.Remove(old);
                 _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }
@@ -368,8 +569,8 @@ internal sealed class DdaDesktopCapture
             }
             bool ready = true;
             uint accumulated = 0;
-            int primaryIndex = RenderingPolicy.PrimaryDdaOutput(required, selected);
-            bool sharedWindow = selected.Count(output => output.Intersects(required)) > 1;
+            int primaryIndex = plan.PrimaryIndex;
+            bool sharedWindow = plan.SharedWindow;
             // Wait only on the output covering most of the window. Neighbours are
             // polled without waiting, so several timeouts never accumulate.
             for (int step = 0; step < selected.Length; step++)
@@ -414,6 +615,7 @@ internal sealed class DdaDesktopCapture
                 detail = "DXGI publication paced; newest desktop revision retained.";
                 return null;
             }
+            using var compositionAccess = _gpuAccess.EnterWorker();
             StageIs("compose snapshot texture");
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
             long generation = _poolGeneration;
@@ -432,6 +634,7 @@ internal sealed class DdaDesktopCapture
                     int x = part.Left - region.Left, y = part.Top - region.Top;
                     _context!.CopySubresourceRegion(texture, 0, (uint)(part.Left - bounds.Left), (uint)(part.Top - bounds.Top), 0,
                         _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
+                    CountCaptureCopy((long)(part.Right - part.Left) * (part.Bottom - part.Top));
                 }
                 _revision++; _lastBounds = bounds; _lastComposedOutputRevision = selectedRevision;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
@@ -472,7 +675,7 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            if (generation == _poolGeneration) { _pool.Store(width, height, texture); return; }
+            if (generation == _poolGeneration) { _pool.Store(width, height, texture, (long)width*height*4); return; }
         }
         texture.Dispose();
     }
@@ -490,6 +693,8 @@ internal sealed class DdaDesktopCapture
     {
         StageIs("close duplication");
         _inputSampleAt = Stopwatch.GetTimestamp();
+        LeaveDirectRoi();
+        _roiCandidate = default; _roiStableSince = 0;
         _lastPolledRequired = _lastPolledBounds = default;
         _acquireTimes.Take(); _copyTimes.Take();
         Volatile.Write(ref _inputSample, "awaiting per-output sample");

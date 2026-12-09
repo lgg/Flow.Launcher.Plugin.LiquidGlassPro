@@ -38,6 +38,20 @@ internal static class ShaderCompiler
         try
         {
             var asm = Assembly.GetExecutingAssembly();
+            // The release embeds exactly the GPU bytecode exercised by WARP.
+            // Source builds without the generated resources still compile HLSL.
+            if (resourceName.EndsWith(".LiquidGlassGpu.hlsl", StringComparison.Ordinal))
+            {
+                using var compiled = asm.GetManifestResourceStream(
+                    $"Flow.Launcher.Plugin.LiquidGlassPro.Shaders.Compiled.{entryPoint}.{target}.cso");
+                if (compiled is not null && compiled.Length is >= 32 and <= 1048576)
+                {
+                    byte[] bytes = new byte[(int)compiled.Length];
+                    compiled.ReadExactly(bytes);
+                    if (bytes[0] == 'D' && bytes[1] == 'X' && bytes[2] == 'B' && bytes[3] == 'C')
+                        return bytes;
+                }
+            }
             using var stream = asm.GetManifestResourceStream(resourceName);
             if (stream is null)
             {
