@@ -140,18 +140,54 @@ internal sealed class GlassController : IDisposable
     internal bool BenchmarkPaused => _benchmark != null ? _benchmark.Paused && !_benchmarkAwaitingQuery : _savedBenchmark != null;
     internal string RecommendationProvenance => _savedRecommendation is { } saved ? $"Measured {saved.SavedAt:yyyy-MM-dd HH:mm} UTC; {saved.Adapter}; {saved.Width}x{saved.Height}; explicit apply only" : "";
     internal PerformanceBenchmark.Choice? BenchmarkChoice => Volatile.Read(ref _benchmarkChoice);
+    internal bool CanRestoreBenchmarkSettings(PluginSettings settings) =>
+        _rollback is { } saved && saved.AppliedContext == BenchmarkHistory.ContextKey(settings, false, quick: true);
+    private BenchmarkHistory.Rollback? _rollback;
+    internal string[]? ConfirmationPair(PluginSettings settings) =>
+        _savedRecommendation is { Key: true, Pair: { Length: 2 } pair } saved &&
+        saved.Context == BenchmarkHistory.ContextKey(settings, true, quick: true) &&
+        saved.Adapter == _gpuRenderer.AdapterName ? pair.ToArray() : null;
+    internal string LastRanking
+    {
+        get
+        {
+            string report = _lastCompletedBenchmark;
+            int start = report.IndexOf("Configuration ranking", StringComparison.Ordinal);
+            if (start < 0) return "No Key configuration ranking available.";
+            int end = report.IndexOf("Baseline drift:", start, StringComparison.Ordinal);
+            return end < 0 ? report[start..] : report[start..end].TrimEnd();
+        }
+    }
+    internal bool TryRestoreBenchmarkSettings(PluginSettings settings)
+    {
+        if (!CanRestoreBenchmarkSettings(settings) || _rollback == null || HasBenchmark) return false;
+        settings.CopyBenchmarkOptionsFrom(_rollback.Before);
+        _rollback = null; BenchmarkHistory.ClearRollback(_journal.RootPath);
+        _benchmarkStatus = "Previous configuration restored";
+        Trace("BENCHMARK", "Previous rendering configuration restored.");
+        return true;
+    }
     internal bool TryApplyBenchmarkChoice(PerformanceBenchmark.Choice choice, PluginSettings settings)
     {
         if (!ReferenceEquals(BenchmarkChoice, choice) || _savedRecommendation is not { } saved) return false;
-        if (saved.Context != BenchmarkHistory.ContextKey(settings, choice.Sources, choice.Optics) ||
+        if (saved.Context != BenchmarkHistory.ContextKey(settings, choice.Sources, choice.Optics, choice.Key) ||
             (saved.Adapter.Length > 0 && !string.Equals(saved.Adapter, _gpuRenderer.AdapterName, StringComparison.Ordinal)))
         {
             _api.ShowMsgError("Liquid Glass Pro", "Recommendation was measured with different settings or GPU adapter. Restore compatible settings or run a new benchmark.");
             return false;
         }
-        PauseBenchmark("applying saved recommendation");
-        choice.Mode.ApplyTo(settings, choice.Sources);
-        if (_benchmark != null) _benchmarkOriginal = settings;
+        if (HasBenchmark) return false;
+        var before = settings.Copy();
+        var after = settings.Copy();
+        choice.ApplyTo(after);
+        var rollback = new BenchmarkHistory.Rollback(before, BenchmarkHistory.ContextKey(after, false, quick: true));
+        if (!BenchmarkHistory.SaveRollback(_journal.RootPath, rollback))
+        {
+            _api.ShowMsgError("Liquid Glass Pro", "Could not save rollback settings. Recommendation not applied.");
+            return false;
+        }
+        _rollback = rollback;
+        choice.ApplyTo(settings);
         _benchmarkStatus = "Recommended configuration applied";
         Trace("BENCHMARK", $"Applied measured configuration: {choice.Mode.Name}");
         return true;
@@ -230,6 +266,7 @@ internal sealed class GlassController : IDisposable
         _savedBenchmark = BenchmarkHistory.LoadSession(journal.RootPath);
         _checkpointWriter = new BenchmarkCheckpointWriter(journal.RootPath, message => journal.Write("BENCHMARK", message));
         _savedRecommendation = BenchmarkHistory.LoadRecommendation(journal.RootPath);
+        _rollback = BenchmarkHistory.LoadRollback(journal.RootPath);
         if (_savedRecommendation != null) _benchmarkChoice = BenchmarkHistory.ChoiceOf(_savedRecommendation);
         _gpuRenderer = new GpuLiquidGlassRenderer(api, journal, _gpuAccess);
         _backgroundCapture = new BackgroundCaptureService(journal, _gpuAccess);
@@ -1793,16 +1830,30 @@ internal sealed class GlassController : IDisposable
         Trace("DISPLAY-RATE", _displayRates);
     }
 
+    private int _dwmSampling;
     private void SampleDwm(double seconds)
     {
-        if (!Win32Interop.TryGetDwmTiming(out var sample))
-        { _dwmRate = "DWM timing unavailable"; _lastDwmFrame = _lastDwmRefresh = null; return; }
-        double composeHz = sample.ComposeDenominator == 0 ? 0 : (double)sample.ComposeNumerator / sample.ComposeDenominator;
-        double refreshHz = sample.RefreshDenominator == 0 ? 0 : (double)sample.RefreshNumerator / sample.RefreshDenominator;
-        string frameRate = _lastDwmFrame is ulong frame && sample.Frame >= frame ? ((sample.Frame - frame) / seconds).ToString("F1") : "n/a";
-        string refreshRate = _lastDwmRefresh is ulong refresh && sample.Refresh >= refresh ? ((sample.Refresh - refresh) / seconds).ToString("F1") : "n/a";
-        _lastDwmFrame = sample.Frame; _lastDwmRefresh = sample.Refresh;
-        _dwmRate = $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; system composition counter/s={frameRate}; composition refresh counter/s={refreshRate}";
+        if (Interlocked.CompareExchange(ref _dwmSampling, 1, 0) != 0) return;
+        // DWM timing is diagnostic only. Never let a synchronous compositor call block the presentation callback.
+        _ = Task.Run(() =>
+        {
+            long started = Stopwatch.GetTimestamp();
+            try
+            {
+                if (!Win32Interop.TryGetDwmTiming(out var sample))
+                { Volatile.Write(ref _dwmRate, "DWM timing unavailable"); return; }
+                double composeHz = sample.ComposeDenominator == 0 ? 0 : (double)sample.ComposeNumerator / sample.ComposeDenominator;
+                double refreshHz = sample.RefreshDenominator == 0 ? 0 : (double)sample.RefreshNumerator / sample.RefreshDenominator;
+                Volatile.Write(ref _dwmRate, $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; asynchronous diagnostic sample");
+            }
+            catch (Exception ex) { Volatile.Write(ref _dwmRate, "DWM timing unavailable: " + ex.GetType().Name); }
+            finally
+            {
+                double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                if (elapsed >= 33) _journal.Write("DWM-SLOW", $"off-UI timing query={elapsed:F1}ms");
+                Volatile.Write(ref _dwmSampling, 0);
+            }
+        });
     }
 
     private void ResetPacingCounters()
@@ -1836,7 +1887,7 @@ internal sealed class GlassController : IDisposable
         _previousRoiFrames = _backgroundCapture.DirectRoiFrames;
     }
 
-    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false, string? screening = null)
+    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false, string? screening = null, string[]? confirmation = null)
     {
         // Run after Flow has finished executing the selected search result.
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
@@ -1866,7 +1917,7 @@ internal sealed class GlassController : IDisposable
             }
             _benchmarkOriginal = _settings;
             _benchmarkContext = BenchmarkHistory.ContextKey(_settings, sources, optics, quick);
-            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources, optics, quick, screening);
+            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources, optics, quick, screening, confirmation);
             _benchmarkFull = full;
             _benchmarkWindow = _benchmarkStageWindow = _benchmarkMonitorBounds = default;
             _benchmarkDpi = 0; _benchmarkAdapter = ""; _benchmarkRelocated = false; _benchmarkResults = ""; _benchmarkReport = "Running";
@@ -2170,10 +2221,16 @@ internal sealed class GlassController : IDisposable
             {
                 choiceAvailableForCompletion = true;
                 _savedRecommendation = BenchmarkHistory.CreateRecommendation(_benchmarkContext, choice, _benchmarkAdapter,
-                    _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top, _benchmarkDpi);
+                    _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top, _benchmarkDpi,
+                    _benchmark.KeyRecommendation && _benchmark.RankKey().Length >= 2 ? _benchmark.RankKey().Take(2).Select(r => r.Mode.Name).ToArray() : null);
                 Volatile.Write(ref _benchmarkChoice, choice);
                 if (!BenchmarkHistory.SaveRecommendation(_journal.RootPath, _savedRecommendation))
                     Trace("BENCHMARK", "Recommendation could not be saved.");
+            }
+            else if (_benchmark.KeyRecommendation)
+            {
+                _savedRecommendation = null; Volatile.Write(ref _benchmarkChoice, null);
+                BenchmarkHistory.ClearRecommendation(_journal.RootPath);
             }
             _benchmarkResults += (_benchmarkRelocated ? "Recommendation unavailable: window position changed; compare stages only if the background workload was equivalent." : _benchmark.Recommendation()) + Environment.NewLine;
             _lastCompletedBenchmark = $"{DateTimeOffset.UtcNow:O}; {typeof(GlassController).Assembly.GetName().Version}; " +
@@ -2326,6 +2383,7 @@ internal sealed class GlassController : IDisposable
         var wgcWork = _backgroundCapture.WgcCopyWork;
         static long Delta(long current, long previous) => Math.Max(0, current - previous);
         double gpuMs = _gpuRenderer.LastGpuPassMs;
+        var native = _gpuRenderer.TakeSlowNativeOperation();
         return new(_uniqueSourceFrames, _repeatedSourceFrames, Delta(work.Optical, _previousGpuWork.Optical),
             Delta(_backgroundCapture.StreamDropped, _lastStreamDropped),
             Delta(work.CropCopies, _previousGpuWork.CropCopies), Delta(work.CropBytes, _previousGpuWork.CropBytes),
@@ -2338,13 +2396,15 @@ internal sealed class GlassController : IDisposable
             _presentationPulse?.LastQueueMaxMs, _presentationPulse?.LastCallbackMaxMs,
             Delta(_gpuRenderer.PresentationDeferrals, _previousPresentationDeferrals), Delta(_gpuRenderer.PresentationPreflightSkips, _previousPreflightSkips),
             Delta(_gpuRenderer.AsyncPresentedFrames, _previousAsyncPresented), Delta(_backgroundCapture.DirectRoiFrames, _previousRoiFrames),
-            _gpuRenderer.TakePresentationWaitMax());
+            _gpuRenderer.TakePresentationWaitMax(), _geometryMax, _drainMax, _renderWallMax, _uiSampleMax, native.Operation, native.Ms);
     }
 
+    private double _uiSampleMax;
     private void UpdateFpsSample()
     {
         double now = _frameClock.Elapsed.TotalMilliseconds;
         if (now - _fpsStart < 1000) return;
+        long sampleStarted = Stopwatch.GetTimestamp();
         double seconds = (now - _fpsStart) / 1000;
         // Quick still samples every window, but verbose string logging is kept off its hot path.
         bool periodic = _settings.TraceDispatcherOperations || (_benchmark is { Paused: false, Quick: false }) || now - _lastPeriodicTraceMs >= 5000;
@@ -2369,6 +2429,8 @@ internal sealed class GlassController : IDisposable
         _fpsStart = now;
         if (periodic) Trace("PERF", $"optical={_presentedFps:F1}fps; accepted={_backgroundUpdates.Count}/s; changed={_backgroundChanges.Count}/s; worker samples={_sampleWorkerCount}; avg={(_sampleWorkerCount == 0 ? 0 : _sampleWorkerSum / _sampleWorkerCount):F1}ms; max={_sampleWorkerMax:F1}ms; slow={_sampleSlowCount}; busy={_snapshotCaptureInProgress}; pendingAge={(_snapshotCaptureInProgress ? now - _lastSnapshotAttemptMs : 0):F1}ms; failures={_consecutiveCaptureFailures}; present deferrals={_gpuRenderer.PresentationDeferrals}; lock={_gpuRenderer.LastPresentationWaitMs:F1}ms; submit={_gpuRenderer.LastSubmitMs:F2}ms; gpuPass={_gpuRenderer.LastGpuPassMs:F2}ms; deviceInits={_gpuRenderer.DeviceInitializations}; deviceReuses={_gpuRenderer.DeviceReuses}; backend={_activeBackend}; source={_desktopSnapshot?.Backend ?? "None"}; ddaAttempted={_ddaAttempted}; ddaActive={_ddaVerified}");
         _sampleWorkerCount = _sampleSlowCount = 0; _sampleWorkerSum = _sampleWorkerMax = 0;
+        _uiSampleMax = Stopwatch.GetElapsedTime(sampleStarted).TotalMilliseconds;
+        if (_uiSampleMax >= 33) Trace("UI-SLOW", $"FPS/benchmark sample={_uiSampleMax:F1}ms");
     }
 
     public void RetryRenderer()
