@@ -137,6 +137,7 @@ internal sealed class GlassController : IDisposable
     private double _lastCheckpointMs;
     internal bool BenchmarkFull => _benchmark != null ? _benchmarkFull : _savedBenchmark?.Full == true;
     internal bool HasBenchmark => _benchmark != null || _savedBenchmark != null;
+    internal bool BenchmarkPaused => _benchmark != null ? _benchmark.Paused && !_benchmarkAwaitingQuery : _savedBenchmark != null;
     internal string RecommendationProvenance => _savedRecommendation is { } saved ? $"Measured {saved.SavedAt:yyyy-MM-dd HH:mm} UTC; {saved.Adapter}; {saved.Width}x{saved.Height}; explicit apply only" : "";
     internal PerformanceBenchmark.Choice? BenchmarkChoice => Volatile.Read(ref _benchmarkChoice);
     internal bool TryApplyBenchmarkChoice(PerformanceBenchmark.Choice choice, PluginSettings settings)
@@ -1931,7 +1932,6 @@ internal sealed class GlassController : IDisposable
         try { _api.ChangeQuery(_benchmarkQuery, true); }
         catch (Exception ex)
         {
-            _benchmarkAwaitingQuery = false;
             PauseBenchmark("could not select benchmark query");
             Trace("BENCHMARK", ex.Message);
             return;
@@ -2007,24 +2007,39 @@ internal sealed class GlassController : IDisposable
     {
         var benchmark = _benchmark;
         if (benchmark == null) return;
+        bool wasArmed = _benchmarkAwaitingQuery;
         _benchmarkAwaitingQuery = false;
-        if (benchmark.Paused) return;
+        if (benchmark.Paused && !wasArmed) return;
+        bool restore = !benchmark.Paused || _benchmarkModeApplied;
         benchmark.Pause();
         _benchmarkModeApplied = false;
-        _benchmarkAwaitingQuery = false;
-        _benchmarkApplying = true;
-        try
+        if (restore)
         {
-            if (restoreRendering) UpdateSettings(_benchmarkOriginal!);
-            else _settings = _benchmarkOriginal!;
+            _benchmarkApplying = true;
+            try
+            {
+                if (restoreRendering) UpdateSettings(_benchmarkOriginal!);
+                else _settings = _benchmarkOriginal!;
+            }
+            finally { _benchmarkApplying = false; }
         }
-        finally { _benchmarkApplying = false; }
         if (!ReferenceEquals(_benchmark, benchmark)) return;
         _benchmarkStatus = $"Paused · {benchmark.Index + 1}/{benchmark.TotalStages} · {benchmark.MeasurementRemaining}s left";
         _benchmarkReport = $"Paused ({reason})" + Environment.NewLine + _benchmarkResults;
         if (_benchmarkLayer != null) _benchmarkLayer.Visibility = Visibility.Collapsed;
         SaveBenchmarkCheckpoint();
-        Trace("BENCHMARK", $"Paused ({reason}): stage {_benchmark.Index + 1}; measured={_benchmark.MeasuredSeconds:F1}s; original settings restored.");
+        Trace("BENCHMARK", $"Paused ({reason}): stage {benchmark.Index + 1}; measured={benchmark.MeasuredSeconds:F1}s; original settings restored.");
+        RefreshPausedBenchmark(benchmark);
+    }
+
+    private void RefreshPausedBenchmark(PerformanceBenchmark benchmark)
+    {
+        _window?.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (_disposed || !ReferenceEquals(_benchmark, benchmark) || !BenchmarkPaused || !BenchmarkVisible || !BenchmarkQueryMatches) return;
+            try { _api.ChangeQuery(_benchmarkQuery, true); }
+            catch (Exception ex) { Trace("BENCHMARK", "Pause result refresh failed: " + ex.GetType().Name); }
+        }));
     }
 
     private string _benchmarkResults = "";
@@ -2052,7 +2067,6 @@ internal sealed class GlassController : IDisposable
             if (action == PerformanceBenchmark.QueryAction.Pause) PauseBenchmark(visible ? "query changed" : "window hidden");
             else if (action == PerformanceBenchmark.QueryAction.Cancel)
             {
-                _benchmarkAwaitingQuery = false;
                 PauseBenchmark("benchmark query could not be selected");
             }
             else if (action is PerformanceBenchmark.QueryAction.Resume or PerformanceBenchmark.QueryAction.Continue)
@@ -2060,7 +2074,7 @@ internal sealed class GlassController : IDisposable
                 var bounds = BenchmarkBounds;
                 bool validGeometry = !bounds.IsEmpty && !_sampledMonitorBounds.IsEmpty;
                 bool compatible = BenchmarkGeometryCompatible(bounds);
-                bool settled = now - _lastMotionMs >= 300;
+                bool settled = now - _lastMotionMs >= (benchmark.Quick ? PerformanceBenchmark.QuickGeometrySettleMs : 300);
                 if (!_benchmarkAdvanceQueued && !_benchmarkModeApplied && validGeometry && settled && (benchmark.Quick || benchmark.Sources || benchmark.Optics || _ddaVerified))
                 {
                     bool adapterChanged = _benchmarkAdapter.Length > 0 && !string.Equals(_benchmarkAdapter, _gpuRenderer.AdapterName, StringComparison.Ordinal);
@@ -2069,7 +2083,7 @@ internal sealed class GlassController : IDisposable
                         benchmark.RestartStage(now);
                         Trace("BENCHMARK", "Geometry changed; restarting only the incomplete stage.");
                     }
-                    if (!_benchmarkWindow.IsEmpty && (!compatible || adapterChanged || _benchmarkWindow != bounds)) _benchmarkRelocated = true;
+                    if ((!benchmark.Quick || benchmark.CompletedStages > 0) && !_benchmarkWindow.IsEmpty && (!compatible || adapterChanged || _benchmarkWindow != bounds)) _benchmarkRelocated = true;
                     _benchmarkAdapter = _gpuRenderer.AdapterName;
                     _benchmarkWindow = _benchmarkStageWindow = bounds;
                     _benchmarkMonitorBounds = _sampledMonitorBounds; _benchmarkDpi = _dpiScale;
@@ -2080,7 +2094,7 @@ internal sealed class GlassController : IDisposable
                     _benchmarkAwaitingQuery = false;
                 }
                 string step = $"{benchmark.Index + 1}/{benchmark.TotalStages} · {benchmark.Current.Name}";
-                if (!compatible && _benchmarkModeApplied) _benchmarkStatus = $"{step} · geometry changed; pause and resume to restart stage";
+                if (!compatible && _benchmarkModeApplied) _benchmarkStatus = benchmark.Quick ? $"{step} · stabilizing window" : $"{step} · geometry changed; pause and resume to restart stage";
                 else if (!validGeometry) _benchmarkStatus = $"{step} · waiting for valid window geometry";
                 else if (!_benchmarkModeApplied) _benchmarkStatus = $"{step} · waiting for capture / stable window";
                 else if (benchmark.WarmupRemaining(now) > 0) _benchmarkStatus = $"{step} · warmup {benchmark.WarmupRemaining(now)}s";
@@ -2114,6 +2128,7 @@ internal sealed class GlassController : IDisposable
             _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
             SaveBenchmarkCheckpoint();
             Trace("BENCHMARK", "Stage setup failed: " + ex.GetType().Name);
+            RefreshPausedBenchmark(_benchmark);
             return false;
         }
         finally { _benchmarkApplying = false; }
@@ -2172,7 +2187,7 @@ internal sealed class GlassController : IDisposable
 
     private string CaptureQuickDiagnostics()
     {
-        try { return GetDiagnostics(); }
+        try { return GetDiagnostics() + Environment.NewLine + "Quick screening: synchronous GPU memory query omitted to avoid perturbing frame timing; process RAM and GPU pass metrics retained."; }
         catch (Exception ex) { return "Diagnostic snapshot unavailable: " + ex.GetType().Name; }
     }
 
@@ -2184,9 +2199,9 @@ internal sealed class GlassController : IDisposable
             !BenchmarkVisible || !BenchmarkQueryMatches) return;
         if (now - benchmark.StartedAt - seconds * 1000 < benchmark.WarmupSeconds * 1000) return;
         var bounds = BenchmarkBounds;
-        if ((!benchmark.Quick && !benchmark.Sources && !benchmark.Optics && !_ddaVerified) || !BenchmarkGeometryCompatible(bounds) || _benchmarkStageWindow != bounds ||
-            !string.Equals(_benchmarkAdapter, _gpuRenderer.AdapterName, StringComparison.Ordinal) ||
-            now - _lastMotionMs < Math.Max(300, seconds * 1000) || seconds > 2.5)
+        bool geometryInvalid = PerformanceBenchmark.GeometryInvalid(BenchmarkGeometryCompatible(bounds), _benchmarkStageWindow == bounds,
+            string.Equals(_benchmarkAdapter, _gpuRenderer.AdapterName, StringComparison.Ordinal), now - _lastMotionMs, seconds);
+        if (geometryInvalid || (!benchmark.Quick && ((!benchmark.Sources && !benchmark.Optics && !_ddaVerified) || seconds > 2.5)))
         {
             _benchmarkAdvanceQueued = true;
             _window?.Dispatcher.BeginInvoke(new Action(() =>
@@ -2194,7 +2209,17 @@ internal sealed class GlassController : IDisposable
                 if (!ReferenceEquals(_benchmark, benchmark)) return;
                 _benchmarkAdvanceQueued = false;
                 if (benchmark.Paused) return;
-                if (!BenchmarkVisible) { PauseBenchmark(); return; }
+                if (!BenchmarkVisible || !BenchmarkQueryMatches) { PauseBenchmark(); return; }
+                if (benchmark.Quick)
+                {
+                    // Discard only the incomplete stage. Keep the original deadline and allow geometry to settle.
+                    benchmark.RestartStage(_frameClock.Elapsed.TotalMilliseconds);
+                    _benchmarkModeApplied = false;
+                    _benchmarkStatus = $"{benchmark.Index + 1}/{benchmark.TotalStages} · stabilizing window";
+                    SaveBenchmarkCheckpoint();
+                    Trace("BENCHMARK", "Quick stage restarting automatically after geometry instability.");
+                    return;
+                }
                 PauseBenchmark("unstable window or capture");
             }));
             return;
@@ -2256,7 +2281,8 @@ internal sealed class GlassController : IDisposable
                 if (_previousProcessCpu is { } previous && current >= previous) cpu = (current - previous).TotalMilliseconds;
                 _previousProcessCpu = current;
                 workingSet = process.WorkingSet64; privateBytes = process.PrivateMemorySize64;
-                (gpuLocal, gpuNonLocal) = _gpuRenderer.SampleVideoMemory();
+                // QueryVideoMemoryInfo may stall the UI on older drivers. Quick screening avoids that synchronous probe.
+                if (!_benchmark.Quick) (gpuLocal, gpuNonLocal) = _gpuRenderer.SampleVideoMemory();
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
             { _previousProcessCpu = null; }

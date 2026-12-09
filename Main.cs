@@ -100,15 +100,17 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
         if (testScope && term == "benchmark running") return BenchmarkMeasurementResults(query);
-        if (testScope && (term is "benchmark quick" or "benchmark quick compact"))
-            return BenchmarkResults(query, term == "benchmark quick", 1, quick: true);
+        if (testScope && (term is "benchmark quick" or "benchmark quick compact" or "benchmark quick full"))
+            return BenchmarkResults(query, term == "benchmark quick full", 1, quick: true);
         if (testScope && (term is "benchmark optics" or "benchmark optics repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, optics: true);
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Quick combined benchmark", "21 modes, one pass, about 5 minutes; full window", "benchmark quick", 165,
+        AddResult(tests, term, "Quick combined benchmark", "21 modes, one pass, about 5 minutes; compact window", "benchmark quick compact", 165,
+            () => { StartBenchmark(query, false, 1, quick: true); return false; });
+        AddResult(tests, term, "Quick combined benchmark — full window", "Optional larger launcher workload", "benchmark quick full", 164,
             () => { StartBenchmark(query, true, 1, quick: true); return false; });
         AddResult(tests, term, "Performance benchmark", "Eleven modes, compact window; explicit start, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
@@ -341,9 +343,16 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return results;
         }
         int rows = _controller.BenchmarkFull ? 7 : 1;
+        bool paused = _controller.BenchmarkPaused;
         for (int i = 0; i < rows; i++)
-            AddResult(results, "", i == 0 ? "Benchmark measurement" : $"Measurement row {i + 1}",
-                "Keep the launcher stationary · use lg test benchmark resume to continue", "", 160 - i, () => false);
+        {
+            if (i == 0 && paused)
+                AddResult(results, "", "Resume benchmark", "Continue the current stage after warmup · Enter to resume", "", 160,
+                    () => { _controller.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
+            else
+                AddResult(results, "", i == 0 ? "Benchmark measurement" : $"Measurement row {i + 1}",
+                    "Keep the launcher stationary · Esc pauses", "", 160 - i, () => false);
+        }
         return results;
     }
 

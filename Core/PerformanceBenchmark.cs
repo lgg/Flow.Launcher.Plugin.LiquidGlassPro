@@ -61,6 +61,9 @@ internal sealed class PerformanceBenchmark
     internal bool CurrentSources => Sources || (Quick && Index >= Modes.Length && Index < Modes.Length + SourceModes.Length);
     internal bool CurrentOptics => Optics || (Quick && Index >= Modes.Length + SourceModes.Length);
     internal const int QuickLimitSeconds = 350;
+    internal const int QuickGeometrySettleMs = 1000;
+    internal static bool GeometryInvalid(bool compatible, bool stageMatches, bool adapterMatches, double motionAgeMs, double sampleSeconds) =>
+        !compatible || !stageMatches || !adapterMatches || motionAgeMs < Math.Max(300, sampleSeconds * 1000);
     internal int WarmupSeconds => 5;
     internal int MeasurementSeconds => Quick ? 9 : 20;
     internal void ApplyCurrentTo(PluginSettings settings)
