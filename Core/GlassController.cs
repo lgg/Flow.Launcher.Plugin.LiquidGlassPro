@@ -159,6 +159,7 @@ internal sealed class GlassController : IDisposable
     private int _uniqueSourceFrames, _repeatedSourceFrames;
     private (long Optical, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes) _previousGpuWork;
     private TimeSpan? _previousProcessCpu;
+    private (long Copies, long Bytes) _previousCaptureWork;
     private long _ddaRefreshRevision;
     private int _motionX, _motionY;
     private double _lastMotionMs, _lastStallWarningMs = double.NegativeInfinity, _lastGeometryWarningMs = double.NegativeInfinity;
@@ -1810,6 +1811,7 @@ internal sealed class GlassController : IDisposable
         _lastGpuGateSkips = _gpuGateSkips;
         _uniqueSourceFrames = _repeatedSourceFrames = 0;
         _previousGpuWork = _gpuRenderer.WorkCounters;
+        _previousCaptureWork = _backgroundCapture.DdaCaptureWork;
     }
 
     internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false)
@@ -2219,6 +2221,7 @@ internal sealed class GlassController : IDisposable
         }
         else _previousProcessCpu = null;
         var work = _gpuRenderer.WorkCounters;
+        var captureWork = _backgroundCapture.DdaCaptureWork;
         static long Delta(long current, long previous) => Math.Max(0, current - previous);
         double gpuMs = _gpuRenderer.LastGpuPassMs;
         return new(_uniqueSourceFrames, _repeatedSourceFrames, Delta(work.Optical, _previousGpuWork.Optical),
@@ -2227,7 +2230,7 @@ internal sealed class GlassController : IDisposable
             Delta(work.SharedCopies, _previousGpuWork.SharedCopies), Delta(work.SharedBytes, _previousGpuWork.SharedBytes),
             cpu, workingSet, privateBytes, double.IsFinite(gpuMs) ? gpuMs : null,
             _presentationPulse?.LastQueueP95Ms, _presentationPulse?.LastCallbackP95Ms,
-            _activeBackend, _gpuRenderer.OpticsStatus);
+            _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes));
     }
 
     private void UpdateFpsSample()
@@ -2319,6 +2322,7 @@ internal sealed class GlassController : IDisposable
             $"Capture worker: {(_backgroundCapture.IsBusy ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
+            $"DDA capture copies={_backgroundCapture.DdaCaptureWork.Copies}; bytes={_backgroundCapture.DdaCaptureWork.Bytes}; direct ROI frames={_backgroundCapture.DirectRoiFrames}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",
             $"Display modes: {_displayRates}",

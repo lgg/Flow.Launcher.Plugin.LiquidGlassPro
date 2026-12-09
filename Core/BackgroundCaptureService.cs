@@ -43,6 +43,8 @@ internal sealed class BackgroundCaptureService : IDisposable
     private void EndDdaCall() => Interlocked.Exchange(ref _ddaCallStarted, 0);
     internal string DdaInputSample => _dda.InputSample;
     internal long DdaDesktopFrames => _dda.DesktopFrames;
+    internal (long Copies, long Bytes) DdaCaptureWork => _dda.CaptureWork;
+    internal long DirectRoiFrames => _dda.DirectRoiFrames;
     internal long DdaAccumulatedFrames => _dda.AccumulatedFrames;
     internal long DdaTimeouts => _dda.Timeouts;
     internal long DdaPointerOnly => _dda.PointerOnly;

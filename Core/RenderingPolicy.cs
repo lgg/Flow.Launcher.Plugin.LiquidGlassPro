@@ -294,7 +294,7 @@ internal static class RenderingPolicy
     {
         if (!double.IsFinite(sincePulseMs) || sincePulseMs < 0 || sincePulseMs > 2*interval ||
             !double.IsFinite(interval) || interval <= 0 || !double.IsFinite(leadMs)) return nominal;
-        double lead = Math.Clamp(leadMs, .5, Math.Min(4, interval*.4));
+        double lead = Math.Clamp(leadMs, Math.Min(.5, interval*.4), Math.Min(4, interval*.4));
         double phase = now - sincePulseMs - lead;
         double target = phase + Math.Round((nominal-phase)/interval)*interval;
         double adjustment = Math.Clamp(target-nominal, -1.5, 1.5);

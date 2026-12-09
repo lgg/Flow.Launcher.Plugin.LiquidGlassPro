@@ -115,6 +115,33 @@ internal sealed class DdaDesktopCapture
     private bool _roiActive;
     private long _directRoiFrames;
     internal long DirectRoiFrames => Interlocked.Read(ref _directRoiFrames);
+    private long _captureCopies, _captureBytes;
+    internal (long Copies, long Bytes) CaptureWork => (Interlocked.Read(ref _captureCopies), Interlocked.Read(ref _captureBytes));
+    private void CountCaptureCopy(long pixels)
+    {
+        Interlocked.Increment(ref _captureCopies);
+        Interlocked.Add(ref _captureBytes, pixels * 4);
+    }
+    private sealed record CapturePlan(PixelRegion Required, PixelRegion Wanted, PixelRegion[] Verified, PixelRegion[] Physical,
+        PixelRegion Bounds, bool Gap, PixelRegion[] Selected, long Pixels, int PrimaryIndex, bool SharedWindow);
+    private CapturePlan? _plan;
+    private CapturePlan GetCapturePlan(PixelRegion required, PixelRegion wanted, PixelRegion[] verified, PixelRegion[] physical)
+    {
+        if (_plan is { } cached && cached.Required == required && cached.Wanted == wanted &&
+            cached.Verified.AsSpan().SequenceEqual(verified) && cached.Physical.AsSpan().SequenceEqual(physical)) return cached;
+        if (!RenderingPolicy.CoversDdaRegion(required, verified, physical, out bool gap))
+            throw new InvalidOperationException("Required desktop area is not covered by eligible DXGI outputs.");
+        bool padded = RenderingPolicy.CoversDdaRegion(wanted, verified, physical, out bool paddingGap) && wanted.Contains(required);
+        var bounds = padded ? wanted : required;
+        gap = padded ? paddingGap : gap;
+        var selected = verified.Distinct().Where(x => x.Intersects(bounds)).ToArray();
+        long pixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
+        if (selected.Length == 0 || selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
+            pixels > 16_000_000 || !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
+            throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
+        return _plan = new(required, wanted, verified.ToArray(), physical.ToArray(), bounds, gap, selected, pixels,
+            RenderingPolicy.PrimaryDdaOutput(required, selected), selected.Count(output => output.Intersects(required)) > 1);
+    }
 
     private void LeaveDirectRoi()
     {
@@ -184,6 +211,7 @@ internal sealed class DdaDesktopCapture
                     try
                     {
                         _context!.CopySubresourceRegion(texture,0,0,0,0,frame,0,new Box(x,y,0,x+w,y+h,1));
+                        CountCaptureCopy((long)w * h);
                         var next = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI direct ROI", gpuTexture:texture,
                             gpuDevice:device.NativePointer, gpuRevision:++_revision, recycle:t=>Recycle(t,generation,w,h),
                             isDda:true, sourcePresentAt:present, isDirectRoi:true);
@@ -400,6 +428,7 @@ internal sealed class DdaDesktopCapture
         {
             _context!.CopySubresourceRegion(output.Texture!, 0, (uint)merged.Left, (uint)merged.Top, 0, frame, 0,
                 new Box(merged.Left, merged.Top, 0, merged.Right, merged.Bottom, 1));
+            CountCaptureCopy(bounding);
             foreach (var part in changed) relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
                 part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
             return true;
@@ -408,6 +437,7 @@ internal sealed class DdaDesktopCapture
         {
             _context!.CopySubresourceRegion(output.Texture!, 0, (uint)part.Left, (uint)part.Top, 0, frame, 0,
                 new Box(part.Left, part.Top, 0, part.Right, part.Bottom, 1));
+            CountCaptureCopy((long)(part.Right - part.Left) * (part.Bottom - part.Top));
             relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
                 part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
         }
@@ -467,6 +497,7 @@ internal sealed class DdaDesktopCapture
             {
                 output.Texture ??= TakeOutputTexture(output.Bounds, width, height);
                 _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
+                CountCaptureCopy((long)width * height);
                 relevant = true;
             }
             if (relevant)
@@ -500,18 +531,8 @@ internal sealed class DdaDesktopCapture
             StageIs("device and output selection");
             EnsureDevice(device);
             EnsurePreparedTopology(device, physicalOutputs);
-            var usable = verifiedOutputs.Distinct().ToArray();
-            if (!RenderingPolicy.CoversDdaRegion(required, verifiedOutputs, physicalOutputs, out bool gap))
-                throw new InvalidOperationException("Required desktop area is not covered by eligible DXGI outputs.");
-            // Padding may be dropped if it reaches an unverified output.
-            bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap) && wanted.Contains(required);
-            var bounds = padded ? wanted : required;
-            gap = padded ? paddingGap : gap;
-            var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
-            if (selected.Length > 4 || selected.Any(x => !RenderingPolicy.IsFrameSizeValid(x.Right - x.Left, x.Bottom - x.Top)) ||
-                selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) > 16_000_000 ||
-                !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
-                throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
+            var plan = GetCapturePlan(required, wanted, verifiedOutputs, physicalOutputs);
+            var bounds = plan.Bounds; bool gap = plan.Gap; var selected = plan.Selected;
             long now = Environment.TickCount64;
             bool roiEligible = directRoi && skipUnchanged && adaptive && !gap && selected.Length == 1 &&
                 RenderingPolicy.CanDirectDdaRoi(selected[0], bounds);
@@ -530,7 +551,7 @@ internal sealed class DdaDesktopCapture
                     direct.SourceIntervalMs, false);
                 return CaptureDirectRoi(device, direct, bounds, wait, publishNotBefore, out detail);
             }
-            long activePixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
+            long activePixels = plan.Pixels;
             int retained = selected.Length;
             foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).OrderByDescending(x => _outputs[x].LastUsedMs).ToArray())
             {
@@ -548,8 +569,8 @@ internal sealed class DdaDesktopCapture
             }
             bool ready = true;
             uint accumulated = 0;
-            int primaryIndex = RenderingPolicy.PrimaryDdaOutput(required, selected);
-            bool sharedWindow = selected.Count(output => output.Intersects(required)) > 1;
+            int primaryIndex = plan.PrimaryIndex;
+            bool sharedWindow = plan.SharedWindow;
             // Wait only on the output covering most of the window. Neighbours are
             // polled without waiting, so several timeouts never accumulate.
             for (int step = 0; step < selected.Length; step++)
@@ -613,6 +634,7 @@ internal sealed class DdaDesktopCapture
                     int x = part.Left - region.Left, y = part.Top - region.Top;
                     _context!.CopySubresourceRegion(texture, 0, (uint)(part.Left - bounds.Left), (uint)(part.Top - bounds.Top), 0,
                         _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
+                    CountCaptureCopy((long)(part.Right - part.Left) * (part.Bottom - part.Top));
                 }
                 _revision++; _lastBounds = bounds; _lastComposedOutputRevision = selectedRevision;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
