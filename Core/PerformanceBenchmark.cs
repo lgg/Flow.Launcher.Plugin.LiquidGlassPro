@@ -13,6 +13,9 @@ internal sealed class PerformanceBenchmark
         new("clock+crop+direct", false, true, true, true, false),
         new("async+crop+direct", false, true, true, false, true)
     };
+    private readonly Mode[] _schedule;
+    private readonly List<Measurement> _measurements = new();
+    private sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback);
     private readonly List<double> _p95 = new(), _p99 = new();
     private double _seconds, _accepted, _optical;
     private int _intervals, _over33, _over50;
@@ -25,7 +28,8 @@ internal sealed class PerformanceBenchmark
     internal void Resume(double now) { Paused = false; StartedAt = now; }
     internal int WarmupRemaining(double now) => (int)Math.Ceiling(Math.Clamp((5000 - (now - StartedAt)) / 1000, 0, 5));
     internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, 20 - _seconds));
-    internal int Remaining(double now) => (Modes.Length - Index - 1) * 25 + MeasurementRemaining + WarmupRemaining(now);
+    internal int TotalStages => _schedule.Length;
+    internal int Remaining(double now) => (TotalStages - Index - 1) * 25 + MeasurementRemaining + WarmupRemaining(now);
     internal enum QueryAction { Wait, Pause, Resume, Continue, Cancel }
     internal static QueryAction DecideQuery(bool visible, bool matches, bool paused, bool awaiting, bool expired)
     {
@@ -36,8 +40,13 @@ internal sealed class PerformanceBenchmark
     }
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
-    internal Mode Current => Modes[Index];
-    internal PerformanceBenchmark(double now) => StartedAt = now;
+    internal Mode Current => _schedule[Index];
+    internal PerformanceBenchmark(double now, int cycles = 1)
+    {
+        StartedAt = now;
+        _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
+            .SelectMany(cycle => cycle % 2 == 0 ? Modes.AsEnumerable() : Modes.Reverse()).ToArray();
+    }
     internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals)
     {
         if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
@@ -55,9 +64,40 @@ internal sealed class PerformanceBenchmark
         values.Sort(); int n = values.Count; return (values[(n - 1) / 2] + values[n / 2]) / 2;
     }
     internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; median-window p95/p99={Median(_p95):F2}/{Median(_p99):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}";
+    internal string CompleteStage()
+    {
+        _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),
+            Median(_p95), _intervals, _over33, _fallback));
+        return Summary();
+    }
+
+    internal string Recommendation()
+    {
+        if (_measurements.Count != TotalStages) return "Recommendation unavailable: incomplete run.";
+        int cycles = TotalStages / Modes.Length;
+        var ranked = _measurements.GroupBy(x => x.Mode)
+            .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0))
+            .Select(group => new
+            {
+                Mode = group.Key, Optical = group.Average(x => x.Optical), Accepted = group.Average(x => x.Accepted),
+                P95 = group.Average(x => x.P95),
+                LongFraction = (double)group.Sum(x => x.Over33) / Math.Max(1, group.Sum(x => x.Intervals))
+            })
+            .OrderByDescending(x => Math.Min(x.Optical, x.Accepted) - 30 * x.LongFraction)
+            .ThenBy(x => x.P95).ToArray();
+        if (ranked.Length == 0) return "Recommendation unavailable: all modes fell back or lack interval data.";
+        var best = ranked[0];
+        static string Flag(bool value) => value ? "on" : "off";
+        return $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
+            $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
+            $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +
+            $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}. " +
+            "Score=min(optical, accepted) - 30 × long-interval fraction; verify visually.";
+    }
+
     internal bool Advance(double now)
     {
-        if (Index + 1 >= Modes.Length) return false;
+        if (Index + 1 >= TotalStages) return false;
         Index++; StartedAt = now; _seconds = _accepted = _optical = 0;
         _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); return true;
     }

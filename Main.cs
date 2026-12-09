@@ -68,8 +68,12 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
     public List<Result> Query(Query query)
     {
-        string term = (query.Search ?? string.Empty).Trim().ToLowerInvariant();
-        var results = new List<Result>();
+        var route = CommandRoute.Parse(query.Search);
+        string term = route.Term;
+        var basic = new List<Result>();
+        var settings = new List<Result>();
+        var tests = new List<Result>();
+        var results = tests;
 
         AddResult(results, term,
             title: "Rendering diagnostics",
@@ -78,24 +82,25 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 150,
             action: () => { ShowDiagnostics(); return false; });
 
-        string benchmarkQuery = $"{(string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword)} benchmark";
-        AddResult(results, term,
-            title: "Performance benchmark",
-            subtitle: "Enter: start / stop · Esc: pause · keep window stationary",
-            keywords: "benchmark bench",
-            score: 160,
-            action: () => { _controller?.StartBenchmark(benchmarkQuery); return false; });
-        if (term is "benchmark" or "bench")
-            return results.Where(result => result.Title == "Performance benchmark").ToList();
-        if (term == "benchmark stop")
-        {
-            return new List<Result> { new Result
-            {
-                Title = "Stop performance benchmark", SubTitle = "Restore original settings", IcoPath = IconPath, Score = 160,
-                Action = _ => { _controller?.StopBenchmark(); return false; }
-            }};
-        }
+        AddResult(tests, term, "Last completed benchmark", "View the last complete report, even after starting another run",
+            "last history benchmark report", 145, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
+        AddResult(tests, term, "Stop performance benchmark", "Restore original settings", "benchmark stop", 140,
+            () => { _controller?.StopBenchmark(); return false; });
+        bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
+        if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
+            return BenchmarkResults(query, full, cycles);
+        AddResult(tests, term, "Performance benchmark", "Seven modes, compact window; Enter starts/stops, Esc pauses",
+            "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
+        AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
+            "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
+        AddResult(tests, term, "Performance benchmark — repeat", "Two cycles in opposite order",
+            "benchmark repeat", 158, () => { StartBenchmark(query, false, 2); return false; });
+        AddResult(tests, term, "Performance benchmark — full window, repeat", "Two cycles with a larger launcher",
+            "benchmark full repeat", 157, () => { StartBenchmark(query, true, 2); return false; });
+        if (testScope && term == "benchmark stop") return tests.Where(result => result.Title == "Stop performance benchmark").ToList();
+        if (testScope && term == "last") return tests.Where(result => result.Title == "Last completed benchmark").ToList();
 
+        results = basic;
         AddResult(results, term,
             title: "Retry renderer",
             subtitle: "Reinitialize GPU and retry capture exclusion / native fallback",
@@ -110,6 +115,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 125,
             action: () => { _controller?.RefreshBackground(); return false; });
 
+        results = settings;
         AddToggle(results, query, term, "live", "Background auto-refresh",
             "Compose underlying windows at up to 60 FPS", "automatic snapshot auto-refresh", 115,
             () => _settings.LiveWindowBackgroundRefresh, value => _settings.LiveWindowBackgroundRefresh = value);
@@ -135,16 +141,16 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "Dedicated GPU command worker with bounded private frame slots; experimental", "optical worker", 125,
             () => _settings.ExperimentalAsyncOptical, value => _settings.ExperimentalAsyncOptical = value);
         AddToggle(results, query, term, "compclock", "Compositor-aligned clock",
-            "Experimental WPF composition callback pacing with timer fallback", "compositor", 125,
+            "Independent timer with late-tick compositor assistance", "compositor", 125,
             () => _settings.ExperimentalCompositionPacing, value => _settings.ExperimentalCompositionPacing = value);
         AddToggle(results, query, term, "uiprof", "Dispatcher operation profiler",
             "Record long UI operations by priority and duration; use for diagnostics", "dispatcher profiling", 125,
             () => _settings.TraceDispatcherOperations, value => _settings.TraceDispatcherOperations = value);
-        AddToggle(results, query, term, "toggle", "Liquid Glass",
+        AddToggle(basic, query, term, "toggle", "Liquid Glass",
             "Enable or pause the plugin", "enable disable on off", 120,
             () => _settings.Enabled, value => _settings.Enabled = value, syncTheme: true);
 
-        AddSource(results, query, term, "auto", BackgroundSourceMode.Auto, "Automatic / DXGI (recommended)");
+        AddSource(results, query, term, "auto", BackgroundSourceMode.Auto, "Automatic / native or verified DXGI (recommended)");
         AddSource(results, query, term, "wgc", BackgroundSourceMode.WindowGraphicsCapture, "WGC background windows");
         AddSource(results, query, term, "wgc-monitor", BackgroundSourceMode.MonitorGraphicsCapture,
             "WGC monitor (requires confirmed Windows capture exclusion; otherwise WGC windows)");
@@ -191,7 +197,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 88,
             action: () =>
             {
-                RunSettingCommand(query, "mirror", () => _settings.MirrorSweep = _settings.MirrorSweep switch
+                RunSettingCommand(query, CommandRoute.Parse(query.Search).SettingCommand("mirror"), () => _settings.MirrorSweep = _settings.MirrorSweep switch
                 {
                     MirrorSweepMode.Continuous => MirrorSweepMode.OnOpen,
                     MirrorSweepMode.OnOpen => MirrorSweepMode.Off,
@@ -219,7 +225,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "Automatically deepens glass tint over bright/dark windows for readability", "contrast readability", 80,
             () => _settings.AdaptiveContrast, value => _settings.AdaptiveContrast = value);
 
-        AddResult(results, term,
+        AddResult(basic, term,
             title: "Sync Theme & Re-attach Liquid Glass",
             subtitle: "Regenerates Liquid Glass Pro.xaml and refreshes backdrop shader",
             keywords: "sync reload refresh repair fix",
@@ -233,14 +239,24 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(results, term,
             title: "Open Liquid Glass Pro Settings",
             subtitle: "Adjust blur, refraction, dispersion, corner radius, and FPS",
-            keywords: "settings config tune sliders",
-            score: 70,
+            keywords: "open settings config tune sliders",
+            score: 170,
             action: () =>
             {
                 _context?.API.OpenSettingDialog();
                 return true;
             });
 
+        if (route.Scope is CommandScope.Root or CommandScope.Legacy)
+        {
+            AddResult(basic, term, "Settings", "Capture, performance, presets, theme and appearance", "settings config", 160,
+                () => { RefreshQuery(query, "settings"); return false; });
+            AddResult(basic, term, "Tests & diagnostics", "Benchmark, diagnostics and last results", "test", 155,
+                () => { RefreshQuery(query, "test"); return false; });
+        }
+        if (route.Scope == CommandScope.Root) return basic;
+        if (route.Scope == CommandScope.Test) return tests;
+        results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
         string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
@@ -248,16 +264,49 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return results.Where(result => result.SubTitle.EndsWith($"| {key} on/off", StringComparison.OrdinalIgnoreCase)).ToList();
         }
         if (term == "source" || term.StartsWith("source ", StringComparison.OrdinalIgnoreCase))
-            return results.Where(result => result.SubTitle.StartsWith("Capture source | lg source ", StringComparison.Ordinal)).ToList();
+            return results.Where(result => result.SubTitle.StartsWith("Capture source | lg settings source ", StringComparison.Ordinal)).ToList();
         return results;
     }
 
-    private void ShowDiagnostics()
+    private static bool TryBenchmarkVariant(string term, out bool full, out int cycles)
+    {
+        full = term is "benchmark full" or "benchmark full repeat";
+        cycles = term is "benchmark repeat" or "benchmark full repeat" ? 2 : 1;
+        return term is "benchmark" or "bench" or "benchmark full" or "benchmark repeat" or "benchmark full repeat";
+    }
+
+    private void StartBenchmark(Query query, bool full, int cycles)
+    {
+        string keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword;
+        string command = keyword + " test benchmark" + (full ? " full" : "") + (cycles > 1 ? " repeat" : "");
+        _controller?.StartBenchmark(command, cycles, full);
+    }
+
+    private List<Result> BenchmarkResults(Query query, bool full, int cycles)
+    {
+        var results = new List<Result>();
+        Func<bool> execute = () => { StartBenchmark(query, full, cycles); return false; };
+        AddResult(results, "", "Performance benchmark" + (full ? " — full window" : ""),
+            $"{cycles} cycle(s) · Enter starts/stops · Esc pauses · keep stationary", "", 160, execute);
+        if (full)
+        {
+            for (int i = 1; i < PerformanceBenchmark.Modes.Length; i++)
+            {
+                var mode = PerformanceBenchmark.Modes[i];
+                AddResult(results, "", $"Stage {i + 1}: {mode.Name}", "Part of the same benchmark · Enter starts/stops all stages", "", 160 - i, execute);
+            }
+        }
+        return results;
+    }
+
+    private void ShowDiagnostics(bool lastBenchmarkOnly = false)
     {
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             _journal?.Write("REPORT", "Diagnostics snapshot requested.");
-            string report = (_controller?.GetDiagnostics() ?? "Renderer is not initialized.") + Environment.NewLine + Environment.NewLine + (_journal?.Snapshot() ?? "Journal unavailable.");
+            string report = lastBenchmarkOnly
+                ? _controller?.LastCompletedBenchmark ?? "No completed benchmark."
+                : (_controller?.GetDiagnostics() ?? "Renderer is not initialized.") + Environment.NewLine + Environment.NewLine + (_journal?.Snapshot() ?? "Journal unavailable.");
             var dialog = new DiagnosticsWindow(report, _settings.StyleMode == GlassStyleMode.DarkGlass);
             dialog.Show();
             dialog.Activate();
@@ -336,7 +385,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             $"Enter / Alt+1 to toggle. {subtitle} | {command} on/off";
         AddResult(results, filter, label, hint, command + " " + keywords, score, () =>
         {
-            RunSettingCommand(query, command, () => set(ToggleCommand.Resolve(get(), requested)),
+            RunSettingCommand(query, CommandRoute.Parse(query.Search).SettingCommand(command), () => set(ToggleCommand.Resolve(get(), requested)),
                 () => get() ? "ON" : "OFF", syncTheme && _settings.AutoSyncTheme);
             return false;
         });
@@ -347,9 +396,9 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         string command = $"source {argument}";
         if (term.StartsWith("source ", StringComparison.OrdinalIgnoreCase) && !command.Equals(term, StringComparison.OrdinalIgnoreCase)) return;
         AddResult(results, term, $"{(_settings.BackgroundSource == mode ? "Selected" : "Select")}: {label}",
-            $"Capture source | lg {command}", $"{command} capture source", 126, () =>
+            $"Capture source | lg settings {command}", $"{command} capture source", 126, () =>
             {
-                RunSettingCommand(query, "source", () => _settings.BackgroundSource = mode, () => mode.ToString());
+                RunSettingCommand(query, CommandRoute.Parse(query.Search).SettingCommand("source"), () => _settings.BackgroundSource = mode, () => mode.ToString());
                 return false;
             });
     }

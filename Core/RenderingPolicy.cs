@@ -282,7 +282,8 @@ internal static class RenderingPolicy
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
 
-    internal static int PresentationWaitMs(int consecutiveDeferrals) => 0;
+    internal static int PresentationWaitMs(int consecutiveDeferrals, bool dda = false) =>
+        dda && consecutiveDeferrals >= 3 ? 1 : 0;
 
     internal static double NextCaptureDeadline(double previous, double now, double interval) =>
         previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
@@ -381,16 +382,13 @@ internal static class RenderingPolicy
         return previous <= 0 ? now + period : previous + period * Math.Max(1, (now - previous) / period + 1);
     }
 
-    // Composition owns cadence when callbacks are healthy. The timer only
-    // takes over after a missed callback; returning composition may not
-    // immediately double-submit a frame after that takeover.
-    internal static bool CompositionWatchdogDue(double sinceCompositionMs, double sinceTickMs, int fps) =>
-        sinceCompositionMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 1.5 &&
-        sinceTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .9;
+    // Timer owns cadence; compositor assists only after a late timer pulse.
+    internal static bool CompositionAssistDue(double sinceTimerMs, double sinceTickMs, int fps) =>
+        sinceTimerMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 1.35 &&
+        sinceTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 1.35;
 
-    internal static bool CompositionTickDue(double sinceTickMs, double sinceCompositionTickMs, int fps) =>
-        sinceTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .75 &&
-        sinceCompositionTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .9;
+    internal static bool TimerAfterAssistDue(double sinceAssistMs, int fps) =>
+        sinceAssistMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .6;
 
     internal static double NextFrameDrivenDeadline(double started, double finished, int fps) =>
         Math.Max(finished, started + 1000.0 / (2 * Math.Clamp(fps, 1, 60)));

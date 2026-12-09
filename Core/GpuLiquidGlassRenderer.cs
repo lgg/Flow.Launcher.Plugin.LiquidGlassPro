@@ -129,6 +129,28 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     internal long PresentationDeferrals { get; private set; }
     internal int ConsecutivePresentationDeferrals { get; private set; }
     internal double LastPresentationWaitMs { get; private set; }
+    private long _deferralStarted;
+    private int _maxDeferralBurst;
+    private double _maxDeferralAgeMs;
+    internal string PresentationContention => $"max burst={_maxDeferralBurst}; max completed burst age={_maxDeferralAgeMs:F1}ms";
+
+    private void RecordPresentationDeferred()
+    {
+        PresentationDeferrals++;
+        if (ConsecutivePresentationDeferrals++ == 0) _deferralStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        _maxDeferralBurst = Math.Max(_maxDeferralBurst, ConsecutivePresentationDeferrals);
+    }
+
+    private void RecordPresentationAcquired()
+    {
+        if (ConsecutivePresentationDeferrals > 0 && _deferralStarted != 0)
+        {
+            double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_deferralStarted).TotalMilliseconds;
+            _maxDeferralAgeMs = Math.Max(_maxDeferralAgeMs, elapsed);
+            if (ConsecutivePresentationDeferrals >= 3) ReportSlowPresentation("lease recovery", elapsed);
+        }
+        ConsecutivePresentationDeferrals = 0; _deferralStarted = 0;
+    }
     private long _lastPresentationWarning = long.MinValue;
     private void ReportSlowPresentation(string stage, double ms)
     {
@@ -661,19 +683,19 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             RenderOptical();
         var d3dImg = _d3dImage ??= new D3DImage();
         var wait = System.Diagnostics.Stopwatch.StartNew();
-        using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals));
+        using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, snapshot?.IsDda == true));
         LastPresentationWaitMs = wait.Elapsed.TotalMilliseconds;
         ReportSlowPresentation("TryLock", LastPresentationWaitMs);
         if (!lease.Acquired)
         {
-            RenderDeferred = true; PresentationDeferrals++; ConsecutivePresentationDeferrals++;
+            RenderDeferred = true; RecordPresentationDeferred();
             if (resizeOutput) _blurValid &= !blurChanged;
             // Steady-size private optical passes have already completed their
             // blur submission; a deferred shared-surface lease need not rerun it.
             _outputValid = false;
             return _presentedSurface != IntPtr.Zero;
         }
-        ConsecutivePresentationDeferrals = 0;
+        RecordPresentationAcquired();
         {
             // Resize only under an acquired lease, so a failed lock cannot
             // detach the visible surface before the replacement is ready.
@@ -1281,7 +1303,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _windowCaptureProtection = false; RenderDeferred = false; _privateOpticalPending = false;
         StopAsyncOptical(); _asyncFailed = false;
         ClearDirectView(); _lastDirectSampling = _directSamplingFailed = false;
-        ConsecutivePresentationDeferrals = 0;
+        ConsecutivePresentationDeferrals = 0; _deferralStarted = 0;
         ReleaseGdiBuffers();
 
         if (_d3dImage != null && _d3dImage.CheckAccess())
