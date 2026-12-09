@@ -545,6 +545,10 @@ using (var release = new ManualResetEventSlim())
 Check(RenderingPolicy.AsyncFrameFresh(20, 16) && RenderingPolicy.AsyncFrameFresh(70, 45) &&
     !RenderingPolicy.AsyncFrameFresh(76, 0) && !RenderingPolicy.AsyncFrameFresh(20, 51) &&
     !RenderingPolicy.AsyncFrameFresh(double.NaN, 0), "Async accepts bounded two-refresh lag and rejects stale ready frames");
+Check(RenderingPolicy.AsyncNeedsSyncRefresh(150, 150) && !RenderingPolicy.AsyncNeedsSyncRefresh(149, 150) &&
+    !RenderingPolicy.AsyncNeedsSyncRefresh(300, 149), "Async sync refresh prevents indefinitely held stale frame");
+Check(RenderingPolicy.RoiMetadataCanSkip(1, true) && !RenderingPolicy.RoiMetadataCanSkip(2, true) &&
+    !RenderingPolicy.RoiMetadataCanSkip(1, false), "ROI skips only primed single-frame metadata");
 Check(RenderingPolicy.DeferSupersededCapture(true, 100, 16.7) && !RenderingPolicy.DeferSupersededCapture(false, 100, 16.7) &&
     !RenderingPolicy.DeferSupersededCapture(true, 20, 16.7) && !RenderingPolicy.DeferSupersededCapture(true, 250, 16.7), "Bounded producer pressure relief only during pending mailbox and delayed UI");
 Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 300) &&

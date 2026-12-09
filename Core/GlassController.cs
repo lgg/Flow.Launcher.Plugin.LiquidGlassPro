@@ -83,6 +83,9 @@ internal sealed class GlassController : IDisposable
     private int _pulseTicks;
     private string _displayRates = "Not sampled", _dwmRate = "Not sampled";
     private ulong? _lastDwmFrame, _lastDwmRefresh;
+    private long _lastDwmSampleQpc;
+    private int _dwmTopologyRevision;
+    private int _lastDwmTopologyRevision;
     private long _lastDdaDesktopFrames, _lastDdaAccumulated, _lastDdaTimeouts, _lastDdaPointerOnly, _lastDdaRelevant;
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
@@ -140,6 +143,17 @@ internal sealed class GlassController : IDisposable
     internal bool BenchmarkPaused => _benchmark != null ? _benchmark.Paused && !_benchmarkAwaitingQuery : _savedBenchmark != null;
     internal string RecommendationProvenance => _savedRecommendation is { } saved ? $"Measured {saved.SavedAt:yyyy-MM-dd HH:mm} UTC; {saved.Adapter}; {saved.Width}x{saved.Height}; explicit apply only" : "";
     internal PerformanceBenchmark.Choice? BenchmarkChoice => Volatile.Read(ref _benchmarkChoice);
+    internal bool CanApplyBenchmarkChoice(PerformanceBenchmark.Choice choice, PluginSettings settings) =>
+        !HasBenchmark && ReferenceEquals(BenchmarkChoice, choice) && _savedRecommendation is { } saved &&
+        saved.Context == BenchmarkHistory.ContextKey(settings, choice.Sources, choice.Optics, choice.Key) &&
+        (saved.Adapter.Length == 0 || saved.Adapter == _gpuRenderer.AdapterName) &&
+        !RecommendationAlreadyApplied(choice, settings);
+    private bool RecommendationAlreadyApplied(PerformanceBenchmark.Choice choice, PluginSettings settings)
+    {
+        if (!CanRestoreBenchmarkSettings(settings)) return false;
+        var proposed = settings.Copy(); choice.ApplyTo(proposed);
+        return BenchmarkHistory.ContextKey(proposed, false, quick: true) == BenchmarkHistory.ContextKey(settings, false, quick: true);
+    }
     internal bool CanRestoreBenchmarkSettings(PluginSettings settings) =>
         _rollback is { } saved && saved.AppliedContext == BenchmarkHistory.ContextKey(settings, false, quick: true);
     private BenchmarkHistory.Rollback? _rollback;
@@ -176,7 +190,7 @@ internal sealed class GlassController : IDisposable
             _api.ShowMsgError("Liquid Glass Pro", "Recommendation was measured with different settings or GPU adapter. Restore compatible settings or run a new benchmark.");
             return false;
         }
-        if (HasBenchmark) return false;
+        if (!CanApplyBenchmarkChoice(choice, settings)) return false;
         var before = settings.Copy();
         var after = settings.Copy();
         choice.ApplyTo(after);
@@ -1826,25 +1840,32 @@ internal sealed class GlassController : IDisposable
     private void RefreshDisplayRates()
     {
         _displayRates = Win32Interop.DescribeDisplayModes();
-        _lastDwmFrame = _lastDwmRefresh = null;
+        Interlocked.Increment(ref _dwmTopologyRevision);
         Trace("DISPLAY-RATE", _displayRates);
     }
 
     private int _dwmSampling;
-    private void SampleDwm(double seconds)
+    private void SampleDwm()
     {
         if (Interlocked.CompareExchange(ref _dwmSampling, 1, 0) != 0) return;
         // DWM timing is diagnostic only. Never let a synchronous compositor call block the presentation callback.
         _ = Task.Run(() =>
         {
             long started = Stopwatch.GetTimestamp();
+            int revision = Volatile.Read(ref _dwmTopologyRevision);
             try
             {
                 if (!Win32Interop.TryGetDwmTiming(out var sample))
-                { Volatile.Write(ref _dwmRate, "DWM timing unavailable"); return; }
+                { _lastDwmSampleQpc = 0; Volatile.Write(ref _dwmRate, "DWM timing unavailable"); return; }
                 double composeHz = sample.ComposeDenominator == 0 ? 0 : (double)sample.ComposeNumerator / sample.ComposeDenominator;
                 double refreshHz = sample.RefreshDenominator == 0 ? 0 : (double)sample.RefreshNumerator / sample.RefreshDenominator;
-                Volatile.Write(ref _dwmRate, $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; asynchronous diagnostic sample");
+                long sampledAt = Stopwatch.GetTimestamp();
+                double elapsedSeconds = _lastDwmSampleQpc == 0 ? 0 : Stopwatch.GetElapsedTime(_lastDwmSampleQpc, sampledAt).TotalSeconds;
+                bool comparable = revision == _lastDwmTopologyRevision && elapsedSeconds > 0;
+                string frames = comparable && _lastDwmFrame is ulong frame && sample.Frame >= frame ? ((sample.Frame - frame) / elapsedSeconds).ToString("F1") : "n/a";
+                string refreshes = comparable && _lastDwmRefresh is ulong refresh && sample.Refresh >= refresh ? ((sample.Refresh - refresh) / elapsedSeconds).ToString("F1") : "n/a";
+                _lastDwmSampleQpc = sampledAt; _lastDwmFrame = sample.Frame; _lastDwmRefresh = sample.Refresh; _lastDwmTopologyRevision = revision;
+                Volatile.Write(ref _dwmRate, $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; system composition counter/s={frames}; composition refresh counter/s={refreshes}; off-UI query={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}ms");
             }
             catch (Exception ex) { Volatile.Write(ref _dwmRate, "DWM timing unavailable: " + ex.GetType().Name); }
             finally
@@ -2384,6 +2405,8 @@ internal sealed class GlassController : IDisposable
         static long Delta(long current, long previous) => Math.Max(0, current - previous);
         double gpuMs = _gpuRenderer.LastGpuPassMs;
         var native = _gpuRenderer.TakeSlowNativeOperation();
+        string? asyncStatus = _benchmark?.Current.Async == true ? _gpuRenderer.AsyncDiagnostics : null;
+        if (asyncStatus is { Length: > 512 }) asyncStatus = asyncStatus[..512];
         return new(_uniqueSourceFrames, _repeatedSourceFrames, Delta(work.Optical, _previousGpuWork.Optical),
             Delta(_backgroundCapture.StreamDropped, _lastStreamDropped),
             Delta(work.CropCopies, _previousGpuWork.CropCopies), Delta(work.CropBytes, _previousGpuWork.CropBytes),
@@ -2396,7 +2419,8 @@ internal sealed class GlassController : IDisposable
             _presentationPulse?.LastQueueMaxMs, _presentationPulse?.LastCallbackMaxMs,
             Delta(_gpuRenderer.PresentationDeferrals, _previousPresentationDeferrals), Delta(_gpuRenderer.PresentationPreflightSkips, _previousPreflightSkips),
             Delta(_gpuRenderer.AsyncPresentedFrames, _previousAsyncPresented), Delta(_backgroundCapture.DirectRoiFrames, _previousRoiFrames),
-            _gpuRenderer.TakePresentationWaitMax(), _geometryMax, _drainMax, _renderWallMax, _uiSampleMax, native.Operation, native.Ms);
+            _gpuRenderer.TakePresentationWaitMax(), _geometryMax, _drainMax, _renderWallMax, _uiSampleMax, native.Operation, native.Ms,
+            asyncStatus);
     }
 
     private double _uiSampleMax;
@@ -2410,7 +2434,7 @@ internal sealed class GlassController : IDisposable
         bool periodic = _settings.TraceDispatcherOperations || (_benchmark is { Paused: false, Quick: false }) || now - _lastPeriodicTraceMs >= 5000;
         if (periodic) _lastPeriodicTraceMs = now;
         _presentedFps = _fpsFrames / seconds;
-        SampleDwm(seconds);
+        SampleDwm();
         _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; GPU gate skips={_gpuGateSkips - _lastGpuGateSkips}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms; geometry samples={_geometrySamples}; cache hits={_geometryCacheHits}; geometry avg/max={(_pipelineSamples == 0 ? 0 : _geometryMs / _pipelineSamples):F2}/{_geometryMax:F2}ms; drain avg/max={(_pipelineSamples == 0 ? 0 : _drainMs / _pipelineSamples):F2}/{_drainMax:F2}ms";
         if (periodic) Trace("PACING", _lastPacingSample);
         if (periodic) Trace("DWM", _dwmRate);

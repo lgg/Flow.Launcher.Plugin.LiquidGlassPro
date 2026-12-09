@@ -196,7 +196,7 @@ internal static class BenchmarkHistory
     {
         static string Csv(string? value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
         static string N(double? value) => value?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "";
-        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,wgc_arrivals,wgc_frames,wgc_copies,wgc_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,peak_process_gpu_local_bytes,peak_process_gpu_nonlocal_bytes,displayed_fps,ui_queue_max_ms,ui_callback_max_ms,wpf_deferrals,preflight_skips,async_presented,roi_frames,presentation_wait_max_ms,fallback_reasons\n");
+        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,wgc_arrivals,wgc_frames,wgc_copies,wgc_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,peak_process_gpu_local_bytes,peak_process_gpu_nonlocal_bytes,displayed_fps,ui_queue_max_ms,ui_callback_max_ms,wpf_deferrals,preflight_skips,async_presented,roi_frames,presentation_wait_max_ms,ui_geometry_max_ms,ui_drain_max_ms,ui_render_max_ms,ui_sample_max_ms,slow_native_operation,slow_native_ms,async_status,fallback_reasons\n");
         for (int i = 0; i < report.Stages.Length; i++)
         {
             var s = report.Stages[i];
@@ -220,6 +220,13 @@ internal static class BenchmarkHistory
                 N(s.Windows?.Sum(w => (double)w.PresentationDeferrals)), N(s.Windows?.Sum(w => (double)w.PreflightSkips)),
                 N(s.Windows?.Sum(w => (double)w.AsyncPresented)), N(s.Windows?.Sum(w => (double)w.DirectRoiFrames)),
                 N(s.Windows is { Length: > 0 } pw ? pw.Max(w => w.PresentationWaitMaxMs) : null),
+                N(s.Windows is { Length: > 0 } geo ? geo.Max(w => w.UiGeometryMaxMs) : null),
+                N(s.Windows is { Length: > 0 } drain ? drain.Max(w => w.UiDrainMaxMs) : null),
+                N(s.Windows is { Length: > 0 } render ? render.Max(w => w.UiRenderMaxMs) : null),
+                N(s.Windows is { Length: > 0 } sample ? sample.Max(w => w.UiSampleMaxMs) : null),
+                Csv(s.Windows?.OrderByDescending(w => w.SlowNativeMs ?? 0).FirstOrDefault()?.SlowNativeOperation),
+                N(s.Windows is { Length: > 0 } native ? native.Max(w => w.SlowNativeMs) : null),
+                Csv(s.Windows?.LastOrDefault(w => !string.IsNullOrEmpty(w.AsyncStatus))?.AsyncStatus),
                 Csv(string.Join("; ", s.FallbackReasons ?? Array.Empty<string>())) }));
         }
         bool json = WriteJson(root, "last-benchmark.json", report);

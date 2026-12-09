@@ -366,6 +366,8 @@ internal static class RenderingPolicy
 
     internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) =>
         double.IsFinite(ageMs) && double.IsFinite(sourceLagMs) && ageMs >= 0 && sourceLagMs >= 0 && ageMs <= 75 && sourceLagMs <= 50;
+    internal static bool AsyncNeedsSyncRefresh(long sinceAsyncMs, long sinceSyncMs) => sinceAsyncMs >= 150 && sinceSyncMs >= 150;
+    internal static bool RoiMetadataCanSkip(uint accumulatedFrames, bool primed) => primed && accumulatedFrames == 1;
     internal static bool DeferSupersededCapture(bool mailboxPending, double sinceUiPulseMs, double intervalMs) =>
         mailboxPending && double.IsFinite(sinceUiPulseMs) && double.IsFinite(intervalMs) && intervalMs > 0 &&
         sinceUiPulseMs >= Math.Max(50, intervalMs * 3) && sinceUiPulseMs < 250;

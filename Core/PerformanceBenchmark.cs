@@ -129,7 +129,7 @@ internal sealed class PerformanceBenchmark
         long PresentationDeferrals = 0, long PreflightSkips = 0, long AsyncPresented = 0, long DirectRoiFrames = 0,
         double? PresentationWaitMaxMs = null, double? UiGeometryMaxMs = null, double? UiDrainMaxMs = null,
         double? UiRenderMaxMs = null, double? UiSampleMaxMs = null, string? SlowNativeOperation = null,
-        double? SlowNativeMs = null)
+        double? SlowNativeMs = null, string? AsyncStatus = null)
     {
         internal bool Valid => UniqueSources >= 0 && RepeatedSources >= 0 && OpticalSubmissions >= 0 &&
             MailboxDrops >= 0 && WgcArrivals >= 0 && WgcFrames >= 0 && WgcCopies >= 0 && WgcBytes >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
@@ -143,6 +143,7 @@ internal sealed class PerformanceBenchmark
             PresentationDeferrals >= 0 && PreflightSkips >= 0 && AsyncPresented >= 0 && DirectRoiFrames >= 0 &&
             new[] { UiGeometryMaxMs, UiDrainMaxMs, UiRenderMaxMs, UiSampleMaxMs, SlowNativeMs }.All(x => !x.HasValue || double.IsFinite(x.Value) && x.Value >= 0) &&
             (SlowNativeOperation == null || SlowNativeOperation.Length <= 128) &&
+            (AsyncStatus == null || AsyncStatus.Length <= 512) &&
             (PresentationWaitMaxMs == null || double.IsFinite(PresentationWaitMaxMs.Value) && PresentationWaitMaxMs >= 0) &&
             (QueueMaxMs == null || double.IsFinite(QueueMaxMs.Value) && QueueMaxMs >= 0) &&
             (CallbackMaxMs == null || double.IsFinite(CallbackMaxMs.Value) && CallbackMaxMs >= 0) &&
@@ -301,7 +302,8 @@ internal sealed class PerformanceBenchmark
             $"mailbox drops={_metrics.Sum(x => (long)x.MailboxDrops)}; WPF deferrals/preflight skips={_metrics.Sum(x => x.PresentationDeferrals)}/{_metrics.Sum(x => x.PreflightSkips)}; " +
             $"WPF lock max ms={Peak(_metrics.Select(x => x.PresentationWaitMaxMs))}; async presented={_metrics.Sum(x => x.AsyncPresented)}; ROI frames={_metrics.Sum(x => x.DirectRoiFrames)}; " +
             $"UI geometry/drain/render/sample max ms={Peak(_metrics.Select(x => x.UiGeometryMaxMs))}/{Peak(_metrics.Select(x => x.UiDrainMaxMs))}/{Peak(_metrics.Select(x => x.UiRenderMaxMs))}/{Peak(_metrics.Select(x => x.UiSampleMaxMs))}; " +
-            $"slowest native operation={_metrics.OrderByDescending(x => x.SlowNativeMs ?? 0).First().SlowNativeOperation ?? "n/a"} {Peak(_metrics.Select(x => x.SlowNativeMs))}ms";
+            $"slowest native operation={_metrics.OrderByDescending(x => x.SlowNativeMs ?? 0).First().SlowNativeOperation ?? "n/a"} {Peak(_metrics.Select(x => x.SlowNativeMs))}ms" +
+            (Current.Async ? "; async status=" + (_metrics.LastOrDefault(x => !string.IsNullOrEmpty(x.AsyncStatus))?.AsyncStatus ?? "n/a") : "");
     }
 
     internal string CompleteStage()
@@ -386,9 +388,9 @@ internal sealed class PerformanceBenchmark
     {
         if (KeyRecommendation)
         {
-            var best = RankKey().FirstOrDefault();
-            return best == null ? null : new(best.Mode, true,
-                $"Provisional recommendation (explicit apply only): {best.Mode.Name}; distinct/accepted={best.Unique:F1}/s; P95/P99={best.P95:F1}/{best.P99:F1}ms. Verify visual quality; short samples are not proof of rare-stall rates.", Key: true);
+            var keyBest = RankKey().FirstOrDefault();
+            return keyBest == null ? null : new(keyBest.Mode, true,
+                $"Provisional recommendation (explicit apply only): {keyBest.Mode.Name}; distinct/accepted={keyBest.Unique:F1}/s; P95/P99={keyBest.P95:F1}/{keyBest.P99:F1}ms. Verify visual quality; short samples are not proof of rare-stall rates.", Key: true);
         }
         if (Quick || _measurements.Count != TotalStages) return null;
         int cycles = TotalStages / _modeCount;

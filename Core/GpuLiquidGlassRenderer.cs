@@ -766,8 +766,14 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
         else _lumaDirty = false;
 
-        if (settings.ExperimentalAsyncOptical && asyncAllowed && direct && snapshot?.IsDda == true && _windowCaptureProtection && !resizeOutput &&
-            _presentedSurface != IntPtr.Zero && _d3dImage?.IsFrontBufferAvailable == true && settings.RefreshFps > 0)
+        bool asyncReady = asyncAllowed && direct && snapshot?.IsDda == true && _windowCaptureProtection && !resizeOutput &&
+            _presentedSurface != IntPtr.Zero && _d3dImage?.IsFrontBufferAvailable == true && settings.RefreshFps > 0;
+        if (settings.ExperimentalAsyncOptical)
+            _asyncEligibility = asyncReady ? "eligible" : !asyncAllowed ? "window moving" : !direct ? "direct sampling unavailable" :
+                snapshot?.IsDda != true ? "DXGI unavailable" : !_windowCaptureProtection ? "device protection unavailable" :
+                resizeOutput ? "surface resizing" : _presentedSurface == IntPtr.Zero ? "no presented surface" :
+                _d3dImage?.IsFrontBufferAvailable != true ? "front buffer unavailable" : "refresh disabled";
+        if (settings.ExperimentalAsyncOptical && asyncReady)
         {
             var key = new AsyncFrameKey(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), settingsRevision);
             var glass = BuildGlassParams(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings,
@@ -882,7 +888,8 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private PresentationLock AcquirePresentation(D3DImage image, bool dda)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
-        var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, dda));
+        var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, dda),
+            ms => ReportSlowPresentation("WPF Unlock", ms));
         RecordPresentationWait(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         ReportSlowPresentation("TryLock", LastPresentationWaitMs);
         return lease;

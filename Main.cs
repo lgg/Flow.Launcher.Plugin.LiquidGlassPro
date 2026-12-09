@@ -93,15 +93,20 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
         if (testScope && term == "benchmark ranking")
         {
-            AddResult(tests = new List<Result>(), "", "View configuration ranking", "Eligible Key configurations and measured performance", "", 160,
+            var rankingResults = new List<Result>();
+            AddResult(rankingResults, "", "View configuration ranking", "Eligible Key configurations and measured performance", "", 160,
                 () => { ShowDiagnostics(lastBenchmarkOnly: true, rankingOnly: true); return false; });
-            return tests;
+            return rankingResults;
         }
         if (testScope && (term is "benchmark restore" or "benchmark confirm"))
         {
             var actions = new List<Result>();
             AddBenchmarkFollowups(actions, query);
-            return actions.Where(r => r.Title.StartsWith(term == "benchmark restore" ? "Restore" : "Confirm", StringComparison.Ordinal)).ToList();
+            var matching = actions.Where(r => r.Title.StartsWith(term == "benchmark restore" ? "Restore" : "Confirm", StringComparison.Ordinal)).ToList();
+            if (matching.Count == 0)
+                AddResult(matching, "", term == "benchmark restore" ? "No compatible rollback" : "No compatible confirmation pair",
+                    "Finish a Key benchmark with compatible settings first; rollback requires a previously applied recommendation.", "", 160, () => false);
+            return matching;
         }
         if (testScope && (term is "benchmark apply" or "apply"))
         {
@@ -411,7 +416,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
     private void AddRecommendation(List<Result> results, Query query)
     {
-        if (_controller?.BenchmarkChoice is not { } choice) return;
+        if (_controller?.BenchmarkChoice is not { } choice || !_controller.CanApplyBenchmarkChoice(choice, _settings)) return;
         AddResult(results, "", $"Apply recommended configuration: {choice.Mode.Name}",
             "Save measured capture and rendering options · " + _controller.RecommendationProvenance, "", 200, () =>
             {
