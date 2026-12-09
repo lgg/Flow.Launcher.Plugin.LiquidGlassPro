@@ -10,7 +10,7 @@
     <RootNamespace>Flow.Launcher.Plugin.LiquidGlassPro</RootNamespace>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-    <Version>2.1.20</Version>
+    <Version>2.1.21</Version>
   </PropertyGroup>
 
   <ItemGroup>

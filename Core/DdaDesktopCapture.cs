@@ -169,11 +169,11 @@ internal sealed class DdaDesktopCapture
         try
         {
             EnsureDevice(device);
-            var usable = verifiedOutputs.Distinct().Where(x => x.Intersects(wanted)).ToArray();
+            var usable = verifiedOutputs.Distinct().ToArray();
             if (!RenderingPolicy.CoversDdaRegion(required, verifiedOutputs, physicalOutputs, out bool gap))
                 throw new InvalidOperationException("Required desktop area is not covered by verified DXGI outputs.");
             // Padding may be dropped if it reaches an unverified output.
-            bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap);
+            bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap) && wanted.Contains(required);
             var bounds = padded ? wanted : required;
             gap = padded ? paddingGap : gap;
             var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
