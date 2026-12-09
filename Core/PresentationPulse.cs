@@ -21,11 +21,15 @@ internal sealed class PresentationPulse : IDisposable
     // Called on the dispatcher, just like the timing accumulators.
     internal double? LastQueueP95Ms { get; private set; }
     internal double? LastCallbackP95Ms { get; private set; }
+    internal double? LastQueueMaxMs { get; private set; }
+    internal double? LastCallbackMaxMs { get; private set; }
     internal string TakeTimingSample()
     {
         var queue = _queueLatency.Take(); var callback = _callbackLatency.Take();
         LastQueueP95Ms = queue.Count > 0 ? queue.P95 : null;
         LastCallbackP95Ms = callback.Count > 0 ? callback.P95 : null;
+        LastQueueMaxMs = _queueCount > 0 ? _queueMax : null;
+        LastCallbackMaxMs = _callbackCount > 0 ? _callbackMax : null;
         string result = $"queue avg={(_queueCount == 0 ? 0 : _queueSum / _queueCount):F2}ms; queue max={_queueMax:F2}ms; full tick avg={(_callbackCount == 0 ? 0 : _callbackSum / _callbackCount):F2}ms; full tick max={_callbackMax:F2}ms; queue latency {FrameIntervalStats.Format(queue)}; callback latency {FrameIntervalStats.Format(callback)}";
         _queueSum = _queueMax = _callbackSum = _callbackMax = 0;
         _queueCount = _callbackCount = 0;
