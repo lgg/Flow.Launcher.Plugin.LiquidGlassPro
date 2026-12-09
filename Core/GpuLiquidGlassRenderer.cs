@@ -137,6 +137,11 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
     internal void InvalidatePresentation() { ClearDeferralBurst(); StopAsyncOptical(); _presentedSurface = IntPtr.Zero; _outputValid = false; _privateOpticalPending = false; }
     internal long PresentationDeferrals { get; private set; }
+    internal long PresentationPreflightSkips { get; private set; }
+    internal long AsyncPresentedFrames { get; private set; }
+    private double _presentationWaitMax;
+    private void RecordPresentationWait(double elapsed) { LastPresentationWaitMs = elapsed; _presentationWaitMax = Math.Max(_presentationWaitMax, elapsed); }
+    internal double TakePresentationWaitMax() { double value = _presentationWaitMax; _presentationWaitMax = 0; return value; }
     internal int ConsecutivePresentationDeferrals { get; private set; }
     internal double LastPresentationWaitMs { get; private set; }
     private long _deferralStarted;
@@ -625,8 +630,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         if (winPxW < 2 || winPxH < 2) return false;
         if (_asyncOptical?.BusyAgeMs >= 250)
         {
-            _journal.Write("ASYNC-OPTICAL", "Worker stalled; retiring without waiting on the UI.");
-            StopAsyncOptical(); _asyncFailed = true;
+            FailAsyncTrial("Worker stalled; retiring without waiting on the UI.", retryable: true);
         }
         if (_retiringAsync is { CleanupComplete: false } retiring && retiring.BusyAgeMs >= 250)
         {
@@ -758,7 +762,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
                 blurPx > .25f ? IdentityUv : inputUv, blurPx > .25f ? new Vector2(.5f / _blurW, .5f / _blurH) : new Vector2(.5f / capW, .5f / capH), _sampledLuminance);
             if (TryRenderAsync(key, snapshot!, capture, blurPx, inputUv, glass, settings.ExperimentalOptimizedOptics, out bool asyncResult)) return asyncResult;
         }
-        else { StopAsyncOptical(); if (!settings.ExperimentalAsyncOptical) _asyncFailed = false; }
+        else { StopAsyncOptical(); if (!settings.ExperimentalAsyncOptical) ResetAsyncTrial(); }
         if (blurPx > .25f) EnsureBlurTargets();
         bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
         bool opticalChanged = resizeOutput || !_outputValid || blurChanged || force || lumaChanged || sweepPos != _lastSweepPos;
@@ -768,6 +772,17 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         // compositor lock is needed only for the final copy and dirty rect.
         bool reusePending = RenderingPolicy.CanReusePrivateOptical(_privateOpticalPending, resizeOutput, blurChanged,
             force, lumaChanged, geometryChanged, _pendingSweepPos, sweepPos);
+        var d3dImg = _d3dImage ??= new D3DImage();
+        // During sustained contention, avoid issuing private optical work until WPF can accept it.
+        using var preflight = RenderingPolicy.PreflightPresentation(resizeOutput, _presentedSurface != IntPtr.Zero, ConsecutivePresentationDeferrals)
+            ? AcquirePresentation(d3dImg, snapshot?.IsDda == true) : null;
+        if (preflight is { Acquired: false })
+        {
+            PresentationPreflightSkips++;
+            RenderDeferred = true; RecordPresentationDeferred();
+            _outputValid = false;
+            return _presentedSurface != IntPtr.Zero;
+        }
         if (resizeOutput)
         {
             try
@@ -789,11 +804,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             }
         }
         else if (!reusePending) RenderOptical();
-        var d3dImg = _d3dImage ??= new D3DImage();
-        var wait = System.Diagnostics.Stopwatch.StartNew();
-        using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, snapshot?.IsDda == true));
-        LastPresentationWaitMs = wait.Elapsed.TotalMilliseconds;
-        ReportSlowPresentation("TryLock", LastPresentationWaitMs);
+        using var lease = preflight ?? AcquirePresentation(d3dImg, snapshot?.IsDda == true);
         if (!lease.Acquired)
         {
             RenderDeferred = true; RecordPresentationDeferred();
@@ -852,6 +863,15 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             _lastBlurPx = blurPx;
             _privateOpticalPending = true; _pendingSweepPos = sweepPos;
         }
+    }
+
+    private PresentationLock AcquirePresentation(D3DImage image, bool dda)
+    {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, dda));
+        RecordPresentationWait(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        ReportSlowPresentation("TryLock", LastPresentationWaitMs);
+        return lease;
     }
 
     private void CopyToShared(ID3D11Texture2D source, ID3D11Texture2D? destination = null, int width = 0, int height = 0)
@@ -1368,7 +1388,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         DiscardPendingSurface();
         _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
         _windowCaptureProtection = false; RenderDeferred = false; _privateOpticalPending = false;
-        StopAsyncOptical(); _asyncFailed = false;
+        StopAsyncOptical(); ResetAsyncTrial();
         ClearDirectView(); _lastDirectSampling = _directSamplingFailed = false;
         ConsecutivePresentationDeferrals = 0; _deferralStarted = 0;
         ReleaseGdiBuffers();

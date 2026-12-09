@@ -12,7 +12,7 @@ internal sealed class PresentationPulse : IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly Action _tick;
     private readonly DiagnosticJournal _journal;
-    private int _rate, _stopped, _queued;
+    private int _rate, _stopped, _queued, _yieldToCompositor;
     private long _requests, _coalesced;
     private double _queueSum, _queueMax, _callbackSum, _callbackMax;
     private int _queueCount, _callbackCount;
@@ -48,6 +48,8 @@ internal sealed class PresentationPulse : IDisposable
 
     internal void SetRate(int rate) => Volatile.Write(ref _rate, Math.Clamp(rate, 1, 120));
 
+    internal void SetYieldToCompositor(bool enabled) => Volatile.Write(ref _yieldToCompositor, enabled ? 1 : 0);
+
     private void Run()
     {
         try
@@ -70,7 +72,7 @@ internal sealed class PresentationPulse : IDisposable
                 try
                 {
                     long queuedAt = Stopwatch.GetTimestamp();
-                    _dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+                    _dispatcher.BeginInvoke(Volatile.Read(ref _yieldToCompositor) != 0 ? DispatcherPriority.Input : DispatcherPriority.Render, new Action(() =>
                     {
                         long started = Stopwatch.GetTimestamp();
                         double delay = Stopwatch.GetElapsedTime(queuedAt, started).TotalMilliseconds;

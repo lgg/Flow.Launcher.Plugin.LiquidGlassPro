@@ -71,50 +71,59 @@ internal sealed class BackgroundCaptureService : IDisposable
 
     internal DdaStreamPacket? TakeDdaPacket()
     {
+        DdaStreamPacket? packet;
         lock (_streamGate)
         {
-            var packet = _streamMailbox.Take();
-            if (packet?.Result.Snapshot is { } snapshot && _streamRequest is { } latest &&
+            packet = _streamMailbox.Take();
+            if (!(packet?.Result.Snapshot is { } snapshot && _streamRequest is { } latest &&
                 (!RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required) ||
-                 (packet.Request is { } origin && !SameCapturePolicy(origin, latest))))
-            {
-                ReleasePacket(packet); Interlocked.Increment(ref _streamRejected); Interlocked.Increment(ref _recomposeRevision);
-                return null;
-            }
-            return packet;
+                 (packet.Request is { } origin && !SameCapturePolicy(origin, latest)))))
+                return packet;
+            Interlocked.Increment(ref _streamRejected); Interlocked.Increment(ref _recomposeRevision);
         }
+        // Texture recycling can dispose native resources. Never do so under the stream state lock.
+        ReleasePacket(packet!);
+        return null;
     }
 
     private bool PublishDdaPacket(long epoch, DdaStreamPacket packet)
     {
+        DdaStreamPacket? replaced;
+        bool accepted;
         lock (_streamGate)
         {
-            if (epoch != Volatile.Read(ref _epoch) || _streamRequest is not { } latest || latest.Generation != packet.Generation ||
-                (packet.Request is { } origin && !SameCapturePolicy(origin, latest)) ||
-                (packet.Result.Snapshot is { } snapshot && !RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required)))
+            accepted = epoch == Volatile.Read(ref _epoch) && _streamRequest is { } latest && latest.Generation == packet.Generation &&
+                (packet.Request is not { } origin || SameCapturePolicy(origin, latest)) &&
+                (packet.Result.Snapshot is not { } snapshot || RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required));
+            if (accepted)
             {
-                packet.Result.Snapshot?.ReleaseGpu(); Interlocked.Increment(ref _streamRejected); return false;
+                replaced = _streamMailbox.Exchange(packet);
+                if (replaced != null) Interlocked.Increment(ref _streamDropped);
             }
-            if (_streamMailbox.Publish(packet, ReleasePacket))
-                Interlocked.Increment(ref _streamDropped);
-            return true;
+            else
+            {
+                replaced = packet; Interlocked.Increment(ref _streamRejected);
+            }
         }
+        if (replaced != null) ReleasePacket(replaced);
+        return accepted;
     }
 
     private bool TryPublishDdaFailure(long epoch, DdaStreamRequest request, BackgroundCaptureResult failure)
     {
+        DdaStreamPacket? replaced;
         lock (_streamGate)
         {
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
-                _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
-                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.DirectRoi != request.DirectRoi || _streamRequest.ModernRequired != request.ModernRequired || _streamRequest.Fps != request.Fps)
+                _streamRequest.Region != request.Region || !SameCapturePolicy(_streamRequest, request))
                 return false;
-            if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
-                Interlocked.Increment(ref _streamDropped);
+            replaced = _streamMailbox.Exchange(new(request.Generation, failure));
+            if (replaced != null) Interlocked.Increment(ref _streamDropped);
             _streamRequest = null;
-            return true;
         }
+        if (replaced != null) ReleasePacket(replaced);
+        return true;
     }
 
     // One long-lived job owns the duplication sessions. The UI only updates
@@ -371,9 +380,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (_lastMode != false)
                     {
                         _journal.Write("WORKER", $"Capture mode {(_lastMode == null ? "none" : "DXGI")} -> WGC; epoch={epoch}; reason={reason}; region={region}");
+                        _dda.Close();
                         _lastMode = false;
                     }
-                    _dda.Close();
                     _capture.BeginRequest(eventDriven, modern, fps);
                     bool Canceled() => epoch != Volatile.Read(ref _epoch);
                     bool monitorHandled = false;
@@ -429,11 +438,13 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
         long epoch = Interlocked.Increment(ref _epoch);
+        DdaStreamPacket? pending;
         lock (_streamGate)
         {
             _streamRequest = null;
-            _streamMailbox.Clear(ReleasePacket);
+            pending = _streamMailbox.Take();
         }
+        if (pending != null) ReleasePacket(pending);
         _journal.Write("WORKER", $"Stop requested; epoch={epoch}; busy={IsBusy}");
         _ = _worker.Submit(() =>
         {

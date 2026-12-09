@@ -352,7 +352,19 @@ internal static class RenderingPolicy
         return required;
     }
 
+    internal static PixelRegion DirectRoiCrop(PixelRegion required, PixelRegion compact, PixelRegion display, int padding,
+        IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
+    {
+        if (!display.Contains(required) || !verified.Contains(display) || !compact.Contains(required)) return compact;
+        // Only replace padding in a desktop gap, never actual pixels on a neighbouring display.
+        if (physical.Any(output => output != display && output.Intersects(compact))) return compact;
+        var local = FitSnapshotCrop(required, padding, display);
+        return CanDirectDdaRoi(display, local) ? local : compact;
+    }
+
     internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) => ageMs <= 50 && sourceLagMs <= 34;
+    internal static bool YieldToCompositor(int deferrals) => deferrals >= 2;
+    internal static bool PreflightPresentation(bool resize, bool hasSurface, int deferrals) => !resize && hasSurface && YieldToCompositor(deferrals);
 
     internal static bool PreferAutomaticCrop(PixelRegion stable, PixelRegion compact, double motionAgeMs)
     {
