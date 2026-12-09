@@ -193,14 +193,15 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
     OpticalPresenter& operator=(const OpticalPresenter&)=delete;
 };
 #ifdef LG_PROBE_LIBRARY
-extern "C" __declspec(dllexport) void* __cdecl LGProbeCreate(HWND hwnd, int width,int height,int optimized){
+extern "C" __declspec(dllexport) void* __cdecl LGProbeCreateEx(HWND hwnd, int width,int height,int optimized,int compositionApi){
     DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);
     if(!IsWindow(hwnd)||pid!=GetCurrentProcessId()||!(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CHILD)||
         (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED)||
         (GetWindowLongPtrW(GetAncestor(hwnd,GA_ROOT),GWL_EXSTYLE)&WS_EX_LAYERED)||width<16||height<16||width>4096||height>4096)return nullptr;
-    try{return new OpticalPresenter(hwnd,static_cast<UINT>(width),static_cast<UINT>(height),false,false,optimized!=0);}
+    try{return new OpticalPresenter(hwnd,static_cast<UINT>(width),static_cast<UINT>(height),false,false,optimized!=0,compositionApi!=0);}
     catch(...){return nullptr;}
 }
+extern "C" __declspec(dllexport) void* __cdecl LGProbeCreate(HWND hwnd, int width,int height,int optimized){return LGProbeCreateEx(hwnd,width,height,optimized,0);}
 extern "C" __declspec(dllexport) int __cdecl LGProbeRender(void* ptr,float seconds){
     if(!ptr)return -1;
     HRESULT hr;

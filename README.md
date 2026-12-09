@@ -129,10 +129,13 @@ The guarded WGC monitor experiment is available from Windows 10 2004 onward but 
 | `lg settings` / `lg settings open` | Settings commands / graphical settings |
 | `lg settings ddaroi on/off` | Experimental single-output ROI copy; off by default |
 | `lg settings optimizedoptics on/off` | Opt-in optimized optics; Original is the default and fallback |
+| `lg settings wgcevents on/off` | Opt-in coalesced WGC frame-arrival scheduling |
+| `lg settings wgcmodern on/off` | Opt-in Windows 11 WGC dirty metadata and minimum update interval |
+| `lg settings duplicateoutput1 on/off` | Opt-in BGRA8 DuplicateOutput1 with independent exclusion proof |
 | `lg test` | Diagnostics and benchmarks |
 | `lg test benchmark [full] [repeat]` | DXGI tuning (eleven stages per cycle, including direct+singlepoll, crop+direct+singlepoll+clock and direct ROI) |
 | `lg test benchmark optics [repeat]` | Compare Original and Optimized optics with capture settings unchanged |
-| `lg test benchmark sources [repeat]` | Compare automatic, WGC windows and guarded WGC monitor |
+| `lg test benchmark sources [repeat]` | Compare eight modes: Auto/modern duplication, WGC windows/monitor with polling, events and modern options |
 | `lg test benchmark pause` / `resume` / `stop` | Pause, resume or explicitly discard unfinished run |
 | `lg test last` | Last completed report |
 | `lg test benchmark apply` | Apply the last compatible saved recommendation |
@@ -168,3 +171,9 @@ The DirectComposition probe embeds the same full GPU HLSL at build time (not a s
 For optional ETW correlation, enable provider `FlowLauncher-LiquidGlassPro` in an ETW collection tool (e.g. PerfView), and collect PresentMon process events over the same interval. SourceAccepted, OpticalSubmitted, WpfSubmitted and StageCompleted carry monotonic QPC ticks and snapshot/stage IDs; divide QPC deltas by `QpcFrequency` from the JSON export. SourceAccepted distinguishes unchanged snapshots. WpfSubmitted means a WPF dirty-surface submission, not display scanout. PresentMon process-level presents can include Flow Launcher content outside this plugin; do not identify them as glass-only displayed frames. ETW markers are disabled unless an ETW listener enables the provider.
 
 With `lg settings ddaroi on` and compact capture enabled, a stable single-output ROI (at most half the output area, settled for 500 ms) can use one direct duplication-to-immutable-snapshot GPU copy. The full-output cache is invalidated on entry; movement, topology/geometry changes or refresh invalidation close the direct session and return to the full compositor with freshly acquired pixels. Publication pacing keeps at most one pending immutable ROI; no released duplication texture is sampled. Optional warmup is restricted to eligible nearby outputs.
+
+### Capture and native experiments (2.1.34)
+
+WGC reuses validated geometry plans and unchanged compositions; frame-arrival scheduling is optional and drains only the newest available frames on the capture worker, with a 125 ms idle watchdog. Aggregate source-pool estimates are capped at 256 MiB. On Windows 11 build 26100+ `wgcmodern` queries supported WinRT interfaces at runtime. ReportOnly keeps the full surface valid; dirty metadata is validated and counted, never treated as complete cross-frame coverage after a skipped frame. Unsupported modern settings retain the old capture path and are marked as fallback in source benchmarks. `duplicateoutput1` uses BGRA8 only, never assumes HDR, and must prove exclusion for the actual duplication API. Windows 10 keeps its existing defaults.
+
+The standalone native probe additionally supports `--composition` (Windows 11 Composition Swapchain API, three availability-tracked shared surfaces), `--fps 60` and `--csv result.csv`. Compare it with the existing DXGI mode using identical geometry and optics. The isolated WPF child also accepts `--composition`; this is not a switch for Flow's layered WPF UI. See [native probe instructions](experiments/DirectCompositionProbe/README.md) and [local profiling](experiments/Profiling/README.md). No native production rewrite is justified by the current evidence. Hardware throughput, latency and independent flip remain unverified until measured on the target machine.

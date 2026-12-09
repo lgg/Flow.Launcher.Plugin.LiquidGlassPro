@@ -9,14 +9,15 @@ using Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        bool modern = args.Contains("--composition", StringComparer.Ordinal);
         var status = new TextBlock { Text = "Starting isolated native child…", Margin = new Thickness(8) };
         var root = new DockPanel();
         var input = new TextBox { Text = "WPF input remains outside native airspace", Margin = new Thickness(8) };
         DockPanel.SetDock(input, Dock.Top); root.Children.Add(input);
         DockPanel.SetDock(status, Dock.Bottom); root.Children.Add(status);
-        var host = new ProbeHost(message => status.Text = message);
+        var host = new ProbeHost(message => status.Text = message, modern);
         root.Children.Add(host);
         var window = new Window { Title = "DirectComposition — isolated WPF host experiment", Width = 780, Height = 560,
             Content = root, AllowsTransparency = false };
@@ -24,7 +25,7 @@ internal static class Program
         new Application().Run(window);
     }
 }
-internal sealed class ProbeHost(Action<string> report) : HwndHost
+internal sealed class ProbeHost(Action<string> report, bool modern) : HwndHost
 {
     private IntPtr _hwnd, _probe;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -51,8 +52,8 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
             if (_probe == IntPtr.Zero || _width != rect.Right || _height != rect.Bottom)
             {
                 ReleaseProbe(); _width = rect.Right; _height = rect.Bottom;
-                _probe = LGProbeCreate(_hwnd, _width, _height, 0);
-                if (_probe == IntPtr.Zero) { Fail("Native composition unavailable; WPF input is unaffected."); return; }
+                _probe = LGProbeCreateEx(_hwnd, _width, _height, 0, modern ? 1 : 0);
+                if (_probe == IntPtr.Zero) { Fail($"Requested {(modern ? "Windows 11 Composition API" : "DXGI composition")} unavailable; WPF input is unaffected."); return; }
             }
             int result = LGProbeRender(_probe, (float)_clock.Elapsed.TotalSeconds);
             if (result < 0) { Fail("Native present failed; probe stopped."); return; }
@@ -60,7 +61,7 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
             if (_clock.Elapsed.TotalSeconds - _lastReport >= 1)
             {
                 double now = _clock.Elapsed.TotalSeconds;
-                report($"Native child {_width}×{_height}: {_presented / (now - _lastReport):F1} Present/s; {_deferred} deferred. Not scanout FPS.");
+                report($"{(modern ? "Composition API" : "DXGI")} child {_width}×{_height}: {_presented / (now - _lastReport):F1} Present/s; {_deferred} deferred. Not scanout FPS.");
                 _lastReport = now; _presented = _deferred = 0;
             }
         }
@@ -78,7 +79,7 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("DirectCompositionNative.dll", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr LGProbeCreate(IntPtr hwnd, int width, int height, int optimized);
+    [DllImport("DirectCompositionNative.dll", CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr LGProbeCreateEx(IntPtr hwnd, int width, int height, int optimized, int compositionApi);
     [DllImport("DirectCompositionNative.dll", CallingConvention = CallingConvention.Cdecl)] private static extern int LGProbeRender(IntPtr probe, float seconds);
     [DllImport("DirectCompositionNative.dll", CallingConvention = CallingConvention.Cdecl)] private static extern void LGProbeDestroy(IntPtr probe);
 }
