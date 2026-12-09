@@ -336,6 +336,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal long WgcArrivals => _capture.Arrivals;
     internal long WgcFrames => _capture.Frames;
     internal string WgcModernDiagnostics => _capture.ModernDiagnostics;
+    internal string WgcCacheDiagnostics => _capture.CacheDiagnostics;
     internal (long Copies, long Bytes) WgcCopyWork => _capture.CopyWork;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 

@@ -37,6 +37,9 @@ public partial class SettingsControl : UserControl
             DdaWaitCheck.IsChecked = _settings.DdaWait;
             DdaCropCheck.IsChecked = _settings.DdaCompact;
             DdaAutoCropCheck.IsChecked = _settings.DdaAutoCrop;
+            WgcEventsCheck.IsChecked = _settings.ExperimentalWgcEvents;
+            WgcModernCheck.IsChecked = _settings.ExperimentalWgcModern;
+            DuplicateOutput1Check.IsChecked = _settings.ExperimentalDuplicateOutput1;
             DdaRoiCheck.IsChecked = _settings.ExperimentalDirectRoi;
             DdaSinglePollCheck.IsChecked = _settings.DdaSinglePoll;
             DdaDirectCheck.IsChecked = _settings.DdaDirect;
@@ -111,6 +114,9 @@ public partial class SettingsControl : UserControl
         else if (ReferenceEquals(sender, DdaWaitCheck)) _settings.DdaWait = DdaWaitCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaCropCheck)) _settings.DdaCompact = DdaCropCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaAutoCropCheck)) _settings.DdaAutoCrop = DdaAutoCropCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, WgcEventsCheck)) _settings.ExperimentalWgcEvents = WgcEventsCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, WgcModernCheck)) _settings.ExperimentalWgcModern = WgcModernCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DuplicateOutput1Check)) _settings.ExperimentalDuplicateOutput1 = DuplicateOutput1Check.IsChecked == true;
         else if (ReferenceEquals(sender, DdaRoiCheck)) _settings.ExperimentalDirectRoi = DdaRoiCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaSinglePollCheck)) _settings.DdaSinglePoll = DdaSinglePollCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaDirectCheck)) _settings.DdaDirect = DdaDirectCheck.IsChecked == true;

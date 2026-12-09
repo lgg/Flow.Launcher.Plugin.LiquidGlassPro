@@ -548,7 +548,7 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
-Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
+Check(sourceBench.TotalStages == 16 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
 var opticsBench = new PerformanceBenchmark(0, 2, optics: true);
 var opticsSettings = new PluginSettings { DdaSinglePoll = true, DdaWait = true };
 Check(opticsBench.Optics && opticsBench.TotalStages == 4 && !opticsSettings.ExperimentalOptimizedOptics, "Original optics is default; dedicated two-mode profile");
@@ -595,6 +595,15 @@ Check(!WgcArrivalLatch.ShouldRequest(true, false, false, 20, true) &&
 Check(WgcArrivalLatch.SourceBudgetBytes(1920,1080,true) == 1920L*1080*12 &&
     WgcArrivalLatch.SourceBudgetBytes(1920,1080,false) == 1920L*1080*20 &&
     WgcArrivalLatch.SourceBudgetBytes(int.MaxValue,int.MaxValue,false) < 0, "WGC aggregate budget accounts for pool, staging and managed crop");
+var sourceSettings = new PluginSettings();
+Check(!sourceSettings.ExperimentalWgcEvents && !sourceSettings.ExperimentalWgcModern && !sourceSettings.ExperimentalDuplicateOutput1, "New capture modes remain opt-in for migrated settings");
+var modernMode = PerformanceBenchmark.SourceModes.Single(m => m.Name == "wgc-windows-modern");
+modernMode.ApplyTo(sourceSettings, true);
+Check(sourceSettings.ExperimentalWgcEvents && sourceSettings.ExperimentalWgcModern && !sourceSettings.ExperimentalDuplicateOutput1 &&
+    sourceSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture, "Targeted modern WGC source benchmark selects exact options");
+PerformanceBenchmark.SourceModes.Single(m => m.Name == "auto-duplicateoutput1").ApplyTo(sourceSettings, true);
+Check(!sourceSettings.ExperimentalWgcEvents && !sourceSettings.ExperimentalWgcModern && sourceSettings.ExperimentalDuplicateOutput1 &&
+    sourceSettings.BackgroundSource == BackgroundSourceMode.Auto, "DuplicateOutput1 benchmark isolates the requested API");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

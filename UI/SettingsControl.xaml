@@ -65,6 +65,9 @@
                     <CheckBox x:Name="DdaWaitCheck" Margin="0,6,0,0" Content="Bounded DXGI wait (experimental, up to 2 ms)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaCropCheck" Margin="0,6,0,0" Content="Compact settled capture" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaAutoCropCheck" Margin="0,6,0,0" Content="Automatic compact region (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="WgcEventsCheck" Margin="0,6,0,0" Content="WGC event scheduling (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="WgcModernCheck" Margin="0,6,0,0" Content="Windows 11 WGC options (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="DuplicateOutput1Check" Margin="0,6,0,0" Content="DXGI DuplicateOutput1 (experimental, separately verified)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaRoiCheck" Margin="0,6,0,0" Content="Direct DXGI ROI (experimental, compact single-output)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaSinglePollCheck" Margin="0,6,0,0" Content="Single DXGI poll per frame (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaDirectCheck" Margin="0,6,0,0" Content="Direct GPU snapshot sampling" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>

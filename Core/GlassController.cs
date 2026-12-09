@@ -44,7 +44,7 @@ internal sealed class GlassController : IDisposable
 
     private PixelRegion[] _physicalOutputs = Array.Empty<PixelRegion>();
     private bool DdaProofCurrent => _gpuRenderer.IsReady && _ddaProofDeviceGeneration == _gpuRenderer.DeviceInitializations;
-    private bool DdaTrialEnabled => _settings.DdaAdapterWideTrial && !_ddaTrialBlocked;
+    private bool DdaTrialEnabled => _settings.DdaAdapterWideTrial && !_ddaTrialBlocked && !_settings.ExperimentalDuplicateOutput1;
     private PixelRegion[] EligibleDdaOutputs() => RenderingPolicy.SelectDdaOutputs(_verifiedDdaOutputs,
         _ddaCompatibleOutputs, _physicalOutputs, DdaTrialEnabled, DdaProofCurrent);
     private bool DdaCovers(PixelRegion region) => RenderingPolicy.CoversDdaRegion(region, EligibleDdaOutputs(), _physicalOutputs, out _);
@@ -162,7 +162,8 @@ internal sealed class GlassController : IDisposable
     private int _uniqueSourceFrames, _repeatedSourceFrames;
     private (long Optical, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes) _previousGpuWork;
     private TimeSpan? _previousProcessCpu;
-    private (long Copies, long Bytes) _previousCaptureWork;
+    private (long Copies, long Bytes) _previousCaptureWork, _previousWgcWork;
+    private long _previousWgcArrivals, _previousWgcFrames;
     private long _ddaRefreshRevision;
     private int _motionX, _motionY;
     private double _lastMotionMs, _lastStallWarningMs = double.NegativeInfinity, _lastGeometryWarningMs = double.NegativeInfinity;
@@ -1635,6 +1636,7 @@ internal sealed class GlassController : IDisposable
                 { ResetDda(retry: true, reason: "probe completed for obsolete window/monitor/settings"); return; }
                 if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified))
                 { ResetDda(retry: true, reason: "verified output disappeared"); return; }
+                if (_verifiedDdaOutputs.Count > 0 && _ddaProofModern != modern) ClearDdaCache("duplication API changed");
                 _verifiedDdaOutputs.Add(new PixelRegion(verified.Monitor.Left, verified.Monitor.Top, verified.Monitor.Right, verified.Monitor.Bottom));
                 _ddaProofDeviceGeneration = probeDeviceGeneration; _ddaProofModern = modern;
                 _ddaCompatibleOutputs = DdaTrialEnabled ? _gpuRenderer.GetDdaCompatibleOutputs() : Array.Empty<PixelRegion>();
@@ -1819,6 +1821,8 @@ internal sealed class GlassController : IDisposable
         _uniqueSourceFrames = _repeatedSourceFrames = 0;
         _previousGpuWork = _gpuRenderer.WorkCounters;
         _previousCaptureWork = _backgroundCapture.DdaCaptureWork;
+        _previousWgcWork = _backgroundCapture.WgcCopyWork;
+        _previousWgcArrivals = _backgroundCapture.WgcArrivals; _previousWgcFrames = _backgroundCapture.WgcFrames;
     }
 
     internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false)
@@ -2186,7 +2190,10 @@ internal sealed class GlassController : IDisposable
             _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback();
         if (benchmark.Sources && (active?.IsLive != true ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
-            (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)))) benchmark.MarkFallback();
+            (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)) ||
+            (benchmark.Current.DuplicateOutput1 && !active.IsDdaModern) ||
+            (active.IsDda && active.IsDdaModern != benchmark.Current.DuplicateOutput1) ||
+            (!active.IsDda && (active.WgcEvents != benchmark.Current.WgcEvents || active.WgcModern != benchmark.Current.WgcModern)))) benchmark.MarkFallback();
         bool complete = benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
             (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated, metrics);
@@ -2233,6 +2240,7 @@ internal sealed class GlassController : IDisposable
         else _previousProcessCpu = null;
         var work = _gpuRenderer.WorkCounters;
         var captureWork = _backgroundCapture.DdaCaptureWork;
+        var wgcWork = _backgroundCapture.WgcCopyWork;
         static long Delta(long current, long previous) => Math.Max(0, current - previous);
         double gpuMs = _gpuRenderer.LastGpuPassMs;
         return new(_uniqueSourceFrames, _repeatedSourceFrames, Delta(work.Optical, _previousGpuWork.Optical),
@@ -2241,7 +2249,9 @@ internal sealed class GlassController : IDisposable
             Delta(work.SharedCopies, _previousGpuWork.SharedCopies), Delta(work.SharedBytes, _previousGpuWork.SharedBytes),
             cpu, workingSet, privateBytes, double.IsFinite(gpuMs) ? gpuMs : null,
             _presentationPulse?.LastQueueP95Ms, _presentationPulse?.LastCallbackP95Ms,
-            _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes));
+            _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes),
+            Delta(_backgroundCapture.WgcArrivals, _previousWgcArrivals), Delta(_backgroundCapture.WgcFrames, _previousWgcFrames),
+            Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes));
     }
 
     private void UpdateFpsSample()
@@ -2329,12 +2339,12 @@ internal sealed class GlassController : IDisposable
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
              $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}; consecutive: {_gpuRenderer.ConsecutivePresentationDeferrals}; lock wait ms: {_gpuRenderer.LastPresentationWaitMs:F1}; {_gpuRenderer.PresentationContention}; GPU gate skips={_gpuGateSkips}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
-            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}; rejected: {_backgroundCapture.StreamRejected}; recoveries: {_backgroundCapture.DdaRecoveries}; warm allocations/hits: {_backgroundCapture.DdaWarmAllocations}/{_backgroundCapture.DdaWarmHits}; warm frames: {_backgroundCapture.DdaWarmFrames}; retained allocations: {_backgroundCapture.DdaRetainedAllocations}; composition cache hits: {_backgroundCapture.DdaCompositionCacheHits}; native stage: {_backgroundCapture.DdaStage}; in-flight ms: {_backgroundCapture.DdaCallAgeMs:F1}",
+            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; DuplicateOutput1 requested={_settings.ExperimentalDuplicateOutput1}; proof={_ddaProofModern}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}; rejected: {_backgroundCapture.StreamRejected}; recoveries: {_backgroundCapture.DdaRecoveries}; warm allocations/hits: {_backgroundCapture.DdaWarmAllocations}/{_backgroundCapture.DdaWarmHits}; warm frames: {_backgroundCapture.DdaWarmFrames}; retained allocations: {_backgroundCapture.DdaRetainedAllocations}; composition cache hits: {_backgroundCapture.DdaCompositionCacheHits}; native stage: {_backgroundCapture.DdaStage}; in-flight ms: {_backgroundCapture.DdaCallAgeMs:F1}",
             $"Capture worker: {(_backgroundCapture.IsBusy ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             "DirectComposition production backend: unsupported — " + DirectCompositionHostPolicy.UnsupportedReason(_window?.AllowsTransparency == true, false, true, true, _pixelWidth, _pixelHeight),
-            $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; modern options requested={_settings.ExperimentalWgcModern}; {_backgroundCapture.WgcModernDiagnostics}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
+            $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; modern options requested={_settings.ExperimentalWgcModern}; {_backgroundCapture.WgcModernDiagnostics}; {_backgroundCapture.WgcCacheDiagnostics}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
             $"DDA capture copies={_backgroundCapture.DdaCaptureWork.Copies}; bytes={_backgroundCapture.DdaCaptureWork.Bytes}; direct ROI frames={_backgroundCapture.DirectRoiFrames}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",
