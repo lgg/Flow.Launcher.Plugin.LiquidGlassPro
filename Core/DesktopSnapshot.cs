@@ -87,7 +87,8 @@ internal sealed class DesktopSnapshot
             Marshal.Copy(bits, pixels, 0, pixels.Length);
             // BitBlt does not define the alpha bytes of a 32-bit desktop DIB.
             // Normalize them so identical RGB captures compare identically.
-            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            var words = MemoryMarshal.Cast<byte, uint>(pixels.AsSpan());
+            for (int i = 0; i < words.Length; i++) words[i] |= 0xFF000000u;
             detail = $"Captured {info.Device} ({width}x{height}) while hidden/cloaked; trigger: {trigger}.";
             return new DesktopSnapshot(bounds, pixels, trigger);
         }

@@ -41,7 +41,8 @@ internal sealed class DdaDesktopCapture
     internal long Timeouts => Interlocked.Read(ref _timeouts);
     internal long PointerOnly => Interlocked.Read(ref _pointerOnly);
     internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
-    private string _lastKey = "";
+    private PixelRegion _lastBounds;
+    private long _lastComposedOutputRevision = -1;
     private readonly object _poolGate = new();
     private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(3, 3_000_000);
     private long _poolGeneration;
@@ -94,13 +95,13 @@ internal sealed class DdaDesktopCapture
         int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
         if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty > 32 || moves + dirty == 0) return false;
         var local = new PixelRegion(0, 0, output.Bounds.Right - output.Bounds.Left, output.Bounds.Bottom - output.Bounds.Top);
-        var changed = new List<PixelRegion>(moves + dirty);
+        Span<PixelRegion> changed = stackalloc PixelRegion[moves + dirty];
         for (int i = 0; i < moves + dirty; i++)
         {
             var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i - moves];
             var part = new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom);
             if (!local.Contains(part)) return false;
-            changed.Add(part);
+            changed[i] = part;
         }
         // Copy final desktop pixels at move destinations and dirty rectangles.
         // This avoids overlapping self-copies and preserves pixels outside the crop.
@@ -207,8 +208,8 @@ internal sealed class DdaDesktopCapture
                 accumulated += frames;
             }
             if (!ready) return null;
-            var key = bounds.ToString() + ":" + string.Join("|", selected.Select(x => $"{x}:{_outputs[x].Revision}"));
-            if (_lastKey == key && (skipUnchanged || (previous is { IsDda: true, GpuTexture: not null } &&
+            if (_lastBounds == bounds && _lastComposedOutputRevision == _outputRevision &&
+                (skipUnchanged || (previous is { IsDda: true, GpuTexture: not null } &&
                 previous.GpuDevice == device.NativePointer && previous.GpuRevision == _revision)))
             {
                 detail = $"DXGI experimental GPU-direct unchanged; {selected.Length} output(s).";
@@ -233,7 +234,7 @@ internal sealed class DdaDesktopCapture
                     _context!.CopySubresourceRegion(texture, 0, (uint)(part.Left - bounds.Left), (uint)(part.Top - bounds.Top), 0,
                         _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
                 }
-                _revision++; _lastKey = key;
+                _revision++; _lastBounds = bounds; _lastComposedOutputRevision = _outputRevision;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                     gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true);
@@ -252,7 +253,7 @@ internal sealed class DdaDesktopCapture
         }
     }
 
-    internal void InvalidateComposition() => _lastKey = "";
+    internal void InvalidateComposition() => _lastComposedOutputRevision = -1;
     internal bool LastCaptureUnchanged { get; private set; }
 
     private ID3D11Texture2D Rent(int width, int height)
@@ -285,7 +286,7 @@ internal sealed class DdaDesktopCapture
             _pool.Dispose();
         }
         foreach (var output in _outputs.Values) output.Dispose();
-        _outputs.Clear(); _lastKey = "";
+        _outputs.Clear(); InvalidateComposition();
         _context?.Dispose(); _context = null;
         _device?.Dispose(); _device = null;
     }

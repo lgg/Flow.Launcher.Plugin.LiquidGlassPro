@@ -45,7 +45,8 @@ internal enum DdaProbeOutcome { Passed, Interrupted, Inconclusive, Rejected }
 // physical bounds and bound retries of genuine inconclusive probe results.
 internal sealed class DdaProbeRetry
 {
-    internal const double SettleMs = 400;
+    internal const double SettleMs = 250;
+    internal const int DdaProbePhaseDelayMs = 140;
     internal const int MaximumFailures = 3;
     private double _stableAt = double.PositiveInfinity, _retryAt;
     internal int Failures { get; private set; }
@@ -115,6 +116,7 @@ internal static class RenderingPolicy
         IReadOnlyList<PixelRegion> physical, out bool hasGap)
     {
         hasGap = false;
+        if (required.IsEmpty) return false;
         var allVerified = verified.Distinct().ToArray();
         var outputs = allVerified.Where(x => x.Intersects(required)).ToArray();
         if (CoversRegion(required, outputs)) return true;
@@ -149,13 +151,29 @@ internal static class RenderingPolicy
         IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
     {
         const int guard = 64, padding = 256, tile = 64;
-        var inner = ClipCapture(required.Left, required.Top, required.Right - required.Left, required.Bottom - required.Top, guard, display);
+        // A bounded crop may extend into a verified adjacent output before the
+        // window crosses it. Prefer that envelope only if every pixel is safe.
+        var envelope = verified.Aggregate(display, Union);
+        PixelRegion Crop(int pad, PixelRegion limit) => ClipCapture(required.Left, required.Top,
+            required.Right - required.Left, required.Bottom - required.Top, pad, limit);
+        bool FitsBudget(PixelRegion region)
+        {
+            var selected = verified.Distinct().Where(output => output.Intersects(region)).ToArray();
+            return selected.Length <= 4 && selected.Sum(output => (long)(output.Right - output.Left) * (output.Bottom - output.Top)) <= 16_000_000 &&
+                IsFrameSizeValid(region.Right - region.Left, region.Bottom - region.Top);
+        }
+        var expandedGuard = Crop(guard, envelope);
+        var inner = FitsBudget(expandedGuard) && CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, display);
         if (previous.Contains(inner) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
-        var padded = ClipCapture(required.Left, required.Top, required.Right - required.Left, required.Bottom - required.Top, padding, display);
+        var expanded = Crop(padding, envelope);
+        bool crossOutput = FitsBudget(expanded) &&
+            CoversDdaRegion(expanded, verified, physical, out _);
+        var limit = crossOutput ? envelope : display;
+        var padded = crossOutput ? expanded : Crop(padding, display);
         int Down(int x) => (int)Math.Floor(x / (double)tile) * tile;
         int Up(int x) => (int)Math.Ceiling(x / (double)tile) * tile;
-        var aligned = Intersect(display, new PixelRegion(Down(padded.Left), Down(padded.Top), Up(padded.Right), Up(padded.Bottom)));
-        if (aligned.Contains(required) && IsFrameSizeValid(aligned.Right - aligned.Left, aligned.Bottom - aligned.Top) &&
+        var aligned = Intersect(limit, new PixelRegion(Down(padded.Left), Down(padded.Top), Up(padded.Right), Up(padded.Bottom)));
+        if (aligned.Contains(required) && FitsBudget(aligned) &&
             CoversDdaRegion(aligned, verified, physical, out _)) return aligned;
         if (CoversDdaRegion(padded, verified, physical, out _)) return padded;
         return required;
