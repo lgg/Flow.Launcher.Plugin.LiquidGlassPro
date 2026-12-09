@@ -138,6 +138,7 @@ internal sealed class GlassController : IDisposable
     private bool _usingGpuPath = true;
     private bool _allowDirectCapture = true;
     private IntPtr _lastMonitor;
+    private PixelRegion _sampledMonitorBounds;
     private HwndSource? _windowSource;
     private double _lastCpuRenderMs = double.NegativeInfinity;
 
@@ -453,7 +454,7 @@ internal sealed class GlassController : IDisposable
         _windowSource = null;
         _gpuRenderer.Reset();
         _allowDirectCapture = true;
-        _lastMonitor = IntPtr.Zero;
+        _lastMonitor = IntPtr.Zero; _sampledMonitorBounds = default;
         _geometryValid = false; _geometryInvalidated = true;
 
         if (_window != null)
@@ -586,7 +587,7 @@ internal sealed class GlassController : IDisposable
             _allowDirectCapture = true;
             ReplaceSnapshot(null); _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
-            _lastMonitor = IntPtr.Zero;
+            _lastMonitor = IntPtr.Zero; _sampledMonitorBounds = default;
             _geometryValid = false; _geometryInvalidated = true;
             _ddaTrialBlocked = false;
             ClearDdaCache("display topology/device changed");
@@ -806,7 +807,13 @@ internal sealed class GlassController : IDisposable
             if (!_snapshotOpenPending) RequestSnapshotRefresh("physical window bounds changed", RenderingPolicy.SnapshotMoveDebounceMs);
         }
 
-        var monitor = Win32Interop.MonitorAt(screenX + pxW / 2, screenY + pxH / 2);
+        int centerX = screenX + pxW / 2, centerY = screenY + pxH / 2;
+        var center = new PixelRegion(centerX, centerY, centerX + 1, centerY + 1);
+        var monitor = _lastMonitor != IntPtr.Zero && _sampledMonitorBounds.Contains(center)
+            ? _lastMonitor : Win32Interop.MonitorAt(centerX, centerY);
+        if (monitor != _lastMonitor || _sampledMonitorBounds.IsEmpty)
+            _sampledMonitorBounds = Win32Interop.TryGetMonitorInfo(monitor, out var sampled)
+                ? new PixelRegion(sampled.Monitor.Left, sampled.Monitor.Top, sampled.Monitor.Right, sampled.Monitor.Bottom) : default;
         var windowRegion = new PixelRegion(screenX, screenY, screenX + pxW, screenY + pxH);
         bool keepDda = _ddaVerified && DdaCovers(windowRegion) && !highContrast;
         if (monitor != _lastMonitor)
@@ -836,9 +843,7 @@ internal sealed class GlassController : IDisposable
         }
 
         bool wasInside = _insideVerifiedMonitor;
-        _insideVerifiedMonitor = Win32Interop.TryGetMonitorInfo(monitor, out var info) &&
-            screenX >= info.Monitor.Left && screenY >= info.Monitor.Top &&
-            screenX + pxW <= info.Monitor.Right && screenY + pxH <= info.Monitor.Bottom;
+        _insideVerifiedMonitor = !_sampledMonitorBounds.IsEmpty && _sampledMonitorBounds.Contains(windowRegion);
         if (wasInside != _insideVerifiedMonitor) Trace("MONITOR", $"Single-output containment={_insideVerifiedMonitor}; window={windowRegion}");
         if (((!_insideVerifiedMonitor && !keepDda) || SystemParameters.HighContrast || CanCapture) && (_ddaVerified || _ddaProbe != null))
             ResetDda(retry: true, reason: $"containment={_insideVerifiedMonitor}; highContrast={SystemParameters.HighContrast}; otherCapture={CanCapture}");
@@ -1146,8 +1151,12 @@ internal sealed class GlassController : IDisposable
             (!_ddaVerified && PreferDda(_frameClock.Elapsed.TotalMilliseconds)))
         { RequestSnapshotRefresh("await native show / preferred DXGI", 16); return; }
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
-        if (!Win32Interop.TryGetMonitorInfo(monitor, out var info)) return;
-        var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        var display = monitor == _lastMonitor ? _sampledMonitorBounds : default;
+        if (display.IsEmpty)
+        {
+            if (!Win32Interop.TryGetMonitorInfo(monitor, out var info)) return;
+            display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
+        }
         if (!_ddaVerified && !display.Contains(windowRegion))
         {
             int x = Win32Interop.GetSystemMetrics(76), y = Win32Interop.GetSystemMetrics(77);
@@ -1668,7 +1677,7 @@ internal sealed class GlassController : IDisposable
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
              $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}; consecutive: {_gpuRenderer.ConsecutivePresentationDeferrals}; lock wait ms: {_gpuRenderer.LastPresentationWaitMs:F1}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
-            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}; rejected: {_backgroundCapture.StreamRejected}; recoveries: {_backgroundCapture.DdaRecoveries}; warm allocations/hits: {_backgroundCapture.DdaWarmAllocations}/{_backgroundCapture.DdaWarmHits}; native stage: {_backgroundCapture.DdaStage}; in-flight ms: {_backgroundCapture.DdaCallAgeMs:F1}",
+            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}; rejected: {_backgroundCapture.StreamRejected}; recoveries: {_backgroundCapture.DdaRecoveries}; warm allocations/hits: {_backgroundCapture.DdaWarmAllocations}/{_backgroundCapture.DdaWarmHits}; warm frames: {_backgroundCapture.DdaWarmFrames}; retained allocations: {_backgroundCapture.DdaRetainedAllocations}; composition cache hits: {_backgroundCapture.DdaCompositionCacheHits}; native stage: {_backgroundCapture.DdaStage}; in-flight ms: {_backgroundCapture.DdaCallAgeMs:F1}",
             $"Capture worker: {(_backgroundCapture.IsBusy ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",

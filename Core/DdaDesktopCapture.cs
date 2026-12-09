@@ -33,7 +33,11 @@ internal sealed class DdaDesktopCapture
 
     private readonly Dictionary<PixelRegion, OutputState> _outputs = new();
     private readonly Dictionary<PixelRegion, ID3D11Texture2D> _prepared = new();
-    private readonly HashSet<PixelRegion> _prepareAttempted = new();
+    private readonly Dictionary<PixelRegion, int> _warmFrameAttempts = new();
+    private long _warmFrames, _retainedAllocations, _compositionCacheHits;
+    internal long WarmFrames => Interlocked.Read(ref _warmFrames);
+    internal long RetainedAllocations => Interlocked.Read(ref _retainedAllocations);
+    internal long CompositionCacheHits => Interlocked.Read(ref _compositionCacheHits);
     private PixelRegion[] _preparedTopology = Array.Empty<PixelRegion>();
     private IntPtr _preparedDevice;
     private long _warmAllocations, _warmHits;
@@ -52,7 +56,7 @@ internal sealed class DdaDesktopCapture
         if (previous != "idle" && elapsed >= 50)
             _journal.Write("DDA-NATIVE-SLOW", $"{previous}={elapsed:F1}ms");
     }
-    internal void DiscardPrepared() => ClearPrepared();
+    internal void DiscardPrepared() { ClearPrepared(); ClearPool(); }
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private long _revision, _outputRevision;
@@ -65,7 +69,7 @@ internal sealed class DdaDesktopCapture
     private PixelRegion _lastBounds;
     private long _lastComposedOutputRevision = -1;
     private readonly object _poolGate = new();
-    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(3, 3_000_000);
+    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 8_000_000);
     private long _poolGeneration;
 
     internal static PixelRegion[] GetCompatibleOutputs(ID3D11Device device)
@@ -117,56 +121,57 @@ internal sealed class DdaDesktopCapture
     private void ClearPrepared()
     {
         foreach (var texture in _prepared.Values) texture.Dispose();
-        _prepared.Clear(); _prepareAttempted.Clear(); _preparedTopology = Array.Empty<PixelRegion>(); _preparedDevice = IntPtr.Zero;
+        _prepared.Clear(); _warmFrameAttempts.Clear(); _preparedTopology = Array.Empty<PixelRegion>(); _preparedDevice = IntPtr.Zero;
     }
 
     private void EnsurePreparedTopology(ID3D11Device device, PixelRegion[] physical)
     {
         if (_preparedDevice == device.NativePointer && _preparedTopology.SequenceEqual(physical)) return;
-        ClearPrepared(); _preparedDevice = device.NativePointer; _preparedTopology = physical.ToArray();
+        ClearPrepared(); ClearPool(); _preparedDevice = device.NativePointer; _preparedTopology = physical.ToArray();
     }
 
-    internal void PrepareNextOutput(ID3D11Device device, PixelRegion[] physical, PixelRegion[] verified)
+    internal void PrepareNextOutput(ID3D11Device device, PixelRegion[] physical, PixelRegion[] eligible, PixelRegion required)
     {
-        // Only allocation and capability discovery outside the eligible scope.
-        // Eligible outputs may open duplication without reading pixels here.
-        // No HWND, no marker and no independent exclusion grant.
+        // The stream is active and the real HWND exclusion proof is current.
+        // Never acquire pixels from ineligible outputs or while the stream is hidden.
         EnsurePreparedTopology(device, physical);
         foreach (var region in physical)
         {
-            if (_outputs.ContainsKey(region) || !_prepareAttempted.Add(region)) continue;
+            if (!RenderingPolicy.CanWarmDdaFrame(region, required, eligible,
+                _warmFrameAttempts.GetValueOrDefault(region))) continue;
+            if (_outputs.TryGetValue(region, out var output) && output.Texture != null) continue;
             if (!RenderingPolicy.CanPrepareOutput(region, _outputs.Keys.Concat(_prepared.Keys))) continue;
+            _warmFrameAttempts[region] = _warmFrameAttempts.GetValueOrDefault(region) + 1;
             try
             {
-                StageIs("warmup adapter enumeration");
-                using var dxgi = device.QueryInterface<IDXGIDevice>();
-                using var adapter = dxgi.GetAdapter();
-                bool supported = false;
-                for (uint i = 0; adapter.EnumOutputs(i, out var output).Success; i++)
+                if (output == null)
                 {
-                    using (output)
+                    if (!_prepared.ContainsKey(region))
                     {
-                        var desc = output.Description; var rect = desc.DesktopCoordinates;
-                        if ((int)desc.Rotation <= 1 && region == new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom)) { supported = true; break; }
+                        StageIs("warmup texture allocation");
+                        _prepared.Add(region, device.CreateTexture2D(TextureDescription(region.Right - region.Left, region.Bottom - region.Top)));
+                        Interlocked.Increment(ref _warmAllocations);
                     }
-                }
-                if (!supported) { _journal.Write("DDA-WARMUP", $"Unsupported output {region}"); return; }
-                if (!_prepared.ContainsKey(region))
-                {
-                    StageIs("warmup texture allocation");
-                    _prepared.Add(region, device.CreateTexture2D(TextureDescription(region.Right - region.Left, region.Bottom - region.Top)));
-                    Interlocked.Increment(ref _warmAllocations);
-                }
-                if (verified.Contains(region))
-                {
                     StageIs("warmup eligible duplication");
                     var duplicate = OpenOutput(device, region, out var actual);
                     if (actual != region) { duplicate.Dispose(); throw new InvalidOperationException("Warmup geometry changed."); }
-                    _outputs.Add(region, new OutputState(region, duplicate) { LastUsedMs = Environment.TickCount64 });
+                    output = new OutputState(region, duplicate) { LastUsedMs = Environment.TickCount64 };
+                    _outputs.Add(region, output);
                 }
-                _journal.Write("DDA-WARMUP", $"Prepared output={region}; eligible={verified.Contains(region)}; no pixels acquired");
+                // AcquireNextFrame(0) is nonblocking by contract. A timeout is
+                // retried on a later pass; no frame is published by warmup.
+                if (UpdateOutput(output, region, out _) && output.Texture != null)
+                {
+                    Interlocked.Increment(ref _warmFrames);
+                    _journal.Write("DDA-WARMUP", $"First frame ready; output={region}; eligible=True");
+                }
             }
-            catch (Exception ex) { _journal.Write("DDA-WARMUP", $"Skipped {region}: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                if (_outputs.Remove(region, out var failed)) failed.Dispose();
+                _warmFrameAttempts[region] = 3;
+                _journal.Write("DDA-WARMUP", $"Skipped {region}: {ex.Message}");
+            }
             finally { StageIs("idle"); }
             return;
         }
@@ -296,14 +301,14 @@ internal sealed class DdaDesktopCapture
                 long pixels = (long)(old.Right - old.Left) * (old.Bottom - old.Top);
                 if (verifiedOutputs.Contains(old) && retained < 4 && activePixels + pixels <= 16_000_000)
                 { retained++; activePixels += pixels; continue; }
-                _outputs[old].Dispose(); _outputs.Remove(old);
+                _outputs[old].Dispose(); _outputs.Remove(old); _warmFrameAttempts.Remove(old);
                 _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }
             var reserved = selected.Concat(_outputs.Keys).Distinct().ToList();
             foreach (var warm in _prepared.Keys.ToArray())
             {
                 if (RenderingPolicy.CanPrepareOutput(warm, reserved)) { reserved.Add(warm); continue; }
-                _prepared[warm].Dispose(); _prepared.Remove(warm); _prepareAttempted.Remove(warm);
+                _prepared[warm].Dispose(); _prepared.Remove(warm); _warmFrameAttempts.Remove(warm);
             }
             bool ready = true;
             uint accumulated = 0;
@@ -322,7 +327,8 @@ internal sealed class DdaDesktopCapture
                 accumulated += frames;
             }
             if (!ready) return null;
-            if (_lastBounds == bounds && _lastComposedOutputRevision == _outputRevision &&
+            long selectedRevision = selected.Max(x => _outputs[x].Revision);
+            if (_lastBounds == bounds && _lastComposedOutputRevision == selectedRevision &&
                 (skipUnchanged || (previous is { IsDda: true, GpuTexture: not null } &&
                 previous.GpuDevice == device.NativePointer && previous.GpuRevision == _revision)))
             {
@@ -349,7 +355,7 @@ internal sealed class DdaDesktopCapture
                     _context!.CopySubresourceRegion(texture, 0, (uint)(part.Left - bounds.Left), (uint)(part.Top - bounds.Top), 0,
                         _outputs[region].Texture!, 0, new Box(x, y, 0, x + part.Right - part.Left, y + part.Bottom - part.Top, 1));
                 }
-                _revision++; _lastBounds = bounds; _lastComposedOutputRevision = _outputRevision;
+                _revision++; _lastBounds = bounds; _lastComposedOutputRevision = selectedRevision;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                     gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true);
@@ -376,7 +382,7 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            if (_pool.Take(width, height) is { } cached) return cached;
+            if (_pool.Take(width, height) is { } cached) { Interlocked.Increment(ref _compositionCacheHits); return cached; }
         }
         var desc = TextureDescription(width, height);
         desc.BindFlags |= BindFlags.RenderTarget;
@@ -392,18 +398,39 @@ internal sealed class DdaDesktopCapture
         texture.Dispose();
     }
 
-    internal void Close(bool preservePrepared = false)
+    private void ClearPool()
     {
-        StageIs("close duplication");
-        if (!preservePrepared) ClearPrepared();
-        _prepareAttempted.Clear();
-        if (_device == null && _outputs.Count == 0) { StageIs("idle"); return; }
-        _journal.Write("DDA-CAPTURE", $"Close duplication; outputs={_outputs.Count}; revision={_revision}");
         lock (_poolGate)
         {
             _poolGeneration++;
             _pool.Dispose();
         }
+    }
+
+    internal void Close(bool preservePrepared = false)
+    {
+        StageIs("close duplication");
+        // Preserve allocations, not captured-frame validity. The next session
+        // has no OutputState.Texture until a fresh frame has been copied.
+        if (RenderingPolicy.CanRetainDdaAllocations(preservePrepared, _device?.NativePointer ?? IntPtr.Zero, _preparedDevice))
+        {
+            foreach (var output in _outputs.Values)
+            {
+                if (output.Texture == null || _prepared.ContainsKey(output.Bounds) ||
+                    !RenderingPolicy.CanPrepareOutput(output.Bounds, _prepared.Keys)) continue;
+                _prepared.Add(output.Bounds, output.Texture);
+                output.Texture = null;
+                Interlocked.Increment(ref _retainedAllocations);
+            }
+        }
+        else if (!preservePrepared || _device != null)
+        {
+            ClearPrepared();
+            ClearPool();
+        }
+        _warmFrameAttempts.Clear();
+        if (_device == null && _outputs.Count == 0) { StageIs("idle"); return; }
+        _journal.Write("DDA-CAPTURE", $"Close duplication; outputs={_outputs.Count}; retained allocations={_prepared.Count}; revision={_revision}");
         foreach (var output in _outputs.Values) output.Dispose();
         _outputs.Clear(); InvalidateComposition();
         _context?.Dispose(); _context = null;

@@ -322,6 +322,33 @@ internal static class RenderingPolicy
         new(Math.Max(desktop.Left, x - padding), Math.Max(desktop.Top, y - padding),
             Math.Min(desktop.Right, x + width + padding), Math.Min(desktop.Bottom, y + height + padding));
 
+    // Shift padding into the available snapshot instead of changing texture
+    // dimensions at every edge. The window itself must remain fully covered.
+    internal static PixelRegion FitSnapshotCrop(PixelRegion window, int padding, PixelRegion snapshot)
+    {
+        if (window.IsEmpty || !snapshot.Contains(window)) return default;
+        int w = Math.Min(snapshot.Right - snapshot.Left, window.Right - window.Left + 2 * padding);
+        int h = Math.Min(snapshot.Bottom - snapshot.Top, window.Bottom - window.Top + 2 * padding);
+        int x = Math.Clamp(window.Left - padding, snapshot.Left, snapshot.Right - w);
+        int y = Math.Clamp(window.Top - padding, snapshot.Top, snapshot.Bottom - h);
+        return new PixelRegion(x, y, x + w, y + h);
+    }
+
+    internal static double AdaptiveDdaInterval(int fps, double sinceProducedMs, double stableMs, bool awaitingFrame) =>
+        !awaitingFrame && stableMs >= 250 && sinceProducedMs >= 500
+            ? Math.Max(1000.0 / 30, BackgroundCaptureInterval(fps, 0))
+            : BackgroundCaptureInterval(fps, 0);
+
+    internal static bool CanRetainDdaAllocations(bool requested, IntPtr currentDevice, IntPtr allocationDevice) =>
+        requested && currentDevice != IntPtr.Zero && currentDevice == allocationDevice;
+
+    internal static bool CanWarmDdaFrame(PixelRegion output, PixelRegion required, IReadOnlyList<PixelRegion> eligible, int attempts) =>
+        attempts < 3 && !output.Intersects(required) && eligible.Contains(output);
+
+    internal static bool CanReusePrivateOptical(bool pending, bool resize, bool blurChanged, bool force, bool lumaChanged,
+        bool geometryChanged, float previousSweep, float sweep) =>
+        pending && !resize && !blurChanged && !force && !lumaChanged && !geometryChanged && previousSweep == sweep;
+
     internal static int EffectiveFps(int requested, bool gpu, bool pendingReadback)
     {
         int fps = Math.Clamp(requested, 0, 120);
