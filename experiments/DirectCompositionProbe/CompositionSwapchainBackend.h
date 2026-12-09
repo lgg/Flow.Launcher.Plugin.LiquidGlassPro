@@ -60,8 +60,9 @@ struct CompositionSwapchainBackend {
         DWORD result=WaitForMultipleObjects(SlotCount+1,events,FALSE,0);
         if(result==WAIT_OBJECT_0)return DXGI_ERROR_DEVICE_REMOVED;
         if(result==WAIT_TIMEOUT)return DXGI_ERROR_WAS_STILL_DRAWING;
-        if(result<WAIT_OBJECT_0+1||result>=WAIT_OBJECT_0+SlotCount+1)return HRESULT_FROM_WIN32(GetLastError());
-        slot=static_cast<int>(result-WAIT_OBJECT_0-1);
+        if(result<WAIT_OBJECT_0+1||result>=WAIT_OBJECT_0+SlotCount+1)return E_FAIL;
+        slot=probe::availableSlot(1u<<(result-WAIT_OBJECT_0-1),false);
+        if(slot<0)return E_FAIL;
         return S_OK;
     }
     HRESULT present(int index,UINT64& presentId){
@@ -109,7 +110,7 @@ struct CompositionSwapchainBackend {
     ~CompositionSwapchainBackend(){
         // Manager and buffers retain their references until DWM retires them.
         // Never reuse a busy texture or wait indefinitely during teardown.
-        if(manager&&firstMeasured&&lastMeasured)manager->CancelPresentsFrom(lastMeasured+1);
+        if(manager)manager->CancelPresentsFrom(1);
         visualContent.Reset();surface.Reset();
         for(auto& slot:slots)slot.buffer.Reset();
         manager.Reset();
