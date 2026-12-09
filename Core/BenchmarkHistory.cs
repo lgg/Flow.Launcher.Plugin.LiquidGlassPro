@@ -7,13 +7,13 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 5;
+    private const int Schema = 6;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
-        string Results, PerformanceBenchmark.Checkpoint State, PluginSettings? OriginalSettings = null);
+        string Results, PerformanceBenchmark.Checkpoint State, PluginSettings? OriginalSettings = null, string Adapter = "");
     internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
-        bool Sources, bool Optics, string Description);
+        bool Sources, bool Optics, string Description, string Adapter = "", int Width = 0, int Height = 0, double Dpi = 0);
     internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false)
     {
         var normalized = settings.Copy();
@@ -35,13 +35,13 @@ internal static class BenchmarkHistory
         var s = ReadJson<Session>(root, "benchmark-session.json");
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.Results == null ||
             s.Results.Length > 128 * 1024 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 ||
-            s.SavedAt == default || PerformanceBenchmark.Restore(s.State, 0) == null ||
+            s.SavedAt == default || s.Adapter == null || s.Adapter.Length > 256 || PerformanceBenchmark.Restore(s.State, 0) == null ||
             (s.OriginalSettings != null && s.Context != ContextKey(s.OriginalSettings, s.State.Sources, s.State.Optics))) return null;
         return s;
     }
     internal static Session CreateSession(string context, bool full, PixelRegion window, PixelRegion stageWindow,
-        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark, PluginSettings? originalSettings = null) =>
-        new(Schema, DateTimeOffset.UtcNow, context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint(), originalSettings?.Copy());
+        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark, PluginSettings? originalSettings = null, string adapter = "") =>
+        new(Schema, DateTimeOffset.UtcNow, context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint(), originalSettings?.Copy(), adapter);
     internal static bool SaveSession(string root, Session session) => WriteJson(root, "benchmark-session.json", session);
     internal static bool SaveSession(string root, string context, bool full, PixelRegion window, PixelRegion stageWindow,
         PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>
@@ -57,14 +57,14 @@ internal static class BenchmarkHistory
         var s = ReadJson<Recommendation>(root, "benchmark-recommendation.json");
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.SavedAt == default ||
             string.IsNullOrWhiteSpace(s.Description) || s.Description.Length > 8192 ||
-            (s.Sources && s.Optics) || !PerformanceBenchmark.ProfileModes(s.Sources, s.Optics).Any(x => x.Name == s.Mode)) return null;
+            s.Adapter == null || s.Adapter.Length > 256 || s.Width < 0 || s.Height < 0 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 || (s.Sources && s.Optics) || !PerformanceBenchmark.ProfileModes(s.Sources, s.Optics).Any(x => x.Name == s.Mode)) return null;
         return s;
     }
     internal static PerformanceBenchmark.Choice ChoiceOf(Recommendation recommendation) =>
         new(PerformanceBenchmark.ProfileModes(recommendation.Sources, recommendation.Optics)
             .Single(x => x.Name == recommendation.Mode), recommendation.Sources, recommendation.Description);
-    internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice) =>
-        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Optics, choice.Description);
+    internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice, string adapter = "", int width = 0, int height = 0, double dpi = 0) =>
+        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Optics, choice.Description, adapter, width, height, dpi);
     internal static bool SaveRecommendation(string root, Recommendation recommendation) =>
         WriteJson(root, "benchmark-recommendation.json", recommendation);
     private static T? ReadJson<T>(string root, string name) where T : class

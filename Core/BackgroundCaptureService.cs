@@ -12,7 +12,7 @@ internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool U
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
     PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false, bool DirectRoi = false);
-internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
+internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result, DdaStreamRequest? Request = null);
 
 internal sealed class BackgroundCaptureService : IDisposable
 {
@@ -64,13 +64,19 @@ internal sealed class BackgroundCaptureService : IDisposable
         }
     }
 
+    private static bool SameCapturePolicy(DdaStreamRequest a, DdaStreamRequest b) =>
+        a.RefreshRevision == b.RefreshRevision && a.FrameWait == b.FrameWait && a.Compact == b.Compact &&
+        a.SinglePoll == b.SinglePoll && a.PresentationAligned == b.PresentationAligned && a.DirectRoi == b.DirectRoi && a.Fps == b.Fps &&
+        a.Verified.AsSpan().SequenceEqual(b.Verified) && a.Physical.AsSpan().SequenceEqual(b.Physical);
+
     internal DdaStreamPacket? TakeDdaPacket()
     {
         lock (_streamGate)
         {
             var packet = _streamMailbox.Take();
             if (packet?.Result.Snapshot is { } snapshot && _streamRequest is { } latest &&
-                !RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required))
+                (!RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required) ||
+                 (packet.Request is { } origin && !SameCapturePolicy(origin, latest))))
             {
                 ReleasePacket(packet); Interlocked.Increment(ref _streamRejected); Interlocked.Increment(ref _recomposeRevision);
                 return null;
@@ -84,6 +90,7 @@ internal sealed class BackgroundCaptureService : IDisposable
         lock (_streamGate)
         {
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest is not { } latest || latest.Generation != packet.Generation ||
+                (packet.Request is { } origin && !SameCapturePolicy(origin, latest)) ||
                 (packet.Result.Snapshot is { } snapshot && !RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required)))
             {
                 packet.Result.Snapshot?.ReleaseGpu(); Interlocked.Increment(ref _streamRejected); return false;
@@ -253,7 +260,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         if (idlePolling) { next = Math.Min(next, lastProducedMs + RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0)); idlePolling = false; }
                         Interlocked.Increment(ref _streamProduced);
                         hadFrame = true;
-                        if (!PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed))))
+                        if (!PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed), current)))
                             _dda.InvalidateComposition();
                     }
                     else if (_dda.LastCaptureUnchanged)
