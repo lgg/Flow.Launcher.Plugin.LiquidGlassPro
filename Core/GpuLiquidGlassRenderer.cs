@@ -571,7 +571,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             capW != _lastCapW || capH != _lastCapH;
         float blurPx = (float)Math.Clamp(settings.BlurRadius * dpiScale, 0.0, 36.0);
         EnsureCaptureTargets(capW, capH, blurPx);
-        var directView = DirectView(snapshot, settings.DdaLowLatency);
+        var directView = DirectView(snapshot, settings.DdaDirect);
         bool direct = directView != null;
         Vector4 inputUv = IdentityUv;
         if (direct)

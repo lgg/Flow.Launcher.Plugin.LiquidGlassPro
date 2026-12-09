@@ -351,12 +351,12 @@ internal static class RenderingPolicy
     }
 
     internal static int DdaFrameWaitMs(bool enabled, int fps, double stableMs, bool idle) =>
-        enabled && fps >= 55 && stableMs >= 100 && !idle ? 12 : 0;
+        enabled && fps >= 55 && stableMs >= 100 && !idle ? 2 : 0;
 
     internal static int AdaptivePrimaryWait(int limitMs, double lastFrameAgeMs, double sourceIntervalMs, bool sharedWindow)
     {
         if (limitMs <= 0) return 0;
-        int cap = sharedWindow ? Math.Min(3, limitMs) : Math.Min(12, limitMs);
+        int cap = sharedWindow ? Math.Min(1, limitMs) : Math.Min(2, limitMs);
         if (!double.IsFinite(lastFrameAgeMs) || sourceIntervalMs <= 0 || lastFrameAgeMs < 0) return Math.Min(6, cap);
         double remaining = sourceIntervalMs - lastFrameAgeMs;
         return Math.Clamp((int)Math.Ceiling(remaining > 0 ? remaining + 1 : cap), 1, cap);
@@ -381,8 +381,16 @@ internal static class RenderingPolicy
         return previous <= 0 ? now + period : previous + period * Math.Max(1, (now - previous) / period + 1);
     }
 
-    internal static bool ShouldHybridPresent(double elapsedMs, int fps) =>
-        elapsedMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 0.9;
+    // Composition owns cadence when callbacks are healthy. The timer only
+    // takes over after a missed callback; returning composition may not
+    // immediately double-submit a frame after that takeover.
+    internal static bool CompositionWatchdogDue(double sinceCompositionMs, double sinceTickMs, int fps) =>
+        sinceCompositionMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 1.5 &&
+        sinceTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .9;
+
+    internal static bool CompositionTickDue(double sinceTickMs, double sinceCompositionTickMs, int fps) =>
+        sinceTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .75 &&
+        sinceCompositionTickMs >= 1000.0 / Math.Clamp(fps, 1, 60) * .9;
 
     internal static double NextFrameDrivenDeadline(double started, double finished, int fps) =>
         Math.Max(finished, started + 1000.0 / (2 * Math.Clamp(fps, 1, 60)));

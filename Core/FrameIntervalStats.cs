@@ -30,7 +30,9 @@ internal sealed class FrameIntervalStats
     }
     internal string Describe()
     {
-        var s = Take();
-        return $"n={s.Count}; p50/p95/p99={s.P50:F2}/{s.P95:F2}/{s.P99:F2}ms; >33ms={s.Over33}; >50ms={s.Over50}";
+        return Format(Take());
     }
+
+    internal static string Format((int Count, double P50, double P95, double P99, int Over33, int Over50) s) =>
+        $"n={s.Count}; p50/p95/p99={s.P50:F2}/{s.P95:F2}/{s.P99:F2}ms; >33ms={s.Over33}; >50ms={s.Over50}";
 }

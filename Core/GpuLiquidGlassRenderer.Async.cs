@@ -15,6 +15,7 @@ internal sealed partial class GpuLiquidGlassRenderer
     private readonly record struct AsyncFrameKey(PixelRegion Window, long SettingsRevision);
     private AsyncOpticalStage? _asyncOptical, _retiringAsync;
     private bool _asyncFailed;
+    internal bool AsyncTrialFailed => _asyncFailed || _asyncOptical?.Failed == true;
     internal string AsyncDiagnostics => _asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive");
 
     private void StopAsyncOptical()
@@ -102,7 +103,9 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly List<Slot> _free = new(3);
         private readonly ResourceViewCache<ID3D11ShaderResourceView> _inputViews = new(4, 4_000_000);
         private readonly LatestFrameMailbox<Completed> _ready = new();
-        private int _slots, _busy, _closed, _cleanupComplete;
+        private int _slots, _busy, _closed, _cleanupComplete, _pendingGpu;
+        private Pending? _pending;
+        private sealed record Pending(Completed Frame, RetainedResource<ID3D11Texture2D>.Lease Source, long SubmittedAt);
         private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks;
         private string _failure = "";
         private ID3D11DeviceContext? _record, _immediate;
@@ -132,7 +135,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         internal string Failure => Volatile.Read(ref _failure);
         internal double BusyAgeMs => Volatile.Read(ref _busy) == 0 ? 0 :
             Math.Max(0, Environment.TickCount64 - Interlocked.Read(ref _started));
-        internal string Describe() => $"submitted={Interlocked.Read(ref _submitted)}; completed={Interlocked.Read(ref _completed)}; superseded={Interlocked.Read(ref _superseded)}; GPU timeouts={Interlocked.Read(ref _timeouts)}; last submit-to-ready={Interlocked.Read(ref _completionTicks) / 1000.0:F2}ms; busy={BusyAgeMs:F1}ms";
+        internal string Describe() => $"submitted={Interlocked.Read(ref _submitted)}; completed={Interlocked.Read(ref _completed)}; superseded={Interlocked.Read(ref _superseded)}; GPU timeouts={Interlocked.Read(ref _timeouts)}; pending={Volatile.Read(ref _pendingGpu)}; last submit-to-ready={Interlocked.Read(ref _completionTicks) / 1000.0:F2}ms; busy={BusyAgeMs:F1}ms";
 
         internal sealed class Slot : IDisposable
         {
@@ -222,23 +225,28 @@ internal sealed partial class GpuLiquidGlassRenderer
         internal void Submit(AsyncFrameKey key, DesktopSnapshot snapshot, PixelRegion crop, float blurPx,
             Vector4 inputUv, LiquidGlassParamsCB glass)
         {
-            if (_closed != 0 || Failed || (_hasLast && ReferenceEquals(snapshot, _lastRequested) && crop == _lastCrop &&
-                key == _lastKey && blurPx == _lastRadius && glass.Equals(_lastGlass))) return;
-            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+            if (_closed != 0 || Failed || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
             Interlocked.Exchange(ref _started, Environment.TickCount64);
-            var source = snapshot.AcquireGpuLease();
-            if (source == null) { Volatile.Write(ref _busy, 0); return; }
-            _lastRequested = snapshot; _lastCrop = crop; _lastKey = key; _lastRadius = blurPx; _lastGlass = glass; _hasLast = true;
+            bool pending = Volatile.Read(ref _pendingGpu) != 0;
+            bool newFrame = !_hasLast || !ReferenceEquals(snapshot, _lastRequested) || crop != _lastCrop ||
+                key != _lastKey || blurPx != _lastRadius || !glass.Equals(_lastGlass);
+            var source = newFrame ? snapshot.AcquireGpuLease() : null;
+            if (!pending && source == null) { Volatile.Write(ref _busy, 0); return; }
             long created = Stopwatch.GetTimestamp();
-            Interlocked.Increment(ref _submitted);
             _ = _worker.Submit(() =>
             {
                 Slot? slot = null;
                 try
                 {
-                    using (source)
+                    bool transferred = false;
+                    try
                     {
                         if (Volatile.Read(ref _closed) != 0) return false;
+                        // Poll once, then submit the newest requested frame in
+                        // this same job if the previous event has completed.
+                        // Never impose an extra idle UI tick between jobs.
+                        if (_pending != null) PollPending();
+                        if (_pending != null || Failed || source == null) return false;
                         Initialize();
                         int w = key.Window.Right - key.Window.Left, h = key.Window.Bottom - key.Window.Top;
                         slot = RentSlot(w, h);
@@ -248,51 +256,60 @@ internal sealed partial class GpuLiquidGlassRenderer
                             () => _device.CreateShaderResourceView(texture));
                         long start = Stopwatch.GetTimestamp();
                         Draw(snapshot, crop, blurPx, inputUv, glass, srv, slot);
-                        using var commands = _record!.FinishCommandList(false);
+                        _record!.End(slot.Event);
+                        using var commands = _record.FinishCommandList(false);
                         if (Volatile.Read(ref _closed) != 0) return false;
-                        // Immediate context has ID3D11Multithread protection enabled
-                        // by the renderer. The list executes as one state-restoring
-                        // call, so capture copies and the UI cannot alter its state.
                         _immediate!.ExecuteCommandList(commands, true);
-                        _immediate.End(slot.Event);
                         _immediate.Flush();
                         double submit = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                        long wait = Stopwatch.GetTimestamp();
-                        const AsyncGetDataFlags noFlush = (AsyncGetDataFlags)1;
-                        while (Volatile.Read(ref _closed) == 0 &&
-                            !(_immediate.GetData(slot.Event, noFlush, out int ready) && ready != 0))
-                        {
-                            if (Stopwatch.GetElapsedTime(wait).TotalMilliseconds >= 30)
-                            {
-                                Interlocked.Increment(ref _timeouts);
-                                // Retire this slot instead of reusing an incomplete event.
-                                lock (_gate) _slots--;
-                                slot.Dispose(); slot = null;
-                                Volatile.Write(ref _failure, "GPU completion query timed out.");
-                                return false;
-                            }
-                            Thread.Sleep(1);
-                        }
-                        if (Volatile.Read(ref _closed) != 0) return false;
-                        Interlocked.Exchange(ref _completionTicks, (long)(Stopwatch.GetElapsedTime(start).TotalMilliseconds * 1000));
-                        lock (_gate)
-                        {
-                            if (_closed != 0) return false;
-                            if (_ready.Publish(new Completed(key, created, snapshot.SourcePresentAt, submit, slot), old => ReturnSlot(old.Slot)))
-                                Interlocked.Increment(ref _superseded);
-                            _readyPresent = true; slot = null;
-                            Interlocked.Increment(ref _completed);
-                        }
+                        _lastRequested = snapshot; _lastCrop = crop; _lastKey = key; _lastRadius = blurPx; _lastGlass = glass; _hasLast = true;
+                        Interlocked.Increment(ref _submitted);
+                        _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, submit, slot), source, start);
+                        transferred = true; slot = null;
+                        Volatile.Write(ref _pendingGpu, 1);
+                        PollPending();
                         return true;
                     }
+                    finally { if (!transferred) source?.Dispose(); }
                 }
                 catch (Exception ex) { Volatile.Write(ref _failure, ex.Message); return false; }
                 finally
                 {
-                    if (slot != null) ReturnSlot(slot);
+                    if (slot != null)
+                    {
+                        if (Failed) { lock (_gate) _slots--; slot.Dispose(); }
+                        else ReturnSlot(slot);
+                    }
                     Volatile.Write(ref _busy, 0);
                 }
             });
+        }
+
+        private void PollPending()
+        {
+            var pending = _pending;
+            if (pending == null) return;
+            const AsyncGetDataFlags noFlush = (AsyncGetDataFlags)1;
+            if (!_immediate!.GetData(pending.Frame.Slot.Event, noFlush, out int ready) || ready == 0)
+            {
+                // A late query is not a failed GPU. Retry at the next UI pulse.
+                // Only a sustained lack of progress retires the experiment.
+                if (Stopwatch.GetElapsedTime(pending.SubmittedAt).TotalMilliseconds >= 500)
+                {
+                    Interlocked.Increment(ref _timeouts);
+                    Volatile.Write(ref _failure, "GPU completion query made no progress for 500 ms.");
+                }
+                return;
+            }
+            _pending = null; Volatile.Write(ref _pendingGpu, 0);
+            pending.Source.Dispose();
+            Interlocked.Exchange(ref _completionTicks, (long)(Stopwatch.GetElapsedTime(pending.SubmittedAt).TotalMilliseconds * 1000));
+            lock (_gate)
+            {
+                if (_closed != 0) { ReturnSlot(pending.Frame.Slot); return; }
+                if (_ready.Publish(pending.Frame, old => ReturnSlot(old.Slot))) Interlocked.Increment(ref _superseded);
+                _readyPresent = true; Interlocked.Increment(ref _completed);
+            }
         }
 
         private void Initialize()
@@ -367,6 +384,14 @@ internal sealed partial class GpuLiquidGlassRenderer
             {
                 try
                 {
+                    // Commands already submitted to the immediate context retain
+                    // native references; subsequent recycled writes are ordered on
+                    // the same context. Never return an incomplete private slot.
+                    if (_pending is { } pending)
+                    {
+                        _pending = null; Volatile.Write(ref _pendingGpu, 0);
+                        pending.Frame.Slot.Dispose(); pending.Source.Dispose();
+                    }
                     Slot[] free;
                     lock (_gate) { free = _free.ToArray(); _free.Clear(); _slots = 0; }
                     foreach (var slot in free) slot.Dispose();

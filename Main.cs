@@ -79,6 +79,13 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             action: () => { ShowDiagnostics(); return false; });
 
         AddResult(results, term,
+            title: "Run / stop performance benchmark",
+            subtitle: "Seven automatic DXGI configurations; 5s warmup + 20s each; leave launcher open and stationary",
+            keywords: "benchmark bench",
+            score: 160,
+            action: () => { _controller?.StartBenchmark(); return false; });
+
+        AddResult(results, term,
             title: "Retry renderer",
             subtitle: "Reinitialize GPU and retry capture exclusion / native fallback",
             keywords: "retry repair renderer",
@@ -102,8 +109,17 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "Cold-start compatible outputs; OFF = strict per-display checks", "cold-start monitor scope", 123,
             () => _settings.DdaAdapterWideTrial, value => _settings.DdaAdapterWideTrial = value);
         AddToggle(results, query, term, "ddafast", "DXGI low-latency path",
-            "Adaptive frame wait, settled crop and direct GPU sampling", "latency capture", 124,
-            () => _settings.DdaLowLatency, value => _settings.DdaLowLatency = value);
+            "Master switch for bounded wait, settled crop and direct sampling; use individual commands for mixed modes", "latency capture", 124,
+            () => _settings.AllDdaOptimizations, value => _settings.SetDdaOptimizations(value));
+        AddToggle(results, query, term, "ddawait", "DXGI bounded frame wait",
+            "Experimental wait up to 2 ms; OFF uses nonblocking capture", "frame wait", 125,
+            () => _settings.DdaWait, value => _settings.DdaWait = value);
+        AddToggle(results, query, term, "ddacrop", "DXGI compact settled crop",
+            "Reduce capture area after movement stops", "compact region", 125,
+            () => _settings.DdaCompact, value => _settings.DdaCompact = value);
+        AddToggle(results, query, term, "ddadirect", "Direct GPU snapshot sampling",
+            "Skip intermediate crop copy; reuse SRV", "direct texture", 125,
+            () => _settings.DdaDirect, value => _settings.DdaDirect = value);
         AddToggle(results, query, term, "asyncgpu", "Async optical GPU trial",
             "Dedicated GPU command worker with bounded private frame slots; experimental", "optical worker", 125,
             () => _settings.ExperimentalAsyncOptical, value => _settings.ExperimentalAsyncOptical = value);
@@ -214,7 +230,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
                 return true;
             });
 
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
