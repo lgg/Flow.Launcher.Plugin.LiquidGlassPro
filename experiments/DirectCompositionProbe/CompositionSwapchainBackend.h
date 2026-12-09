@@ -71,8 +71,8 @@ struct CompositionSwapchainBackend {
     HRESULT present(int index,UINT64& presentId){
         if(index<0||index>=SlotCount)return E_INVALIDARG;
         HRESULT hr=surface->SetBuffer(slots[index].buffer.Get());if(FAILED(hr))return hr;
-        SystemInterruptTime now{};QueryInterruptTimePrecise(&now.value);
-        hr=manager->SetTargetTime(now);if(FAILED(hr))return hr;
+        // Untimed presents use the documented default target time of zero (as early as possible).
+        // The shared probe loop already enforces the requested submission cadence.
         UINT64 id=manager->GetNextPresentId();
         hr=manager->Present();
         if(SUCCEEDED(hr)){presentId=id;if(firstMeasured)lastMeasured=id;}
