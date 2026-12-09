@@ -592,6 +592,9 @@ Check(arrivals.Pending && WgcArrivalLatch.ShouldRequest(true, true, false, 1, tr
 Check(!WgcArrivalLatch.ShouldRequest(true, false, false, 20, true) &&
     WgcArrivalLatch.ShouldRequest(true, false, false, 125, true) &&
     WgcArrivalLatch.ShouldRequest(true, false, true, 0, true), "Idle capture uses watchdog, explicit geometry overrides");
+Check(WgcArrivalLatch.SourceBudgetBytes(1920,1080,true) == 1920L*1080*12 &&
+    WgcArrivalLatch.SourceBudgetBytes(1920,1080,false) == 1920L*1080*20 &&
+    WgcArrivalLatch.SourceBudgetBytes(int.MaxValue,int.MaxValue,false) < 0, "WGC aggregate budget accounts for pool, staging and managed crop");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

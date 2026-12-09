@@ -12,6 +12,9 @@ internal sealed class WgcArrivalLatch
         long current = Signals;
         return Interlocked.Exchange(ref _consumed, current) != current;
     }
+    internal const long MaxSourceBytes = 256L * 1024 * 1024;
+    internal static long SourceBudgetBytes(int width, int height, bool gpuDirect)
+        => RenderingPolicy.IsFrameSizeValid(width, height) ? (long)width * height * (gpuDirect ? 12 : 20) : -1;
     internal static bool ShouldRequest(bool enabled, bool pending, bool forced, double ageMs, bool hasFrame)
         => !enabled || pending || forced || !hasFrame || ageMs >= 125;
 }
