@@ -41,9 +41,8 @@ struct CompositionSwapchainBackend {
         // SHARED_DISPLAYABLE is deliberately not requested in this comparison.
         for(auto& slot:slots){
             slot.target=makeTarget(device,w,h,D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
-            ComPtr<IDXGIResource1> resource;check(slot.target.texture.As(&resource));
-            ScopedHandle shared;check(resource->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&shared.value));
-            check(manager->AddBufferFromSharedHandle(shared.value,&slot.buffer));
+            // Released Windows SDK exposes AddBufferFromResource, not the pre-release shared-handle method.
+            check(manager->AddBufferFromResource(slot.target.texture.Get(),&slot.buffer));
             check(slot.buffer->GetAvailableEvent(&slot.available.value));
         }
         check(visual->SetContent(visualContent.Get()));
@@ -63,7 +62,10 @@ struct CompositionSwapchainBackend {
         if(result<WAIT_OBJECT_0+1||result>=WAIT_OBJECT_0+SlotCount+1)return E_FAIL;
         slot=probe::availableSlot(1u<<(result-WAIT_OBJECT_0-1),false);
         if(slot<0)return E_FAIL;
-        if(!slots[slot].buffer->IsAvailable())return DXGI_ERROR_WAS_STILL_DRAWING;
+        boolean available=0;
+        HRESULT checked=slots[slot].buffer->IsAvailable(&available);
+        if(FAILED(checked))return checked;
+        if(!available)return DXGI_ERROR_WAS_STILL_DRAWING;
         return S_OK;
     }
     HRESULT present(int index,UINT64& presentId){
@@ -91,7 +93,7 @@ struct CompositionSwapchainBackend {
             if(!firstMeasured||id<firstMeasured||id>lastMeasured)continue;
             switch(stat->GetKind()){
                 case PresentStatisticsKind_PresentStatus:{
-                    ComPtr<IPresentStatusStatistics> status;
+                    ComPtr<IPresentStatusPresentStatistics> status;
                     if(SUCCEEDED(stat.As(&status))){
                         switch(status->GetPresentStatus()){
                             case PresentStatus_Queued:++queued;break;
