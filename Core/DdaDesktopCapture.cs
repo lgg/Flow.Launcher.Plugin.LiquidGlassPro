@@ -35,9 +35,15 @@ internal sealed class DdaDesktopCapture
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private long _revision, _outputRevision;
+    private long _desktopFrames, _accumulatedFrames, _timeouts, _pointerOnly, _relevantFrames;
+    internal long DesktopFrames => Interlocked.Read(ref _desktopFrames);
+    internal long AccumulatedFrames => Interlocked.Read(ref _accumulatedFrames);
+    internal long Timeouts => Interlocked.Read(ref _timeouts);
+    internal long PointerOnly => Interlocked.Read(ref _pointerOnly);
+    internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
     private string _lastKey = "";
     private readonly object _poolGate = new();
-    private readonly List<ID3D11Texture2D> _pool = new();
+    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(3, 3_000_000);
     private long _poolGeneration;
 
     private static IDXGIOutputDuplication OpenOutput(ID3D11Device device, PixelRegion required, out PixelRegion bounds)
@@ -112,12 +118,22 @@ internal sealed class DdaDesktopCapture
     {
         accumulated = 0;
         var res = output.Duplication.AcquireNextFrame(0, out var info, out var resource);
-        if (res == Vortice.DXGI.ResultCode.WaitTimeout) { resource?.Dispose(); return output.Texture != null; }
+        if (res == Vortice.DXGI.ResultCode.WaitTimeout)
+        { Interlocked.Increment(ref _timeouts); resource?.Dispose(); return output.Texture != null; }
         if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
         try
         {
             if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
-            if (output.Texture != null && info.LastPresentTime == 0) return true;
+            if (info.LastPresentTime == 0)
+            {
+                Interlocked.Increment(ref _pointerOnly);
+                if (output.Texture != null) return true;
+            }
+            else
+            {
+                Interlocked.Increment(ref _desktopFrames);
+                Interlocked.Add(ref _accumulatedFrames, info.AccumulatedFrames);
+            }
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
             int width = output.Bounds.Right - output.Bounds.Left, height = output.Bounds.Bottom - output.Bounds.Top;
             if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
@@ -131,7 +147,11 @@ internal sealed class DdaDesktopCapture
                 _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
                 relevant = true;
             }
-            if (relevant) output.Revision = ++_outputRevision;
+            if (relevant)
+            {
+                output.Revision = ++_outputRevision;
+                Interlocked.Increment(ref _relevantFrames);
+            }
             accumulated = info.AccumulatedFrames;
             return true;
         }
@@ -149,10 +169,10 @@ internal sealed class DdaDesktopCapture
         {
             EnsureDevice(device);
             var usable = verifiedOutputs.Distinct().Where(x => x.Intersects(wanted)).ToArray();
-            if (!RenderingPolicy.CoversDdaRegion(required, usable, physicalOutputs, out bool gap))
+            if (!RenderingPolicy.CoversDdaRegion(required, verifiedOutputs, physicalOutputs, out bool gap))
                 throw new InvalidOperationException("Required desktop area is not covered by verified DXGI outputs.");
             // Padding may be dropped if it reaches an unverified output.
-            bool padded = RenderingPolicy.CoversDdaRegion(wanted, usable, physicalOutputs, out bool paddingGap);
+            bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap);
             var bounds = padded ? wanted : required;
             gap = padded ? paddingGap : gap;
             var selected = usable.Where(x => x.Intersects(bounds)).ToArray();
@@ -216,11 +236,11 @@ internal sealed class DdaDesktopCapture
                 _revision++; _lastKey = key;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
-                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
+                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true);
                 published = true;
                 return snapshot;
             }
-            finally { if (!published) Recycle(texture, generation); }
+            finally { if (!published) Recycle(texture, generation, width, height); }
         }
         catch (Exception ex)
         {
@@ -239,23 +259,18 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            while (_pool.Count > 0)
-            {
-                var tex = _pool[^1]; _pool.RemoveAt(_pool.Count - 1);
-                if (tex.Description.Width == (uint)width && tex.Description.Height == (uint)height) return tex;
-                tex.Dispose();
-            }
+            if (_pool.Take(width, height) is { } cached) return cached;
         }
         var desc = TextureDescription(width, height);
         desc.BindFlags |= BindFlags.RenderTarget;
         return _device!.CreateTexture2D(desc);
     }
 
-    private void Recycle(ID3D11Texture2D texture, long generation)
+    private void Recycle(ID3D11Texture2D texture, long generation, int width, int height)
     {
         lock (_poolGate)
         {
-            if (generation == _poolGeneration && _pool.Count < 2) { _pool.Add(texture); return; }
+            if (generation == _poolGeneration) { _pool.Store(width, height, texture); return; }
         }
         texture.Dispose();
     }
@@ -267,8 +282,7 @@ internal sealed class DdaDesktopCapture
         lock (_poolGate)
         {
             _poolGeneration++;
-            foreach (var tex in _pool) tex.Dispose();
-            _pool.Clear();
+            _pool.Dispose();
         }
         foreach (var output in _outputs.Values) output.Dispose();
         _outputs.Clear(); _lastKey = "";

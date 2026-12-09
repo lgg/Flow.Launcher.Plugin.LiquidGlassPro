@@ -11,5 +11,9 @@
     <Compile Include="../../Core/BackdropImage.cs" Link="BackdropImage.cs" />
     <Compile Include="../../Core/ZeroLayoutBackdropLayer.cs" Link="ZeroLayoutBackdropLayer.cs" />
     <Compile Include="../../Core/ClipboardRetry.cs" Link="ClipboardRetry.cs" />
+    <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
+    <Compile Include="../../Core/CaptureDeadlineWaiter.cs" Link="CaptureDeadlineWaiter.cs" />
+    <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
+    <Compile Include="../../Core/PresentationPulse.cs" Link="PresentationPulse.cs" />
   </ItemGroup>
 </Project>
