@@ -455,6 +455,26 @@ try
     Check(BenchmarkHistory.Save(historyRoot, "next complete") && BenchmarkHistory.Load(historyRoot) == "next complete", "Completed report replaced atomically");
 }
 finally { if (System.IO.Directory.Exists(historyRoot)) System.IO.Directory.Delete(historyRoot, true); }
+var gpuGate = new GpuAccessGate();
+using (var entered = new ManualResetEventSlim())
+using (var release = new ManualResetEventSlim())
+{
+    var gateWorker = Task.Run(() => { using var hold = gpuGate.EnterWorker(); entered.Set(); release.Wait(); });
+    Check(entered.Wait(2000), "Worker entered GPU gate");
+    try { using var attempt = gpuGate.TryEnterUi(); Check(!attempt.Acquired, "UI never waits behind a blocked worker"); }
+    finally { release.Set(); gateWorker.GetAwaiter().GetResult(); }
+    using var readyGate = gpuGate.TryEnterUi(); Check(readyGate.Acquired, "UI recovers after native call returns");
+}
+Check(RenderingPolicy.AsyncFrameFresh(20, 16) && !RenderingPolicy.AsyncFrameFresh(51, 0) &&
+    !RenderingPolicy.AsyncFrameFresh(20, 35), "Async rejects stale ready frames");
+Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 300) &&
+    !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
+    !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
+var sourceBench = new PerformanceBenchmark(0, 2, true);
+Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
+var ageBench = new PerformanceBenchmark(0);
+for (int i = 6; i <= 25; i++) ageBench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0), 35, 48, 47, 2, "DXGI");
+Check(ageBench.CompleteStage().Contains("age P95=35") && ageBench.Summary().Contains("GPU gate skips=40"), "Age, source and contention metrics are recorded");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

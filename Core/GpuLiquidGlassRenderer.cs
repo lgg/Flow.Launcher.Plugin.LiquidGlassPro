@@ -125,7 +125,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private bool _windowCaptureProtection;
     internal bool RenderDeferred { get; private set; }
     internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
-    internal void InvalidatePresentation() { StopAsyncOptical(); _presentedSurface = IntPtr.Zero; _outputValid = false; _privateOpticalPending = false; }
+    internal void InvalidatePresentation() { ClearDeferralBurst(); StopAsyncOptical(); _presentedSurface = IntPtr.Zero; _outputValid = false; _privateOpticalPending = false; }
     internal long PresentationDeferrals { get; private set; }
     internal int ConsecutivePresentationDeferrals { get; private set; }
     internal double LastPresentationWaitMs { get; private set; }
@@ -140,6 +140,8 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         if (ConsecutivePresentationDeferrals++ == 0) _deferralStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         _maxDeferralBurst = Math.Max(_maxDeferralBurst, ConsecutivePresentationDeferrals);
     }
+
+    private void ClearDeferralBurst() { ConsecutivePresentationDeferrals = 0; _deferralStarted = 0; }
 
     private void RecordPresentationAcquired()
     {
@@ -262,18 +264,23 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private bool _disposed;
 
     public D3DImage ImageSource => _d3dImage ??= new D3DImage();
-    public bool IsReady => _initialized && !_failedPermanently;
+    private bool _resetPending;
+    internal bool ResetPending => _resetPending;
+    public bool IsReady => _initialized && !_failedPermanently && !_resetPending;
     public double AverageLuminance => _sampledLuminance;
-    public bool NeedsRecoveryOnOpen => _duplicationLost;
+    public bool NeedsRecoveryOnOpen => _duplicationLost || _resetPending;
 
-    public GpuLiquidGlassRenderer(IPublicAPI api, DiagnosticJournal journal)
+    private readonly GpuAccessGate _gpuAccess;
+    public GpuLiquidGlassRenderer(IPublicAPI api, DiagnosticJournal journal, GpuAccessGate? gpuAccess = null)
     {
-        _api = api; _journal = journal;
+        _api = api; _journal = journal; _gpuAccess = gpuAccess ?? new GpuAccessGate();
     }
 
     public bool EnsureInitialized(int monitorPointX, int monitorPointY)
     {
-        if (_disposed || _failedPermanently) return false;
+        if (_disposed) return false;
+        if (_resetPending) { Reset(); if (_resetPending) return false; }
+        if (_failedPermanently) return false;
         if (_initialized) return true;
         _d3dImage ??= new D3DImage();
         _journal.Write("GPU", $"Initialize at {monitorPointX},{monitorPointY}; monitor=0x{_monitor.ToInt64():X}; gdiOnly={_gdiOnly}");
@@ -454,6 +461,14 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
 
     public void Reset()
     {
+        using var access = _gpuAccess.TryEnterUi();
+        if (!access.Acquired) { _resetPending = true; StopAsyncOptical(); return; }
+        // Do not wait for WPF's compositor when recovering an active surface.
+        // Cleanup may nest Lock, but only after this lease has been acquired.
+        using var presentation = _d3dImage != null && _dev11 != null
+            ? PresentationLock.TryAcquire(_d3dImage, 0) : null;
+        if (presentation is { Acquired: false }) { _resetPending = true; StopAsyncOptical(); return; }
+        _resetPending = false;
         if (_initialized || _dev11 != null || _failedPermanently)
             _journal.Write("GPU", $"Reset adapter={AdapterName}; monitor=0x{_monitor.ToInt64():X}; source={CaptureBackend}; lastFailure={LastFailure}; presented={PresentedFrames}");
         CleanupResources();
@@ -474,7 +489,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             _hasCapture = false; _hasCapturedOnce = false; _uploadedSnapshot = null;
             _blurValid = false; _outputValid = false; _privateOpticalPending = false;
         }
-        else Reset();
+        else { Reset(); if (_resetPending) return; }
         _monitor = monitor; _gdiOnly = snapshotMode;
     }
 
@@ -483,9 +498,11 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     // separately by the controller; no frames are produced while hidden.
     internal void SuspendSnapshot()
     {
+        ClearDeferralBurst();
         if (!_gdiOnly) { Reset(); return; }
         StopAsyncOptical();
-        _uploadedSnapshot = null; ClearDirectView();
+        _uploadedSnapshot = null;
+        using (var access = _gpuAccess.TryEnterUi()) if (access.Acquired) ClearDirectView();
         _hasCapture = false; _hasCapturedOnce = false;
         _blurValid = false; _outputValid = false; _privateOpticalPending = false;
         _lumaDirty = true; _sampledLuminance = 0.2;
@@ -508,7 +525,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     {
         var monitor = Win32Interop.MonitorAt(x, y);
         SelectOutput(monitor, true);
-        if (!EnsureInitialized(x, y)) return null;
+        if (_resetPending || !EnsureInitialized(x, y)) return null;
         try
         {
             if (!_windowCaptureProtection)
@@ -553,8 +570,14 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             return _presentedSurface != IntPtr.Zero;
         }
 
+        if (_resetPending)
+        {
+            Reset();
+            if (_resetPending) { RenderDeferred = true; return _presentedSurface != IntPtr.Zero; }
+        }
         var monitor = physicalMonitor != IntPtr.Zero ? physicalMonitor : Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
         SelectOutput(monitor, gdiOnly);
+        if (_resetPending) { RenderDeferred = true; return _presentedSurface != IntPtr.Zero; }
         if (_failedPermanently || (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2)))
             return false;
 

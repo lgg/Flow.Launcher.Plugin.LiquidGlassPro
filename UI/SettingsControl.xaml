@@ -64,6 +64,7 @@
                     <CheckBox x:Name="DdaScopeCheck" Margin="0,6,0,0" Content="Adapter-wide cold-start trial" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaWaitCheck" Margin="0,6,0,0" Content="Bounded DXGI wait (experimental, up to 2 ms)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaCropCheck" Margin="0,6,0,0" Content="Compact settled capture" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="DdaAutoCropCheck" Margin="0,6,0,0" Content="Automatic compact region (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaDirectCheck" Margin="0,6,0,0" Content="Direct GPU snapshot sampling" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="AsyncGpuCheck" Margin="0,6,0,0" Content="Async optical GPU (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="CompClockCheck" Margin="0,6,0,0" Content="Compositor assistance (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
