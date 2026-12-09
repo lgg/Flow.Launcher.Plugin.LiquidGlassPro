@@ -33,6 +33,7 @@ internal sealed class GlassController : IDisposable
     private readonly HashSet<PixelRegion> _verifiedDdaOutputs = new();
     private PixelRegion[] _ddaCompatibleOutputs = Array.Empty<PixelRegion>();
     private int _ddaProofDeviceGeneration = -1;
+    private bool _ddaProofModern, _lastDdaModernSetting, _lastWgcEventsSetting;
     private bool _ddaTrialBlocked, _lastDdaWideSetting;
     private BackgroundSourceMode _lastBackgroundSource;
     private bool DdaRequested => _settings.BackgroundSource == BackgroundSourceMode.Auto && _settings.ExperimentalDdaExclusion;
@@ -59,6 +60,7 @@ internal sealed class GlassController : IDisposable
         _verifiedDdaOutputs.Clear();
         _ddaCompatibleOutputs = Array.Empty<PixelRegion>();
         _ddaProofDeviceGeneration = -1;
+        _ddaProofModern = false;
         _backgroundCapture.DiscardPreparedOutputs();
     }
     private string _ddaDetail = "Not tested for this output.";
@@ -273,9 +275,10 @@ internal sealed class GlassController : IDisposable
             if (!_attached)
                 Attach();
 
-            if (_lastBackgroundSource != _settings.BackgroundSource)
+            if (_lastBackgroundSource != _settings.BackgroundSource || _lastDdaModernSetting != _settings.ExperimentalDuplicateOutput1 || _lastWgcEventsSetting != _settings.ExperimentalWgcEvents)
             {
                 _lastBackgroundSource = _settings.BackgroundSource;
+                _lastDdaModernSetting = _settings.ExperimentalDuplicateOutput1; _lastWgcEventsSetting = _settings.ExperimentalWgcEvents;
                 _captureGeneration++;
                 _backgroundCapture.Stop();
                 CancelProbe(resetAttempt: true);
@@ -1354,7 +1357,7 @@ internal sealed class GlassController : IDisposable
             _ddaCompact = compact;
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
-                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll, _settings.ExperimentalCompositionPacing, _settings.ExperimentalDirectRoi);
+                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll, _settings.ExperimentalCompositionPacing, _settings.ExperimentalDirectRoi, _ddaProofModern);
             if (_backgroundCapture.UpdateDdaStream(request))
             {
                 _snapshotRefreshPending = false;
@@ -1615,7 +1618,7 @@ internal sealed class GlassController : IDisposable
         _ddaDetail = "Testing DXGI positive control and exclusion on the actual launcher.";
         try
         {
-            _ddaProbe = new DdaExclusionProbe(_hostGrid, _hwnd, device, _journal, (outcome, detail) =>
+            _ddaProbe = new DdaExclusionProbe(_hostGrid!, _hwnd, device, _journal, (outcome, detail, modern) =>
             {
                 _ddaProbe = null;
                 if (outcome != DdaProbeOutcome.Passed)
@@ -1633,7 +1636,7 @@ internal sealed class GlassController : IDisposable
                 if (!Win32Interop.TryGetMonitorInfo(monitor, out var verified))
                 { ResetDda(retry: true, reason: "verified output disappeared"); return; }
                 _verifiedDdaOutputs.Add(new PixelRegion(verified.Monitor.Left, verified.Monitor.Top, verified.Monitor.Right, verified.Monitor.Bottom));
-                _ddaProofDeviceGeneration = probeDeviceGeneration;
+                _ddaProofDeviceGeneration = probeDeviceGeneration; _ddaProofModern = modern;
                 _ddaCompatibleOutputs = DdaTrialEnabled ? _gpuRenderer.GetDdaCompatibleOutputs() : Array.Empty<PixelRegion>();
                 var eligible = EligibleDdaOutputs();
                 Trace("DDA-SCOPE", $"Actual marker proof={_verifiedDdaOutputs.Count}; eligible={eligible.Length}/{_physicalOutputs.Length}; adapter trial={DdaTrialEnabled}; other outputs not individually proven");
@@ -1644,7 +1647,7 @@ internal sealed class GlassController : IDisposable
                 RequestSnapshotRefresh("experimental DXGI marker exclusion", 0);
                 _api.LogInfo(nameof(GlassController), "DXGI exclusion: " + detail);
                 _forceNextRender = true;
-            });
+            }, _settings.ExperimentalDuplicateOutput1);
         }
         catch (Exception ex)
         {

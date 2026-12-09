@@ -61,7 +61,7 @@ internal sealed class WindowGraphicsCapture
         internal readonly WgcArrivalLatch Arrival = new();
         private readonly WgcArrivalLatch _ownerArrival;
         private int _disposed;
-        internal bool CanDrain(bool eventDriven) => !eventDriven || Frame == null || Arrival.Consume();
+        internal bool CanDrain(bool eventDriven) { bool pending = Arrival.Consume(); return !eventDriven || Frame == null || pending; }
         internal long CreatedMs = Environment.TickCount64;
         internal Direct3D11CaptureFrame? Frame;
         internal ID3D11Texture2D? Staging;
@@ -431,7 +431,9 @@ internal sealed class WindowGraphicsCapture
                 var hit = RenderingPolicy.Intersect(e.Crop, part);
                 return hit.IsEmpty ? 0L : (long)(hit.Right - hit.Left) * (hit.Bottom - hit.Top);
             }));
-            using var gpu = _gpuAccess.EnterWorker();
+            long covered = 0; int count = 0; IntPtr first = IntPtr.Zero;
+            using (var gpu = _gpuAccess.EnterWorker())
+            {
             // Every pixel is overwritten by a source when coverage is complete.
             // Do not upload the pre-show CPU image in the hot path.
             bool fillGaps = plannedArea != (long)width * height;
@@ -453,7 +455,6 @@ internal sealed class WindowGraphicsCapture
                 }
             }
 
-            long covered = 0; int count = 0; IntPtr first = IntPtr.Zero;
             foreach (var entry in prepared)
             {
                 using var texture = GetTexture(entry.Source.Frame!.Surface);
@@ -473,7 +474,7 @@ internal sealed class WindowGraphicsCapture
                 }
                 if (painted) { count++; if (first == IntPtr.Zero) first = entry.Target.Hwnd; }
             }
-            gpu.Dispose();
+            }
             if (count == 0 || covered == 0)
             { detail = "WGC GPU-direct has no visible coverage."; return null; }
             if (isCanceled()) { detail = "Obsolete WGC capture canceled before publishing GPU frame."; return null; }
