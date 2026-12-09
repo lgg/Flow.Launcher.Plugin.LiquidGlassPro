@@ -127,8 +127,10 @@ The guarded WGC monitor experiment is available from Windows 10 2004 onward but 
 | --- | --- |
 | `lg` | Basic controls |
 | `lg settings` / `lg settings open` | Settings commands / graphical settings |
+| `lg settings optimizedoptics on/off` | Opt-in optimized optics; Original is the default and fallback |
 | `lg test` | Diagnostics and benchmarks |
 | `lg test benchmark [full] [repeat]` | DXGI tuning (ten stages per cycle, including direct+singlepoll and crop+direct+singlepoll+clock) |
+| `lg test benchmark optics [repeat]` | Compare Original and Optimized optics with capture settings unchanged |
 | `lg test benchmark sources [repeat]` | Compare automatic, WGC windows and guarded WGC monitor |
 | `lg test benchmark pause` / `resume` / `stop` | Pause, resume or explicitly discard unfinished run |
 | `lg test last` | Last completed report |
@@ -155,3 +157,5 @@ See [hardware validation](docs/rendering-validation.md) for GPU and monitor chec
 ## License
 
 Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).
+
+The experimental Optimized optics shader uses algebraic Snell refraction, a reference-equivalent flat-edge gradient fast path and one RGB sample when UVs coincide. The original trig shader remains the default. Diagnostics show the actual GPU shader. Native WARP checks compare original/optimized BGRA8 output with a maximum per-channel delta of 3; hardware performance is not inferred from WARP.

@@ -100,6 +100,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
         if (testScope && term == "benchmark running") return BenchmarkMeasurementResults();
+        if (testScope && (term is "benchmark optics" or "benchmark optics repeat"))
+            return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, optics: true);
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
@@ -110,6 +112,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
         AddResult(tests, term, "Performance benchmark — repeat", "Two cycles in opposite order",
             "benchmark repeat", 158, () => { StartBenchmark(query, false, 2); return false; });
+        AddResult(tests, term, "Optics benchmark", "Original vs Optimized, identical appearance and capture settings", "benchmark optics", 154,
+            () => { StartBenchmark(query, false, 1, optics: true); return false; });
         AddResult(tests, term, "Capture source benchmark", "Auto, WGC windows, WGC monitor; report actual backend and fallback", "benchmark sources", 156,
             () => { StartBenchmark(query, false, 1, sources: true); return false; });
         AddResult(tests, term, "Capture source benchmark — repeat", "Two reversed-order source cycles", "benchmark sources repeat", 155,
@@ -167,6 +171,9 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddToggle(results, query, term, "asyncgpu", "Async optical GPU trial",
             "Dedicated GPU command worker with bounded private frame slots; experimental", "optical worker", 125,
             () => _settings.ExperimentalAsyncOptical, value => _settings.ExperimentalAsyncOptical = value);
+        AddToggle(results, query, term, "optimizedoptics", "Optimized optics (experimental)",
+            "Separate shader variant; Original remains default", "optics shader", 125,
+            () => _settings.ExperimentalOptimizedOptics, value => _settings.ExperimentalOptimizedOptics = value);
         AddToggle(results, query, term, "compclock", "Compositor-aligned clock",
             "Independent timer with late-tick compositor assistance", "compositor", 125,
             () => _settings.ExperimentalCompositionPacing, value => _settings.ExperimentalCompositionPacing = value);
@@ -284,7 +291,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (route.Scope == CommandScope.Root) return basic;
         if (route.Scope == CommandScope.Test) return tests;
         results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
@@ -305,8 +312,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private static string BenchmarkQuery(Query query) =>
         (string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword) + " test benchmark running";
 
-    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false) =>
-        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources);
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false) =>
+        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics);
 
     private List<Result> BenchmarkMeasurementResults()
     {
@@ -323,7 +330,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return results;
     }
 
-    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false)
+    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false, bool optics = false)
     {
         var results = new List<Result>();
         AddRecommendation(results, query);
@@ -337,8 +344,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         }
         else
         {
-            AddResult(results, "", "Start new " + (sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
-                $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources); return false; });
+            AddResult(results, "", "Start new " + (optics ? "optics benchmark" : sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
+                $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics); return false; });
         }
         return results;
     }

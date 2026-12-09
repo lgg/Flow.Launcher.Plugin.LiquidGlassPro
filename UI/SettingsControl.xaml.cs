@@ -40,6 +40,7 @@ public partial class SettingsControl : UserControl
             DdaSinglePollCheck.IsChecked = _settings.DdaSinglePoll;
             DdaDirectCheck.IsChecked = _settings.DdaDirect;
             AsyncGpuCheck.IsChecked = _settings.ExperimentalAsyncOptical;
+            OptimizedOpticsCheck.IsChecked = _settings.ExperimentalOptimizedOptics;
             CompClockCheck.IsChecked = _settings.ExperimentalCompositionPacing;
             UiProfCheck.IsChecked = _settings.TraceDispatcherOperations;
             StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
@@ -112,6 +113,7 @@ public partial class SettingsControl : UserControl
         else if (ReferenceEquals(sender, DdaSinglePollCheck)) _settings.DdaSinglePoll = DdaSinglePollCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaDirectCheck)) _settings.DdaDirect = DdaDirectCheck.IsChecked == true;
         else if (ReferenceEquals(sender, AsyncGpuCheck)) _settings.ExperimentalAsyncOptical = AsyncGpuCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, OptimizedOpticsCheck)) _settings.ExperimentalOptimizedOptics = OptimizedOpticsCheck.IsChecked == true;
         else if (ReferenceEquals(sender, CompClockCheck)) _settings.ExperimentalCompositionPacing = CompClockCheck.IsChecked == true;
         else if (ReferenceEquals(sender, UiProfCheck)) _settings.TraceDispatcherOperations = UiProfCheck.IsChecked == true;
         _onSettingsUpdated(false);

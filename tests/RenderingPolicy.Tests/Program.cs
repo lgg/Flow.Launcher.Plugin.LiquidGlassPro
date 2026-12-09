@@ -513,6 +513,12 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
 Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
+var opticsBench = new PerformanceBenchmark(0, 2, optics: true);
+var opticsSettings = new PluginSettings { DdaSinglePoll = true, DdaWait = true };
+Check(opticsBench.Optics && opticsBench.TotalStages == 4 && !opticsSettings.ExperimentalOptimizedOptics, "Original optics is default; dedicated two-mode profile");
+opticsBench.Advance(25000);
+opticsBench.Current.ApplyTo(opticsSettings, false);
+Check(opticsSettings.ExperimentalOptimizedOptics && opticsSettings.DdaSinglePoll && opticsSettings.DdaWait, "Optics benchmark preserves capture flags");
 var ageBench = new PerformanceBenchmark(0);
 for (int i = 6; i <= 25; i++) ageBench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0), 35, 48, 47, 2, "DXGI");
 Check(ageBench.CompleteStage().Contains("age P95=35") && ageBench.Summary().Contains("GPU gate skips=40"), "Age, source and contention metrics are recorded");

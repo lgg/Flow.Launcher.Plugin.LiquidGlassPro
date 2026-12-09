@@ -68,6 +68,7 @@
                     <CheckBox x:Name="DdaSinglePollCheck" Margin="0,6,0,0" Content="Single DXGI poll per frame (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaDirectCheck" Margin="0,6,0,0" Content="Direct GPU snapshot sampling" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="AsyncGpuCheck" Margin="0,6,0,0" Content="Async optical GPU (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="OptimizedOpticsCheck" Margin="0,6,0,0" Content="Optimized optics (experimental; Original by default)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="CompClockCheck" Margin="0,6,0,0" Content="Compositor assistance (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="UiProfCheck" Margin="0,6,0,0" Content="Dispatcher profiler" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <TextBlock Margin="0,8,0,0" Opacity=".7" TextWrapping="Wrap" Text="WGC may show capture borders on Windows 10. Monitor capture is never started without confirmed WDA_EXCLUDEFROMCAPTURE; window capture remains the alternative."/>

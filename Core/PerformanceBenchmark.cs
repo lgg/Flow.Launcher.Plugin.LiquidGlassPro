@@ -2,17 +2,21 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class PerformanceBenchmark
 {
-    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false)
+    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false, bool? OptimizedOptics = null)
     {
         internal void ApplyTo(PluginSettings settings, bool sources)
         {
+            if (OptimizedOptics is bool optimized) { settings.ExperimentalOptimizedOptics = optimized; return; }
             settings.DdaWait = Wait; settings.DdaCompact = Crop; settings.DdaDirect = Direct;
             settings.DdaAutoCrop = false; settings.DdaSinglePoll = SinglePoll;
             settings.ExperimentalCompositionPacing = Clock; settings.ExperimentalAsyncOptical = Async;
             if (sources) settings.BackgroundSource = Source;
         }
     }
-    internal sealed record Choice(Mode Mode, bool Sources, string Description);
+    internal sealed record Choice(Mode Mode, bool Sources, string Description)
+    {
+        internal bool Optics => Mode.OptimizedOptics.HasValue;
+    }
     internal static readonly Mode[] Modes =
     {
         new("baseline", false, false, false, false, false),
@@ -32,9 +36,16 @@ internal sealed class PerformanceBenchmark
         new("wgc-windows", false, false, false, false, false, BackgroundSourceMode.WindowGraphicsCapture),
         new("wgc-monitor", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture)
     };
+    internal static readonly Mode[] OpticsModes =
+    {
+        new("original-optics", false, false, false, false, false, OptimizedOptics: false),
+        new("optimized-optics", false, false, false, false, false, OptimizedOptics: true)
+    };
+    internal static Mode[] ProfileModes(bool sources, bool optics) => optics ? OpticsModes : sources ? SourceModes : Modes;
     private readonly Mode[] _schedule;
     private readonly int _modeCount;
     internal bool Sources { get; }
+    internal bool Optics { get; }
     internal int Cycles => TotalStages / _modeCount;
     private readonly List<Measurement> _measurements = new();
     internal sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback, double? AgeP95);
@@ -85,10 +96,10 @@ internal sealed class PerformanceBenchmark
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => _schedule[Index];
-    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false)
+    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false)
     {
-        StartedAt = now; Sources = sources;
-        var modes = sources ? SourceModes : Modes; _modeCount = modes.Length;
+        StartedAt = now; Sources = sources; Optics = optics;
+        var modes = ProfileModes(sources, optics); _modeCount = modes.Length;
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
             .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
@@ -147,6 +158,7 @@ internal sealed class PerformanceBenchmark
         if (ranked.Length == 0) return null;
         var best = ranked[0];
         static string Flag(bool value) => value ? "on" : "off";
+        if (Optics) return new(best.Mode, false, $"Best measured optics (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; stage P95={best.P95:F2}ms. Original remains the default; hardware and visual validation are independent.");
         if (Sources) return new(best.Mode, true, $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. Compare actual backends and source-age availability; visual correctness required.");
         return new(best.Mode, false, $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
@@ -155,12 +167,12 @@ internal sealed class PerformanceBenchmark
             "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × age P95 above 25ms (when available); verify visually.");
     }
 
-    internal sealed record Checkpoint(int Cycles, bool Sources, int Index, double Seconds, double Optical, double Accepted,
+    internal sealed record Checkpoint(int Cycles, bool Sources, bool Optics, int Index, double Seconds, double Optical, double Accepted,
         int Intervals, int Over33, int Over50, bool Fallback, double SourceFrames, double ProducedFrames, int GateSkips,
         Measurement[] Completed, double[] P95, double[] P99, double[] AgeP95, double[] RawIntervals, double[] RawAges,
         bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends);
 
-    internal Checkpoint CaptureCheckpoint() => new(Cycles, Sources, Index, _seconds, _optical, _accepted,
+    internal Checkpoint CaptureCheckpoint() => new(Cycles, Sources, Optics, Index, _seconds, _optical, _accepted,
         _intervals, _over33, _over50, _fallback, _sourceFrames, _producedFrames, _gateSkips,
         _measurements.ToArray(), _p95.ToArray(), _p99.ToArray(), _ageP95.ToArray(), _stageIntervals.ToArray(),
         _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray());
@@ -169,7 +181,7 @@ internal sealed class PerformanceBenchmark
     {
         static bool Valid(double n) => double.IsFinite(n) && n >= 0;
         static bool Samples(double[]? a) => a != null && a.Length <= MaxStageSamples && a.All(Valid);
-        if (state == null || state.Cycles is < 1 or > 3 || state.Index < 0 ||
+        if (state == null || state.Cycles is < 1 or > 3 || (state.Sources && state.Optics) || state.Index < 0 ||
             !Valid(state.Seconds) || state.Seconds > 22.5 || !Valid(state.Optical) || !Valid(state.Accepted) ||
             !Valid(state.SourceFrames) || !Valid(state.ProducedFrames) || state.GateSkips < 0 ||
             state.Intervals < 0 || state.Over33 < 0 || state.Over50 < 0 ||
@@ -180,7 +192,7 @@ internal sealed class PerformanceBenchmark
             (state.RawIntervalsComplete && state.RawIntervals.Length != state.Intervals) ||
             state.Backends == null || state.Backends.Length > 32 ||
             state.Backends.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 512)) return null;
-        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources);
+        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics);
         if (state.Index >= run.TotalStages) return null;
         for (int i = 0; i < state.Completed.Length; i++)
         {

@@ -7,19 +7,23 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 1;
+    private const int Schema = 2;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
         string Results, PerformanceBenchmark.Checkpoint State);
     internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
-        bool Sources, string Description);
-    internal static string ContextKey(PluginSettings settings, bool sources)
+        bool Sources, bool Optics, string Description);
+    internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false)
     {
         var normalized = settings.Copy();
-        normalized.DdaWait = normalized.DdaCompact = normalized.DdaDirect = false;
-        normalized.DdaAutoCrop = normalized.DdaSinglePoll = normalized.DdaLowLatency = false;
-        normalized.ExperimentalCompositionPacing = normalized.ExperimentalAsyncOptical = false;
+        if (optics) normalized.ExperimentalOptimizedOptics = false;
+        else
+        {
+            normalized.DdaWait = normalized.DdaCompact = normalized.DdaDirect = false;
+            normalized.DdaAutoCrop = normalized.DdaSinglePoll = normalized.DdaLowLatency = false;
+            normalized.ExperimentalCompositionPacing = normalized.ExperimentalAsyncOptical = false;
+        }
         normalized.TraceDispatcherOperations = false;
         if (sources) normalized.BackgroundSource = BackgroundSourceMode.Auto;
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(normalized)));
@@ -49,14 +53,14 @@ internal static class BenchmarkHistory
         var s = ReadJson<Recommendation>(root, "benchmark-recommendation.json");
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.SavedAt == default ||
             string.IsNullOrWhiteSpace(s.Description) || s.Description.Length > 8192 ||
-            !(s.Sources ? PerformanceBenchmark.SourceModes : PerformanceBenchmark.Modes).Any(x => x.Name == s.Mode)) return null;
+            (s.Sources && s.Optics) || !PerformanceBenchmark.ProfileModes(s.Sources, s.Optics).Any(x => x.Name == s.Mode)) return null;
         return s;
     }
     internal static PerformanceBenchmark.Choice ChoiceOf(Recommendation recommendation) =>
-        new((recommendation.Sources ? PerformanceBenchmark.SourceModes : PerformanceBenchmark.Modes)
+        new(PerformanceBenchmark.ProfileModes(recommendation.Sources, recommendation.Optics)
             .Single(x => x.Name == recommendation.Mode), recommendation.Sources, recommendation.Description);
     internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice) =>
-        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Description);
+        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Optics, choice.Description);
     internal static bool SaveRecommendation(string root, Recommendation recommendation) =>
         WriteJson(root, "benchmark-recommendation.json", recommendation);
     private static T? ReadJson<T>(string root, string name) where T : class

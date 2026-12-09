@@ -138,7 +138,7 @@ internal sealed class GlassController : IDisposable
     internal bool TryApplyBenchmarkChoice(PerformanceBenchmark.Choice choice, PluginSettings settings)
     {
         if (!ReferenceEquals(BenchmarkChoice, choice) || _savedRecommendation is not { } saved) return false;
-        if (saved.Context != BenchmarkHistory.ContextKey(settings, choice.Sources))
+        if (saved.Context != BenchmarkHistory.ContextKey(settings, choice.Sources, choice.Optics))
         {
             _api.ShowMsgError("Liquid Glass Pro", "Recommendation was measured with different settings. Restore compatible settings or run a new benchmark.");
             return false;
@@ -1810,7 +1810,7 @@ internal sealed class GlassController : IDisposable
         _lastGpuGateSkips = _gpuGateSkips;
     }
 
-    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false)
+    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false)
     {
         // Run after Flow has finished executing the selected search result.
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
@@ -1827,15 +1827,15 @@ internal sealed class GlassController : IDisposable
                 _api.ShowMsgError("Liquid Glass Pro", "Cannot locate the launcher query box. Benchmark was not started.");
                 return;
             }
-            if (!_settings.Enabled || _settings.RefreshFps != 60 || !_settings.LiveWindowBackgroundRefresh || (!sources && !DdaRequested))
+            if (!_settings.Enabled || _settings.RefreshFps != 60 || !_settings.LiveWindowBackgroundRefresh || (!sources && !optics && !DdaRequested))
             {
-                _benchmarkStatus = sources ? "Requires live background and 60 FPS" : "Requires Auto / DXGI, live background and 60 FPS";
+                _benchmarkStatus = sources || optics ? "Requires live background and 60 FPS" : "Requires Auto / DXGI, live background and 60 FPS";
                 _api.ShowMsgError("Liquid Glass Pro", _benchmarkStatus);
                 return;
             }
             _benchmarkOriginal = _settings;
-            _benchmarkContext = BenchmarkHistory.ContextKey(_settings, sources);
-            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources);
+            _benchmarkContext = BenchmarkHistory.ContextKey(_settings, sources, optics);
+            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources, optics);
             _benchmarkFull = full;
             _benchmarkWindow = _benchmarkStageWindow = _benchmarkMonitorBounds = default;
             _benchmarkDpi = 0; _benchmarkRelocated = false; _benchmarkResults = ""; _benchmarkReport = "Running";
@@ -1860,7 +1860,7 @@ internal sealed class GlassController : IDisposable
         if (_disposed) return;
         if (_benchmark == null && _savedBenchmark is { } saved)
         {
-            if (saved.Context != BenchmarkHistory.ContextKey(_settings, saved.State.Sources))
+            if (saved.Context != BenchmarkHistory.ContextKey(_settings, saved.State.Sources, saved.State.Optics))
             {
                 _api.ShowMsgError("Liquid Glass Pro", "Saved benchmark settings differ. Restore the original settings or stop the saved session.");
                 return;
@@ -1879,7 +1879,7 @@ internal sealed class GlassController : IDisposable
             _api.ShowMsgError("Liquid Glass Pro", "No benchmark to resume.");
             return;
         }
-        if (_benchmarkContext != BenchmarkHistory.ContextKey(_benchmarkOriginal ?? _settings, _benchmark.Sources))
+        if (_benchmarkContext != BenchmarkHistory.ContextKey(_benchmarkOriginal ?? _settings, _benchmark.Sources, _benchmark.Optics))
         {
             _api.ShowMsgError("Liquid Glass Pro", "Benchmark settings differ. Restore the original settings or stop the session.");
             return;
@@ -2030,7 +2030,7 @@ internal sealed class GlassController : IDisposable
                 var bounds = BenchmarkBounds;
                 bool compatible = BenchmarkGeometryCompatible(bounds);
                 bool settled = now - _lastMotionMs >= 300;
-                if (!_benchmarkAdvanceQueued && !_benchmarkModeApplied && compatible && settled && (benchmark.Sources || _ddaVerified))
+                if (!_benchmarkAdvanceQueued && !_benchmarkModeApplied && compatible && settled && (benchmark.Sources || benchmark.Optics || _ddaVerified))
                 {
                     if (!_benchmarkStageWindow.IsEmpty && _benchmarkStageWindow != bounds)
                     {
@@ -2117,7 +2117,7 @@ internal sealed class GlassController : IDisposable
             !BenchmarkVisible || !BenchmarkQueryMatches) return;
         if (now - benchmark.StartedAt - seconds * 1000 < 5000) return;
         var bounds = BenchmarkBounds;
-        if ((!benchmark.Sources && !_ddaVerified) || !BenchmarkGeometryCompatible(bounds) || _benchmarkStageWindow != bounds ||
+        if ((!benchmark.Sources && !benchmark.Optics && !_ddaVerified) || !BenchmarkGeometryCompatible(bounds) || _benchmarkStageWindow != bounds ||
             now - _lastMotionMs < Math.Max(300, seconds * 1000) || seconds > 2.5)
         {
             _benchmarkAdvanceQueued = true;
@@ -2137,7 +2137,9 @@ internal sealed class GlassController : IDisposable
         }
         if (benchmark.Current.Async && _gpuRenderer.AsyncTrialFailed) benchmark.MarkFallback();
         var active = _displayedSnapshot;
-        if (!benchmark.Sources && active?.IsDda != true) benchmark.MarkFallback();
+        if (!benchmark.Sources && !benchmark.Optics && active?.IsDda != true) benchmark.MarkFallback();
+        if (benchmark.Optics && (active?.IsLive != true || !_activeBackend.StartsWith("Direct3D 11 Liquid Glass", StringComparison.Ordinal) ||
+            _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback();
         if (benchmark.Sources && (active?.IsLive != true ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)))) benchmark.MarkFallback();
@@ -2250,6 +2252,7 @@ internal sealed class GlassController : IDisposable
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",
             $"Display modes: {_displayRates}",
+            $"Optics: requested={(_settings.ExperimentalOptimizedOptics ? "Optimized" : "Original")}; actual GPU shader={_gpuRenderer.OpticsStatus}",
             $"DWM timing (system-wide, not plugin scanout): {_dwmRate}",
             "Independently attributable displayed FPS: N/A (WPF D3DImage has no plugin scanout attribution).",
             $"DXGI native acquisitions: desktop={_backgroundCapture.DdaDesktopFrames}; accumulated={_backgroundCapture.DdaAccumulatedFrames}; timeouts={_backgroundCapture.DdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly}; relevant={_backgroundCapture.DdaRelevantFrames}",
