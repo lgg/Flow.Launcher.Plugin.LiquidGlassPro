@@ -559,8 +559,8 @@ for (int stage = 0; stage < quickBench.TotalStages; stage++)
     quickBench.ApplyCurrentTo(quickSettings);
     if (stage < 11) Check(quickSettings.BackgroundSource == BackgroundSourceMode.Auto && quickSettings.ExperimentalDdaExclusion, "Quick render mode requests verified DXGI");
     if (stage >= 19) Check(quickSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture && !quickSettings.ExperimentalDdaExclusion, "Quick optics preserves original capture");
-    for (int sample = 1; sample <= 9; sample++)
-        Check(quickBench.Add(start + (5 + sample) * 1000, 1, 50, 45, (50,16,20,33,1,0)) == (sample == 9), "Quick stage has nine measured seconds after warmup");
+    for (int quickSample = 1; quickSample <= 9; quickSample++)
+        Check(quickBench.Add(start + (5 + quickSample) * 1000, 1, 50, 45, (50,16,20,33,1,0)) == (quickSample == 9), "Quick stage has nine measured seconds after warmup");
     quickBench.CompleteStage();
     if (stage < 20) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
 }

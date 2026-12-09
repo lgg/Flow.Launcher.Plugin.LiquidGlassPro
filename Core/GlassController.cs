@@ -2044,7 +2044,7 @@ internal sealed class GlassController : IDisposable
                     benchmark.MarkFallback();
                     _benchmarkResults += $"Timed-out stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + Environment.NewLine;
                 }
-                CancelBenchmark("quick time limit", BenchmarkVisible);
+                CancelBenchmark(benchmark.CompletedStages == benchmark.TotalStages ? "complete" : "quick time limit", BenchmarkVisible);
                 return;
             }
             var action = PerformanceBenchmark.DecideQuery(visible, matches, benchmark.Paused,

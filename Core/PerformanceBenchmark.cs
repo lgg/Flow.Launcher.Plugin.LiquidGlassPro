@@ -274,7 +274,7 @@ internal sealed class PerformanceBenchmark
         return run;
     }
 
-    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? "Incomplete quick screening: " : "Quick screening only: ") + " compare render, capture and optics groups separately; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
+    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? "Incomplete quick screening: " : "Quick screening only: ") + "Compare render, capture and optics groups separately; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
         ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)
