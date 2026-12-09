@@ -103,7 +103,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Performance benchmark", "Eight modes, compact window; Enter starts/resumes, Esc pauses",
+        AddResult(tests, term, "Performance benchmark", "Ten modes, compact window; Enter starts/resumes, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });

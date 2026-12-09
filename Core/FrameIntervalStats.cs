@@ -19,11 +19,13 @@ internal sealed class FrameIntervalStats
         if (ms > 1000.0 / 30) _over33++;
         if (ms > 50) _over50++;
     }
-    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take()
+    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take() => Take(out _);
+    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take(out double[] sorted)
     {
-        var sorted = _values.AsSpan(0, _count).ToArray();
+        sorted = _values.AsSpan(0, _count).ToArray();
         Array.Sort(sorted);
-        double P(double p) => sorted.Length == 0 ? 0 : sorted[Math.Clamp((int)Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1)];
+        var samples = sorted;
+        double P(double p) => samples.Length == 0 ? 0 : samples[Math.Clamp((int)Math.Ceiling(p * samples.Length) - 1, 0, samples.Length - 1)];
         var result = (_count, P(.5), P(.95), P(.99), _over33, _over50);
         _count = _next = _over33 = _over50 = 0;
         return result;

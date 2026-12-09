@@ -22,7 +22,9 @@ internal sealed class PerformanceBenchmark
         new("wait+crop+direct", true, true, true, false, false),
         new("clock+crop+direct", false, true, true, true, false),
         new("async+crop+direct", false, true, true, false, true),
-        new("crop+direct+singlepoll", false, true, true, false, false, SinglePoll: true)
+        new("crop+direct+singlepoll", false, true, true, false, false, SinglePoll: true),
+        new("direct+singlepoll", false, false, true, false, false, SinglePoll: true),
+        new("crop+direct+singlepoll+clock", false, true, true, true, false, SinglePoll: true)
     };
     internal static readonly Mode[] SourceModes =
     {
@@ -36,6 +38,26 @@ internal sealed class PerformanceBenchmark
     private readonly List<Measurement> _measurements = new();
     private sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback, double? AgeP95);
     private readonly List<double> _p95 = new(), _p99 = new(), _ageP95 = new();
+    private readonly List<double> _stageIntervals = new(), _stageAges = new();
+    private const int MaxStageSamples = 8192;
+    private bool _rawIntervalsComplete = true, _rawAgesComplete = true;
+    private static bool AppendSamples(List<double> target, double[]? values, int expected)
+    {
+        if (values == null || values.Length != expected || values.Length > MaxStageSamples - target.Count ||
+            values.Any(value => !double.IsFinite(value) || value < 0)) return false;
+        target.AddRange(values);
+        return true;
+    }
+    private static double Percentile(List<double> values, double p)
+    {
+        if (values.Count == 0) return 0;
+        values.Sort();
+        return values[(int)Math.Ceiling(p * values.Count) - 1];
+    }
+    private bool HasStageIntervals => _rawIntervalsComplete && _stageIntervals.Count > 0;
+    private bool HasStageAges => _rawAgesComplete && _stageAges.Count > 0;
+    private double StageP95 => HasStageIntervals ? Percentile(_stageIntervals, .95) : Median(_p95);
+    private double? StageAgeP95 => HasStageAges ? Percentile(_stageAges, .95) : _ageP95.Count == 0 ? null : Median(_ageP95);
     private readonly HashSet<string> _backends = new();
     private double _sourceFrames, _producedFrames; private int _gateSkips;
     private double _seconds, _accepted, _optical;
@@ -69,16 +91,21 @@ internal sealed class PerformanceBenchmark
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
             .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
-    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null)
+    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null, double[]? rawIntervals = null, double[]? rawAges = null)
     {
         if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
         _seconds += seconds; _optical += optical; _accepted += accepted;
-        if (sourceAgeP95 is double age && double.IsFinite(age) && age >= 0) _ageP95.Add(age);
+        if (sourceAgeP95 is double age && double.IsFinite(age) && age >= 0)
+        {
+            _ageP95.Add(age);
+            _rawAgesComplete &= AppendSamples(_stageAges, rawAges, rawAges?.Length ?? 0);
+        }
         _sourceFrames += Math.Max(0, sourceFrames); _producedFrames += Math.Max(0, producedFrames); _gateSkips += Math.Max(0, gateSkips);
         if (!string.IsNullOrEmpty(backend)) _backends.Add(backend);
         if (intervals.Count > 0)
         {
             _p95.Add(intervals.P95); _p99.Add(intervals.P99);
+            _rawIntervalsComplete &= AppendSamples(_stageIntervals, rawIntervals, intervals.Count);
             _intervals += intervals.Count; _over33 += intervals.Over33; _over50 += intervals.Over50;
         }
         return _seconds >= 20;
@@ -88,11 +115,11 @@ internal sealed class PerformanceBenchmark
         if (values.Count == 0) return 0;
         values.Sort(); int n = values.Count; return (values[(n - 1) / 2] + values[n / 2]) / 2;
     }
-    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; median-window p95/p99={Median(_p95):F2}/{Median(_p99):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(_ageP95.Count == 0 ? "n/a" : Median(_ageP95).ToString("F2") + "ms")}; DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends)}";
+    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; {(HasStageIntervals ? "stage p50/p95/p99=" + Percentile(_stageIntervals, .5).ToString("F2") + "/" : "median-window p95/p99=")}{StageP95:F2}/{(HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99)):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(StageAgeP95 is double age ? age.ToString("F2") + "ms" : "n/a")} ({(HasStageAges ? "stage" : "median-window")}); DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends)}";
     internal string CompleteStage()
     {
         _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),
-            Median(_p95), _intervals, _over33, _fallback, _ageP95.Count == 0 ? null : Median(_ageP95)));
+            StageP95, _intervals, _over33, _fallback, StageAgeP95));
         return Summary();
     }
 
@@ -119,7 +146,7 @@ internal sealed class PerformanceBenchmark
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
             $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +
             $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}, ddasinglepoll {Flag(best.Mode.SinglePoll)}. " +
-            "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × median-window age P95 above 25ms (when available); verify visually.");
+            "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × age P95 above 25ms (when available); verify visually.");
     }
 
     internal string Recommendation() => BestChoice()?.Description ?? (_measurements.Count != TotalStages
@@ -134,6 +161,6 @@ internal sealed class PerformanceBenchmark
     internal void RestartStage(double now)
     {
         StartedAt = now; _seconds = _accepted = _optical = 0;
-        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); _ageP95.Clear(); _backends.Clear(); _sourceFrames = _producedFrames = 0; _gateSkips = 0;
+        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); _ageP95.Clear(); _stageIntervals.Clear(); _stageAges.Clear(); _rawIntervalsComplete = _rawAgesComplete = true; _backends.Clear(); _sourceFrames = _producedFrames = 0; _gateSkips = 0;
     }
 }

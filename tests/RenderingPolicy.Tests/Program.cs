@@ -446,7 +446,7 @@ Check(CommandRoute.Parse(" test   benchmark full repeat ").Scope == CommandScope
     CommandRoute.Parse("test benchmark full repeat").Term == "benchmark full repeat" &&
     CommandRoute.Parse("benchmark").Scope == CommandScope.Legacy && CommandRoute.Parse("").Scope == CommandScope.Root, "Test namespace and legacy compatibility");
 var repeatedBench = new PerformanceBenchmark(0, 2);
-Check(repeatedBench.TotalStages == 16 && repeatedBench.Remaining(0) == 400, "Two-cycle duration and stage count");
+Check(repeatedBench.TotalStages == 20 && repeatedBench.Remaining(0) == 500, "Two-cycle duration and stage count");
 for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
 {
     double start = repeatedBench.StartedAt;
@@ -455,8 +455,8 @@ for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
         repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
     repeatedBench.CompleteStage();
     bool advanced = repeatedBench.Advance(start + 25000);
-    if (stage == 7) Check(repeatedBench.Current.Name == "crop+direct+singlepoll", "Second cycle reverses order");
-    Check(advanced == (stage < 15), "Repeated run advances exact stage count");
+    if (stage == 9) Check(repeatedBench.Current.Name == "crop+direct+singlepoll+clock", "Second cycle reverses order");
+    Check(advanced == (stage < repeatedBench.TotalStages - 1), "Repeated run advances exact stage count");
 }
 Check(repeatedBench.Recommendation().Contains("Recommended (not applied): direct"), "Complete repeated benchmark recommends best measured configuration");
 var winningChoice = repeatedBench.BestChoice();
@@ -494,6 +494,18 @@ Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current
 var ageBench = new PerformanceBenchmark(0);
 for (int i = 6; i <= 25; i++) ageBench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0), 35, 48, 47, 2, "DXGI");
 Check(ageBench.CompleteStage().Contains("age P95=35") && ageBench.Summary().Contains("GPU gate skips=40"), "Age, source and contention metrics are recorded");
+var distributionBench = new PerformanceBenchmark(0);
+for (int second = 6; second <= 25; second++)
+{
+    double[] raw = second == 6 ? Enumerable.Repeat(100d, 60).ToArray() : Enumerable.Repeat(10d, 20).ToArray();
+    distributionBench.Add(second * 1000, 1, raw.Length, raw.Length,
+        (raw.Length, raw[0], raw[0], raw[0], second == 6 ? raw.Length : 0, second == 6 ? raw.Length : 0), raw[0],
+        rawIntervals: raw, rawAges: raw);
+}
+Check(distributionBench.Summary().Contains("stage p50/p95/p99=10") && distributionBench.Summary().Contains("/100") &&
+    distributionBench.Summary().Contains("age P95=100"), "Stage percentiles weight individual frames instead of windows");
+distributionBench.RestartStage(30000);
+Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

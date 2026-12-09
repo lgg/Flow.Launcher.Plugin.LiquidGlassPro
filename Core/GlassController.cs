@@ -2027,7 +2027,7 @@ internal sealed class GlassController : IDisposable
     }
 
     private void RecordBenchmark(double now, double seconds, int optical, int accepted,
-        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95)
+        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95, double[] rawIntervals, double[] rawAges)
     {
         var benchmark = _benchmark;
         if (benchmark == null || benchmark.Paused || !_benchmarkModeApplied || _benchmarkAdvanceQueued ||
@@ -2059,7 +2059,7 @@ internal sealed class GlassController : IDisposable
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)))) benchmark.MarkFallback();
         if (!benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
-            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend)) return;
+            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges)) return;
         string summary = $"stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + $"; position={bounds.Left},{bounds.Top}";
         Trace("BENCHMARK", summary);
         _benchmarkResults += summary + Environment.NewLine;
@@ -2083,14 +2083,14 @@ internal sealed class GlassController : IDisposable
         _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; GPU gate skips={_gpuGateSkips - _lastGpuGateSkips}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms; geometry samples={_geometrySamples}; cache hits={_geometryCacheHits}; geometry avg/max={(_pipelineSamples == 0 ? 0 : _geometryMs / _pipelineSamples):F2}/{_geometryMax:F2}ms; drain avg/max={(_pipelineSamples == 0 ? 0 : _drainMs / _pipelineSamples):F2}/{_drainMax:F2}ms";
         Trace("PACING", _lastPacingSample);
         Trace("DWM", _dwmRate);
-        var intervalSample = _presentationIntervals.Take();
-        var ageSample = _sourceAge.Take();
+        var intervalSample = _presentationIntervals.Take(out var rawIntervals);
+        var ageSample = _sourceAge.Take(out var rawAges);
         Trace("FRAME-TIMING", $"optical submissions {FrameIntervalStats.Format(intervalSample)}; primary source age at submission {FrameIntervalStats.Format(ageSample)}; direct samples={_gpuRenderer.DirectSamples}; {_gpuRenderer.DirectViewDiagnostics}; compact={_ddaCompact}; async={_gpuRenderer.AsyncDiagnostics}; compositor clock={_settings.ExperimentalCompositionPacing}");
         if (_ddaVerified) Trace("DDA-OUTPUTS", _backgroundCapture.DdaInputSample);
         Trace("GPU-COPY", _gpuRenderer.TakeCopyTiming());
         Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
         TrimBackgroundRate(_backgroundUpdates, now); TrimBackgroundRate(_backgroundChanges, now);
-        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null);
+        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null, rawIntervals, rawAges);
         ResetPacingCounters();
         _fpsFrames = 0;
         _fpsStart = now;
@@ -2161,7 +2161,8 @@ internal sealed class GlassController : IDisposable
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",
             $"Display modes: {_displayRates}",
-            $"DWM timing: {_dwmRate}",
+            $"DWM timing (system-wide, not plugin scanout): {_dwmRate}",
+            "Independently attributable displayed FPS: N/A (WPF D3DImage has no plugin scanout attribution).",
             $"DXGI native acquisitions: desktop={_backgroundCapture.DdaDesktopFrames}; accumulated={_backgroundCapture.DdaAccumulatedFrames}; timeouts={_backgroundCapture.DdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly}; relevant={_backgroundCapture.DdaRelevantFrames}",
             $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; surface allocations: {_gpuRenderer.SurfaceAllocations}; surface cache hits: {_gpuRenderer.SurfaceCacheHits}; capture texture allocations: {_gpuRenderer.CaptureAllocations}; capture texture cache hits: {_gpuRenderer.CaptureCacheHits}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
             $"GPU error: {(_gpuError.Length > 0 ? _gpuError : _gpuRenderer.LastFailure)}",

@@ -128,7 +128,7 @@ The guarded WGC monitor experiment is available from Windows 10 2004 onward but 
 | `lg` | Basic controls |
 | `lg settings` / `lg settings open` | Settings commands / graphical settings |
 | `lg test` | Diagnostics and benchmarks |
-| `lg test benchmark [full] [repeat]` | DXGI tuning (eight stages per cycle) |
+| `lg test benchmark [full] [repeat]` | DXGI tuning (ten stages per cycle, including direct+singlepoll and crop+direct+singlepoll+clock) |
 | `lg test benchmark sources [repeat]` | Compare automatic, WGC windows and guarded WGC monitor |
 | `lg test benchmark pause` / `resume` / `stop` | Pause, resume or explicitly discard unfinished run |
 | `lg test last` | Last completed report |
