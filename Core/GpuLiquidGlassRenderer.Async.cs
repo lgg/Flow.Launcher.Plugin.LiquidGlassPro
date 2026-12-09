@@ -14,7 +14,7 @@ internal sealed partial class GpuLiquidGlassRenderer
 {
     private readonly record struct AsyncFrameKey(PixelRegion Window, long SettingsRevision);
     private AsyncOpticalStage? _asyncOptical, _retiringAsync;
-    private bool _asyncFailed;
+    private bool _asyncFailed, _asyncOptimized;
     internal bool AsyncTrialFailed => _asyncFailed || _asyncOptical?.Failed == true;
     internal string AsyncDiagnostics => _asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive");
 
@@ -29,9 +29,11 @@ internal sealed partial class GpuLiquidGlassRenderer
     }
 
     private bool TryRenderAsync(AsyncFrameKey key, DesktopSnapshot snapshot, PixelRegion crop, float blurPx,
-        Vector4 inputUv, LiquidGlassParamsCB glass, out bool result)
+        Vector4 inputUv, LiquidGlassParamsCB glass, bool requestOptimized, out bool result)
     {
         result = false;
+        bool optimized = requestOptimized && _optimizedGlassPS != null && _optimizedGlassBytecode != null;
+        if (_asyncOptical != null && _asyncOptimized != optimized) StopAsyncOptical();
         if (_retiringAsync != null)
         {
             if (!_retiringAsync.CleanupComplete) return false;
@@ -40,7 +42,8 @@ internal sealed partial class GpuLiquidGlassRenderer
         if (_asyncFailed) return false;
         try
         {
-            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, _glassBytecode!, _journal, _gpuAccess);
+            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess);
+            _asyncOptimized = optimized;
             var stage = _asyncOptical;
             if (stage.Failed || stage.BusyAgeMs >= 250)
                 throw new InvalidOperationException(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.");
@@ -78,6 +81,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
             image.AddDirtyRect(new Int32Rect(0, 0, _outW, _outH));
             _presentedFrames++; LastPresentedSourceAt = frame.SourceAt;
+            OpticsStatus = optimized ? "Optimized" : requestOptimized ? "Original (optimized unavailable)" : "Original";
             _lastSubmitMs = frame.SubmitMs;
             result = true;
             return true;

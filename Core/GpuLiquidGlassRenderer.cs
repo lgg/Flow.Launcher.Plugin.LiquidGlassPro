@@ -69,7 +69,11 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
 
     private ID3D11VertexShader? _fullscreenVS;
     private ID3D11PixelShader? _blurPS;
-    private ID3D11PixelShader? _liquidGlassPS;
+    private ID3D11PixelShader? _liquidGlassPS, _optimizedGlassPS;
+    private byte[]? _optimizedGlassBytecode;
+    private bool _optimizedCompileAttempted;
+    internal bool OptimizedOpticsAvailable => _optimizedGlassPS != null;
+    internal string OpticsStatus { get; private set; } = "Original";
     private ID3D11SamplerState? _linearClamp;
     private ID3D11Buffer? _blurCB;
     private ID3D11Buffer? _glassCB;
@@ -456,6 +460,19 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _fullscreenVS = _dev11!.CreateVertexShader(vsBytes);
         _blurPS = _dev11.CreatePixelShader(blurBytes);
         _liquidGlassPS = _dev11.CreatePixelShader(glassBytes);
+        // Original is independently buildable. A failed experiment cannot
+        // disable the renderer or replace the reference shader.
+        try
+        {
+            if (!_optimizedCompileAttempted)
+            {
+                _optimizedCompileAttempted = true;
+                _optimizedGlassBytecode = ShaderCompiler.CompileEmbeddedHlsl(res, "LiquidGlassOptimizedPS", "ps_5_0", out var optimizedError);
+                if (_optimizedGlassBytecode == null) _journal.Write("GPU-WARN", "Optimized optics unavailable: " + optimizedError);
+            }
+            if (_optimizedGlassBytecode != null) _optimizedGlassPS = _dev11.CreatePixelShader(_optimizedGlassBytecode);
+        }
+        catch (Exception ex) { _journal.Write("GPU-WARN", "Optimized optics unavailable: " + ex.Message); }
         return true;
     }
 
@@ -691,7 +708,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             var key = new AsyncFrameKey(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), settingsRevision);
             var glass = BuildGlassParams(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings,
                 blurPx > .25f ? IdentityUv : inputUv, blurPx > .25f ? new Vector2(.5f / _blurW, .5f / _blurH) : new Vector2(.5f / capW, .5f / capH), _sampledLuminance);
-            if (TryRenderAsync(key, snapshot!, capture, blurPx, inputUv, glass, out bool asyncResult)) return asyncResult;
+            if (TryRenderAsync(key, snapshot!, capture, blurPx, inputUv, glass, settings.ExperimentalOptimizedOptics, out bool asyncResult)) return asyncResult;
         }
         else { StopAsyncOptical(); if (!settings.ExperimentalAsyncOptical) _asyncFailed = false; }
         bool blurChanged = !_blurValid || changed || Math.Abs(blurPx - _lastBlurPx) > 0.001f;
@@ -968,7 +985,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             blurPx > 0.25f ? IdentityUv : inputUv, blurPx > 0.25f ? new Vector2(.5f / _blurW, .5f / _blurH) : new Vector2(.5f / capW, .5f / capH));
         ctx.RSSetViewport(0, 0, winW, winH);
         ctx.OMSetRenderTargets(_opticalRtv!);
-        ctx.PSSetShader(_liquidGlassPS);
+        bool optimized = settings.ExperimentalOptimizedOptics && _optimizedGlassPS != null;
+        ctx.PSSetShader(optimized ? _optimizedGlassPS : _liquidGlassPS);
+        OpticsStatus = optimized ? "Optimized" : settings.ExperimentalOptimizedOptics ? "Original (optimized unavailable)" : "Original";
         ctx.PSSetConstantBuffer(0, _glassCB);
         ctx.PSSetShaderResource(0, blurPx > 0.25f ? _blurVSrv! : input);
         ctx.Draw(3, 0);
@@ -1256,6 +1275,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             _fullscreenVS?.Dispose(); _fullscreenVS = null;
             _blurPS?.Dispose(); _blurPS = null;
             _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
+        _optimizedGlassPS?.Dispose(); _optimizedGlassPS = null;
             _passTimer.Dispose(); _uploadTimer.Dispose(); _sharedCopyTimer.Dispose();
         _uploadCpu.Take(); _sharedCopyCpu.Take();
             _ctx11?.Dispose(); _ctx11 = null;
@@ -1369,6 +1389,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _fullscreenVS?.Dispose(); _fullscreenVS = null;
         _blurPS?.Dispose(); _blurPS = null;
         _liquidGlassPS?.Dispose(); _liquidGlassPS = null;
+        _optimizedGlassPS?.Dispose(); _optimizedGlassPS = null;
 
         _passTimer.Dispose();
         _dev9?.Dispose(); _dev9 = null;

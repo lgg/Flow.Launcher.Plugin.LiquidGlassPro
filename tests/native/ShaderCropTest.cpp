@@ -37,7 +37,9 @@ static void compare(const std::vector<unsigned char>&a,const std::vector<unsigne
 int main(){try{
     ComPtr<ID3D11Device>d;ComPtr<ID3D11DeviceContext>c;check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&d,nullptr,&c));
     auto vsc=compile("FullscreenVS","vs_5_0"),bc=compile("SeparableBlurPS","ps_5_0"),gc=compile("LiquidGlassPS","ps_5_0");
-    ComPtr<ID3D11VertexShader>vs;ComPtr<ID3D11PixelShader>blur,glass,legacyBlur,legacyGlass;
+    ComPtr<ID3D11VertexShader>vs;ComPtr<ID3D11PixelShader>blur,glass,legacyBlur,legacyGlass,optimizedGlass;
+    auto ogc=compile("LiquidGlassOptimizedPS","ps_5_0");
+    check(d->CreatePixelShader(ogc->GetBufferPointer(),ogc->GetBufferSize(),nullptr,&optimizedGlass));
     auto lbc=compile("SeparableBlurPS","ps_5_0",true),lgc=compile("LiquidGlassPS","ps_5_0",true);
     check(d->CreatePixelShader(lbc->GetBufferPointer(),lbc->GetBufferSize(),nullptr,&legacyBlur));check(d->CreatePixelShader(lgc->GetBufferPointer(),lgc->GetBufferSize(),nullptr,&legacyGlass));
     check(d->CreateVertexShader(vsc->GetBufferPointer(),vsc->GetBufferSize(),nullptr,&vs));check(d->CreatePixelShader(bc->GetBufferPointer(),bc->GetBufferSize(),nullptr,&blur));check(d->CreatePixelShader(gc->GetBufferPointer(),gc->GetBufferSize(),nullptr,&glass));
@@ -63,6 +65,14 @@ int main(){try{
             GlassCB g{};g.size[0]=24;g.size[1]=16;g.padding[0]=g.padding[1]=4;g.capture[0]=w;g.capture[1]=h;g.corner=5;g.bezel=8;g.slab=7;g.index=1.5168f;g.disp=6.16f;g.saturation=1.3f;g.slope=.58f;g.intercept=.1333f;g.rim=1.19f;g.scrim[0]=g.scrim[1]=.1333f;g.scrim[2]=.149f;g.scrim[3]=.4f;g.sweep=.5f;g.intensity=.24f;g.width=.22f;g.gloss=.16f;
             if(radius>.25f){g.map[2]=g.map[3]=1;g.half[0]=.5f/bw;g.half[1]=.5f/bh;}else{std::copy(map,map+4,g.map);g.half[0]=.5f/w;g.half[1]=.5f/h;}
             draw(c.Get(),result,input,direct?glass.Get():legacyGlass.Get(),glassCB.Get(),&g);out[direct]=readback(d.Get(),c.Get(),result);
+            if(direct){
+                for(float corner:{0.f,2.f,5.f,12.f})for(float dispersion:{0.f,6.16f,20.f}){
+                    g.corner=corner;g.disp=dispersion;
+                    draw(c.Get(),result,input,glass.Get(),glassCB.Get(),&g);auto reference=readback(d.Get(),c.Get(),result);
+                    draw(c.Get(),result,input,optimizedGlass.Get(),glassCB.Get(),&g);auto optimized=readback(d.Get(),c.Get(),result);
+                    compare(reference,optimized,"Original vs optimized optics (BGRA8 channel tolerance 3)");
+                }
+            }
         }
         char label[64];sprintf_s(label,"blur %.1f direct vs cropped",radius);compare(out[0],out[1],label);
     }

@@ -79,6 +79,7 @@ public sealed class PluginSettings
     }
     internal PluginSettings Copy() => (PluginSettings)MemberwiseClone();
     public bool ExperimentalAsyncOptical { get; set; } = false;
+    public bool ExperimentalOptimizedOptics { get; set; } = false;
     public bool ExperimentalCompositionPacing { get; set; } = false;
     public bool TraceDispatcherOperations { get; set; } = false;
     public bool AutoSyncTheme { get; set; } = true;
