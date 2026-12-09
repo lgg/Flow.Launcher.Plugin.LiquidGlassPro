@@ -65,6 +65,13 @@ jobs:
           Copy-Item "$dir/DirectCompositionNative.dll" "$dir/wpf-host/"
           Compress-Archive "$dir/wpf-host/*" "$dir/DirectCompositionWpfHost.zip" -Force
 
+      - name: Profiling evidence policy and optional tools package
+        shell: pwsh
+        run: |
+          & ./experiments/Profiling/Collect-RenderingProfile.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'Profiling policy checks failed' }
+          Compress-Archive -Path 'experiments/Profiling/*' -DestinationPath "$env:RUNNER_TEMP/liquidglass-native/LiquidGlassProfiling.zip" -Force
+
       - name: Restore dependencies
         run: dotnet restore Flow.Launcher.Plugin.LiquidGlassPro.csproj
 
@@ -102,6 +109,7 @@ jobs:
             Flow.Launcher.Plugin.LiquidGlassPro.zip
             ${{ runner.temp }}/liquidglass-native/DirectCompositionProbe.exe
             ${{ runner.temp }}/liquidglass-native/DirectCompositionWpfHost.zip
+            ${{ runner.temp }}/liquidglass-native/LiquidGlassProfiling.zip
           body_path: ${{ steps.version.outputs.notes }}
           generate_release_notes: true
         env:
