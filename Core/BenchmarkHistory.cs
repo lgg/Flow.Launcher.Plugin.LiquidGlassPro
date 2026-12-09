@@ -111,7 +111,66 @@ internal static class BenchmarkHistory
 
     internal sealed record Export(int Version, DateTimeOffset CompletedAt, string PluginVersion, string Profile,
         int Width, int Height, double Dpi, bool Relocated, string Recommendation, long QpcFrequency,
-        PerformanceBenchmark.Measurement[] Stages, string? Diagnostics = null, int WarmupSeconds = 5, int MeasurementSeconds = 20, int PlannedStages = 0, string CompletionReason = "complete");
+        PerformanceBenchmark.Measurement[] Stages, string? Diagnostics = null, int WarmupSeconds = 5, int MeasurementSeconds = 20, int PlannedStages = 0, string CompletionReason = "complete", string? WorkloadKey = null, string? Comparison = null);
+
+    internal static string CompareAndRemember(string root, Export report)
+    {
+        string baseline = BaselineDrift(report);
+        if (!Comparable(report))
+            return baseline + Environment.NewLine + "Previous-run comparison unavailable: incomplete, relocated or missing workload identity.";
+        // Profile comes from a fixed internal set; keep separate histories for distinct workloads.
+        string name = "comparison-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(report.Profile))) + ".json";
+        var previous = ReadJson<Export>(root, name);
+        string comparison = Compare(report, previous);
+        if (!WriteJson(root, name, report with { Comparison = null }))
+            comparison += Environment.NewLine + "Could not retain comparison history.";
+        return baseline + Environment.NewLine + comparison;
+    }
+
+    private static bool Comparable(Export r) => r.CompletionReason == "complete" && !r.Relocated &&
+        !string.IsNullOrWhiteSpace(r.WorkloadKey) && r.Stages is { Length: > 0 } &&
+        r.Stages.Length == r.PlannedStages;
+
+    private static bool Usable(PerformanceBenchmark.Measurement? m) => m != null && !m.Fallback &&
+        m.Seconds > 0 && m.Intervals > 0 && m.Windows is { Length: > 0 } &&
+        double.IsFinite(m.UniqueRate) && double.IsFinite(m.P95) && m.UniqueRate > 0 && m.P95 > 0;
+
+    private static string Delta(double current, double previous) =>
+        previous > 0 && double.IsFinite(current) && double.IsFinite(previous)
+            ? ((current / previous - 1) * 100).ToString("+0.0;-0.0;0.0", System.Globalization.CultureInfo.InvariantCulture) + "%"
+            : "n/a";
+
+    internal static string BaselineDrift(Export report)
+    {
+        var first = report.Stages?.FirstOrDefault(s => s?.Mode.Name == "baseline");
+        var last = report.Stages?.LastOrDefault(s => s?.Mode.Name == "baseline-repeat");
+        if (last == null) return "Baseline drift: no repeated baseline.";
+        if (!Usable(first) || !Usable(last) || first!.Actual != last.Actual || first.StagePercentiles != last.StagePercentiles)
+            return "Baseline drift: unavailable (fallback or incompatible samples).";
+        return $"Baseline drift (last vs first): distinct sources {Delta(last.UniqueRate, first.UniqueRate)}, P95 {Delta(last.P95, first.P95)}. Inspect large drift before interpreting rankings.";
+    }
+
+    internal static string Compare(Export current, Export? previous)
+    {
+        if (previous == null || !Comparable(current) || !Comparable(previous) ||
+            current.Profile != previous.Profile || current.WorkloadKey != previous.WorkloadKey ||
+            current.Width != previous.Width || current.Height != previous.Height || current.Dpi != previous.Dpi ||
+            current.WarmupSeconds != previous.WarmupSeconds || current.MeasurementSeconds != previous.MeasurementSeconds ||
+            current.PlannedStages != previous.PlannedStages)
+            return "Previous-run comparison unavailable: no compatible complete report. Keep background workload equivalent.";
+        var lines = new List<string> { $"Previous-run comparison vs {previous.PluginVersion} ({previous.CompletedAt:O}); same recorded context, not proof of identical background workload. Positive P95 means slower." };
+        for (int i = 0; i < current.Stages.Length; i++)
+        {
+            var a = current.Stages[i]; var b = previous.Stages[i];
+            if (!Usable(a) || !Usable(b) || a.Mode != b.Mode || a.Actual != b.Actual || a.StagePercentiles != b.StagePercentiles)
+                continue;
+            static double Cpu(PerformanceBenchmark.Measurement m) => m.Windows!.All(w => w.ProcessCpuMs.HasValue)
+                ? m.Windows.Sum(w => w.ProcessCpuMs!.Value) / (1000 * m.Seconds) : double.NaN;
+            lines.Add($"{a.Mode.Name}: distinct sources {Delta(a.UniqueRate, b.UniqueRate)}, P95 {Delta(a.P95, b.P95)}, P99 {Delta(a.P99, b.P99)}, CPU {Delta(Cpu(a), Cpu(b))}");
+        }
+        if (lines.Count == 1) lines.Add("No valid matching stages.");
+        return string.Join(Environment.NewLine, lines);
+    }
 
     internal static bool SaveExport(string root, Export report)
     {

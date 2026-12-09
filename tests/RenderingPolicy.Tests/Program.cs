@@ -564,6 +564,41 @@ Check(RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, Arr
 Check(RenderingPolicy.PreflightPresentation(false,true,2) && !RenderingPolicy.PreflightPresentation(false,true,1) &&
     !RenderingPolicy.PreflightPresentation(true,true,10) && !RenderingPolicy.PreflightPresentation(false,false,10), "Preflight only after contention with a steady existing surface");
 Check(!RenderingPolicy.YieldToCompositor(0) && !RenderingPolicy.YieldToCompositor(1) && RenderingPolicy.YieldToCompositor(2), "Pulse yields to WPF only after repeated lease contention");
+foreach (var profile in new[] { "key", "smoke" })
+{
+    var shortRun = new PerformanceBenchmark(0, quick: true, screening: profile);
+    int count = profile == "key" ? 12 : 4;
+    int seconds = profile == "key" ? 9 : 7;
+    int duration = count * (3 + seconds);
+    Check(shortRun.TotalStages == count && shortRun.Remaining(0) == duration &&
+        shortRun.LimitSeconds == (profile == "key" ? 180 : 60), "Short profile schedule and deadline");
+    Check(shortRun.TimerStatus(0, false, true, shortRun.LimitSeconds * 1000).Contains(PerformanceBenchmark.FormatDuration(duration)), "Short timer shows total");
+    var names = new List<string>();
+    for (int stage = 0; stage < count; stage++)
+    {
+        double start = stage * (3 + seconds) * 1000d;
+        names.Add(shortRun.Current.Name);
+        var options = new PluginSettings { BackgroundSource = BackgroundSourceMode.WindowGraphicsCapture };
+        shortRun.ApplyCurrentTo(options);
+        if (shortRun.CurrentOptics)
+            Check(options.DdaDirect && options.DdaSinglePoll && options.BackgroundSource == BackgroundSourceMode.Auto &&
+                options.ExperimentalOptimizedOptics == shortRun.Current.OptimizedOptics, "Matched optics use identical capture settings");
+        Check(!shortRun.Add(start + 3000, 1, 50, 45, (50,16,20,33,1,0)), "Warmup excluded");
+        for (int sample = 1; sample <= seconds; sample++)
+            Check(shortRun.Add(start + (3 + sample) * 1000, 1, 50, 45, (50,16,20,33,1,0)) == (sample == seconds), "Short stage retains full measurement window");
+        shortRun.CompleteStage();
+        if (stage < count - 1)
+        {
+            Check(shortRun.Advance(start + (3 + seconds) * 1000), "Short stage advances");
+            var restoredShort = PerformanceBenchmark.Restore(shortRun.CaptureCheckpoint(), 0);
+            Check(restoredShort?.ScreeningProfile == profile && restoredShort.Index == stage + 1 &&
+                restoredShort.TotalStages == count && restoredShort.Paused, "Short checkpoint retains profile");
+        }
+    }
+    Check(names.Distinct().Count() == count && names[0] == "baseline" && names[^1] == "baseline-repeat" &&
+        shortRun.Remaining(duration * 1000) == 0 && shortRun.BestChoice() == null, "Short screening repeats baseline and never auto-applies");
+    Check(PerformanceBenchmark.Restore(shortRun.CaptureCheckpoint() with { Screening = "invalid" }, 0) == null, "Unknown profile rejected");
+}
 var quickBench = new PerformanceBenchmark(0, quick: true);
 Check(quickBench.TotalStages == 23 && quickBench.Remaining(0) == 322 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 23 modes within six minutes nominally");
 Check(quickBench.TimerStatus(0, false, true, 350000).StartsWith("Total ~05:22 · limit 05:50"), "Setup displays total and deadline");

@@ -1836,7 +1836,7 @@ internal sealed class GlassController : IDisposable
         _previousRoiFrames = _backgroundCapture.DirectRoiFrames;
     }
 
-    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false)
+    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false, string? screening = null)
     {
         // Run after Flow has finished executing the selected search result.
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
@@ -1866,7 +1866,7 @@ internal sealed class GlassController : IDisposable
             }
             _benchmarkOriginal = _settings;
             _benchmarkContext = BenchmarkHistory.ContextKey(_settings, sources, optics, quick);
-            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources, optics, quick);
+            _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources, optics, quick, screening);
             _benchmarkFull = full;
             _benchmarkWindow = _benchmarkStageWindow = _benchmarkMonitorBounds = default;
             _benchmarkDpi = 0; _benchmarkAdapter = ""; _benchmarkRelocated = false; _benchmarkResults = ""; _benchmarkReport = "Running";
@@ -1941,7 +1941,7 @@ internal sealed class GlassController : IDisposable
     {
         _benchmarkAwaitingQuery = true;
         _benchmarkQueryDeadline = _frameClock.Elapsed.TotalMilliseconds + 3000;
-        if (_benchmark?.Quick == true) _quickDeadline = _frameClock.Elapsed.TotalMilliseconds + PerformanceBenchmark.QuickLimitSeconds * 1000;
+        if (_benchmark is { Quick: true } screeningRun) _quickDeadline = _frameClock.Elapsed.TotalMilliseconds + screeningRun.LimitSeconds * 1000;
         try { _api.ChangeQuery(_benchmarkQuery, true); }
         catch (Exception ex)
         {
@@ -2177,15 +2177,20 @@ internal sealed class GlassController : IDisposable
             }
             _benchmarkResults += (_benchmarkRelocated ? "Recommendation unavailable: window position changed; compare stages only if the background workload was equivalent." : _benchmark.Recommendation()) + Environment.NewLine;
             _lastCompletedBenchmark = $"{DateTimeOffset.UtcNow:O}; {typeof(GlassController).Assembly.GetName().Version}; " +
-                $"requested profile={(_benchmark.Quick ? "quick-" : "")}{(_benchmarkFull ? "full" : "compact")}; actual window={_benchmarkWindow.Right - _benchmarkWindow.Left}x{_benchmarkWindow.Bottom - _benchmarkWindow.Top}; stages={_benchmark.CompletedStages}/{total}; outcome={reason}" +
+                $"requested profile={(_benchmark.Quick ? _benchmark.ScreeningProfile + "-" : "")}{(_benchmarkFull ? "full" : "compact")}; actual window={_benchmarkWindow.Right - _benchmarkWindow.Left}x{_benchmarkWindow.Bottom - _benchmarkWindow.Top}; stages={_benchmark.CompletedStages}/{total}; outcome={reason}" +
                 Environment.NewLine + _benchmarkResults;
-            if (!BenchmarkHistory.Save(_journal.RootPath, _lastCompletedBenchmark))
-                Trace("BENCHMARK", "Completed report could not be saved to disk; kept in memory.");
             var export = new BenchmarkHistory.Export(1, DateTimeOffset.UtcNow,
                 typeof(GlassController).Assembly.GetName().Version?.ToString() ?? "unknown",
-                (_benchmark.Quick ? "quick" : _benchmark.Optics ? "optics" : _benchmark.Sources ? "sources" : "render") + (_benchmarkFull ? "-full" : "-compact"),
+                (_benchmark.Quick ? _benchmark.ScreeningProfile : _benchmark.Optics ? "optics" : _benchmark.Sources ? "sources" : "render") + (_benchmarkFull ? "-full" : "-compact"),
                 _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top,
-                _benchmarkDpi, _benchmarkRelocated, _benchmarkRelocated ? "Unavailable: relocated" : _benchmark.Recommendation(), Stopwatch.Frequency, _benchmark.Measurements, _benchmark.Quick ? CaptureQuickDiagnostics() : null, _benchmark.WarmupSeconds, _benchmark.MeasurementSeconds, total, reason);
+                _benchmarkDpi, _benchmarkRelocated, _benchmarkRelocated ? "Unavailable: relocated" : _benchmark.Recommendation(), Stopwatch.Frequency, _benchmark.Measurements, _benchmark.Quick ? CaptureQuickDiagnostics() : null, _benchmark.WarmupSeconds, _benchmark.MeasurementSeconds, total, reason,
+                WorkloadKey: $"{_benchmarkContext}|{_benchmarkAdapter}|{_benchmarkWindow}|{_benchmarkMonitorBounds}");
+            string comparison = BenchmarkHistory.CompareAndRemember(_journal.RootPath, export);
+            export = export with { Comparison = comparison };
+            _lastCompletedBenchmark += Environment.NewLine + comparison;
+            _benchmarkResults += comparison + Environment.NewLine;
+            if (!BenchmarkHistory.Save(_journal.RootPath, _lastCompletedBenchmark))
+                Trace("BENCHMARK", "Completed report could not be saved to disk; kept in memory.");
             if (!BenchmarkHistory.SaveExport(_journal.RootPath, export))
                 Trace("BENCHMARK", "JSON/CSV export could not be saved completely.");
         }
@@ -2261,6 +2266,9 @@ internal sealed class GlassController : IDisposable
         }
         if (benchmark.CurrentOptics && (active?.IsLive != true || !_activeBackend.StartsWith("Direct3D 11 Liquid Glass", StringComparison.Ordinal) ||
             _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback("requested optics path or live capture unavailable");
+        if (benchmark.ShortScreening && benchmark.CurrentOptics &&
+            (active?.IsDda != true || !_gpuRenderer.IsDirectSampling || active.IsDirectRoi))
+            benchmark.MarkFallback("matched optics capture path unavailable");
         if (benchmark.CurrentSources && (active?.IsLive != true || active.IsPartial ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)) ||

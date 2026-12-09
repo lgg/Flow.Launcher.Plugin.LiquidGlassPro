@@ -59,22 +59,41 @@ internal sealed class PerformanceBenchmark
         new("original-optics", false, false, false, false, false, OptimizedOptics: false),
         new("optimized-optics", false, false, false, false, false, OptimizedOptics: true)
     };
+    private static readonly Mode[] KeyModes =
+    {
+        Modes[0], Modes[3], Modes[7], Modes[9], Modes[6], Modes[10],
+        QuickCandidates[0], QuickCandidates[1], SourceModes[2],
+        OpticsModes[0], OpticsModes[1], Modes[0] with { Name = "baseline-repeat" }
+    };
+    private static readonly Mode[] SmokeModes =
+    {
+        Modes[0], Modes[7], QuickCandidates[0], Modes[0] with { Name = "baseline-repeat" }
+    };
     internal static Mode[] ProfileModes(bool sources, bool optics) => optics ? OpticsModes : sources ? SourceModes : Modes;
     private readonly Mode[] _schedule;
     private readonly int _modeCount;
     internal bool Sources { get; }
     internal bool Optics { get; }
     internal bool Quick { get; }
-    internal bool CurrentSources => Sources || (Quick && Index >= QuickRenderCount && Index < QuickRenderCount + SourceModes.Length);
-    internal bool CurrentOptics => Optics || (Quick && Index >= QuickRenderCount + SourceModes.Length);
+    internal string ScreeningProfile { get; }
+    internal bool ShortScreening => ScreeningProfile is "key" or "smoke";
+    internal bool CurrentSources => Sources || (ShortScreening ? Current.Source != BackgroundSourceMode.Auto : Quick && Index >= QuickRenderCount && Index < QuickRenderCount + SourceModes.Length);
+    internal bool CurrentOptics => Optics || (ShortScreening ? Current.OptimizedOptics.HasValue : Quick && Index >= QuickRenderCount + SourceModes.Length);
+    internal int LimitSeconds => ScreeningProfile switch { "key" => 180, "smoke" => 60, _ => QuickLimitSeconds };
     internal const int QuickLimitSeconds = 350;
     internal const int QuickGeometrySettleMs = 1000;
     internal static bool GeometryInvalid(bool compatible, bool stageMatches, bool adapterMatches, double motionAgeMs, double sampleSeconds) =>
         !compatible || !stageMatches || !adapterMatches || motionAgeMs < Math.Max(300, sampleSeconds * 1000);
-    internal int WarmupSeconds => 5;
-    internal int MeasurementSeconds => Quick ? 9 : 20;
+    internal int WarmupSeconds => ShortScreening ? 3 : 5;
+    internal int MeasurementSeconds => ScreeningProfile == "smoke" ? 7 : Quick ? 9 : 20;
     internal void ApplyCurrentTo(PluginSettings settings)
     {
+        if (ShortScreening && CurrentOptics)
+        {
+            // Both shader stages explicitly use the same capture configuration.
+            Modes[7].ApplyTo(settings, true);
+            settings.ExperimentalDdaExclusion = true;
+        }
         Current.ApplyTo(settings, CurrentSources || (Quick && !CurrentOptics));
         if (Quick && !CurrentOptics)
         {
@@ -180,11 +199,20 @@ internal sealed class PerformanceBenchmark
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => _schedule[Index];
-    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false, bool quick = false)
+    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false, bool quick = false, string? screening = null)
     {
+        if (screening != null && (!quick || screening is not ("quick" or "key" or "smoke")))
+            throw new ArgumentException("Invalid screening profile.", nameof(screening));
+        ScreeningProfile = quick ? screening ?? "quick" : "";
         if (quick && (sources || optics || cycles != 1)) throw new ArgumentException("Quick is a single combined cycle.");
         StartedAt = now; Sources = sources; Optics = optics; Quick = quick;
-        var modes = quick ? Modes.Concat(QuickCandidates).Concat(SourceModes).Concat(OpticsModes).ToArray() : ProfileModes(sources, optics); _modeCount = modes.Length;
+        var modes = ScreeningProfile switch
+        {
+            "key" => KeyModes,
+            "smoke" => SmokeModes,
+            "quick" => Modes.Concat(QuickCandidates).Concat(SourceModes).Concat(OpticsModes).ToArray(),
+            _ => ProfileModes(sources, optics)
+        }; _modeCount = modes.Length;
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
             .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
@@ -291,19 +319,20 @@ internal sealed class PerformanceBenchmark
     internal sealed record Checkpoint(int Cycles, bool Sources, bool Optics, int Index, double Seconds, double Optical, double Accepted,
         int Intervals, int Over33, int Over50, bool Fallback, double SourceFrames, double ProducedFrames, int GateSkips,
         Measurement[] Completed, double[] P95, double[] P99, double[] AgeP95, double[] RawIntervals, double[] RawAges,
-        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows, bool Quick = false, string[]? FallbackReasons = null);
+        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows, bool Quick = false, string[]? FallbackReasons = null, string? Screening = null);
 
     internal Checkpoint CaptureCheckpoint() => new(Cycles, Sources, Optics, Index, _seconds, _optical, _accepted,
         _intervals, _over33, _over50, _fallback, _sourceFrames, _producedFrames, _gateSkips,
         _measurements.ToArray(), _p95.ToArray(), _p99.ToArray(), _ageP95.ToArray(), _stageIntervals.ToArray(),
-        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray(), Quick, _fallbackReasons.OrderBy(x => x).ToArray());
+        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray(), Quick, _fallbackReasons.OrderBy(x => x).ToArray(), Quick ? ScreeningProfile : null);
 
     internal static PerformanceBenchmark? Restore(Checkpoint? state, double now)
     {
         static bool Valid(double n) => double.IsFinite(n) && n >= 0;
         static bool Samples(double[]? a) => a != null && a.Length <= MaxStageSamples && a.All(Valid);
         if (state == null || state.Cycles is < 1 or > 3 || (state.Sources && state.Optics) || (state.Quick && (state.Sources || state.Optics || state.Cycles != 1)) || state.Index < 0 ||
-            !Valid(state.Seconds) || state.Seconds > (state.Quick ? 11.5 : 22.5) || !Valid(state.Optical) || !Valid(state.Accepted) ||
+            (state.Screening != null && (!state.Quick || state.Screening is not ("quick" or "key" or "smoke"))) ||
+            !Valid(state.Seconds) || state.Seconds > (state.Screening == "smoke" ? 9.5 : state.Quick ? 11.5 : 22.5) || !Valid(state.Optical) || !Valid(state.Accepted) ||
             !Valid(state.SourceFrames) || !Valid(state.ProducedFrames) || state.GateSkips < 0 ||
             state.Intervals < 0 || state.Over33 < 0 || state.Over50 < 0 ||
             state.Over50 > state.Over33 || state.Over33 > state.Intervals ||
@@ -315,7 +344,7 @@ internal sealed class PerformanceBenchmark
             (state.FallbackReasons != null && (state.FallbackReasons.Length > 32 || state.FallbackReasons.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 256))) ||
             state.Backends == null || state.Backends.Length > 32 ||
             state.Backends.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 512)) return null;
-        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics, state.Quick);
+        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics, state.Quick, state.Screening);
         if (state.Index >= run.TotalStages) return null;
         for (int i = 0; i < state.Completed.Length; i++)
         {
@@ -338,7 +367,7 @@ internal sealed class PerformanceBenchmark
         return run;
     }
 
-    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? "Incomplete quick screening: " : "Quick screening only: ") + "Compare render, capture and optics groups separately; compare combined optics candidates against their matching render mode; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
+    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? $"Incomplete {ScreeningProfile} screening: " : $"{char.ToUpperInvariant(ScreeningProfile[0])}{ScreeningProfile[1..]} screening only: ") + "Compare render, capture and optics groups separately; compare combined optics candidates against their matching render mode; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
         ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)
