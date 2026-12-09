@@ -108,6 +108,106 @@ internal sealed class DdaDesktopCapture
     internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
     private PixelRegion _lastBounds, _lastPolledRequired, _lastPolledBounds;
     private long _lastComposedOutputRevision = -1;
+    private PixelRegion _roiCandidate, _roiOutput, _roiBounds;
+    private long _roiStableSince;
+    private DesktopSnapshot? _roiPending;
+    private bool _roiActive;
+    private long _directRoiFrames;
+    internal long DirectRoiFrames => Interlocked.Read(ref _directRoiFrames);
+
+    private void LeaveDirectRoi()
+    {
+        _roiPending?.ReleaseGpu(); _roiPending = null;
+        if (_roiActive && _outputs.Remove(_roiOutput, out var output))
+            output.Dispose(); // The full output cache may be stale; acquire fresh pixels after reopening.
+        _roiActive = false; _roiOutput = _roiBounds = default;
+        _lastComposedOutputRevision = -1;
+    }
+
+    private DesktopSnapshot? CaptureDirectRoi(ID3D11Device device, OutputState output, PixelRegion bounds,
+        int waitMs, long publishNotBefore, out string detail)
+    {
+        output.ReleaseHeldFrame(checkResult: true);
+        StageIs("direct ROI acquire");
+        long start = Stopwatch.GetTimestamp();
+        output.LastPollMs = Environment.TickCount64; output.LastWaitMs = waitMs;
+        var res = output.Duplication.AcquireNextFrame((uint)waitMs, out var info, out var resource);
+        _acquireTimes.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        if (res == Vortice.DXGI.ResultCode.WaitTimeout)
+        {
+            Interlocked.Increment(ref _timeouts); output.SampleTimeouts++; resource?.Dispose();
+        }
+        else
+        {
+            if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI ROI acquire failed: {res}"); }
+            output.FrameHeld = true;
+            bool retained = false;
+            try
+            {
+                if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
+                if (info.LastPresentTime == 0) Interlocked.Increment(ref _pointerOnly);
+                else
+                {
+                    Interlocked.Increment(ref _desktopFrames);
+                    Interlocked.Add(ref _accumulatedFrames, info.AccumulatedFrames);
+                    output.SampleFrames++; output.SampleAccumulated += info.AccumulatedFrames;
+                    output.SampleCoalesced += Math.Max(0L, (long)info.AccumulatedFrames - 1);
+                    long present = (long)info.LastPresentTime;
+                    if (output.LastPresentQpc > 0 && present > output.LastPresentQpc)
+                    {
+                        double ms = Stopwatch.GetElapsedTime(output.LastPresentQpc, present).TotalMilliseconds;
+                        output.Intervals.Add(ms);
+                        if (ms >= 4 && ms <= 100) output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? ms : .8 * output.SourceIntervalMs + .2 * ms;
+                    }
+                    output.LastPresentQpc = present;
+                    StageIs("direct ROI copy");
+                    long copyStart = Stopwatch.GetTimestamp();
+                    using var frame = resource.QueryInterface<ID3D11Texture2D>();
+                    if (frame.Description.Width != (uint)(output.Bounds.Right-output.Bounds.Left) ||
+                        frame.Description.Height != (uint)(output.Bounds.Bottom-output.Bounds.Top) ||
+                        frame.Description.Format != Format.B8G8R8A8_UNorm)
+                        throw new InvalidOperationException("DXGI ROI output changed.");
+                    int w = bounds.Right-bounds.Left, h = bounds.Bottom-bounds.Top;
+                    int x = bounds.Left-output.Bounds.Left, y = bounds.Top-output.Bounds.Top;
+                    long generation = _poolGeneration;
+                    var texture = Rent(w,h);
+                    bool transferred = false;
+                    try
+                    {
+                        _context!.CopySubresourceRegion(texture,0,0,0,0,frame,0,new Box(x,y,0,x+w,y+h,1));
+                        var next = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI direct ROI", gpuTexture:texture,
+                            gpuDevice:device.NativePointer, gpuRevision:++_revision, recycle:t=>Recycle(t,generation,w,h),
+                            isDda:true, sourcePresentAt:present);
+                        transferred = true;
+                        _roiPending?.ReleaseGpu(); _roiPending = next;
+                        output.Revision = ++_outputRevision;
+                        // Do not retain full-output data that will no longer be updated.
+                        output.Texture?.Dispose(); output.Texture = null;
+                        Interlocked.Increment(ref _directRoiFrames);
+                        Interlocked.Increment(ref _relevantFrames); output.SampleRelevant++;
+                    }
+                    finally { if (!transferred) Recycle(texture,generation,w,h); }
+                    _copyTimes.Add(Stopwatch.GetElapsedTime(copyStart).TotalMilliseconds);
+                }
+                retained = true;
+            }
+            finally
+            {
+                try { resource?.Dispose(); }
+                finally { if (!retained) output.ReleaseHeldFrame(checkResult:false); }
+            }
+        }
+        if (_roiPending == null || publishNotBefore > Stopwatch.GetTimestamp())
+        {
+            LastCaptureUnchanged = true;
+            detail = "DXGI direct ROI unchanged or publication paced.";
+            return null;
+        }
+        var snapshot = _roiPending; _roiPending = null;
+        _lastBounds = bounds; _lastComposedOutputRevision = output.Revision;
+        detail = $"DXGI direct ROI; one source-to-snapshot copy; {bounds.Right-bounds.Left}x{bounds.Bottom-bounds.Top}.";
+        return snapshot;
+    }
     private readonly object _poolGate = new();
     private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 8_000_000);
     private long _poolGeneration;
@@ -177,6 +277,7 @@ internal sealed class DdaDesktopCapture
         EnsurePreparedTopology(device, physical);
         foreach (var region in physical)
         {
+            if (_roiActive && region == _roiOutput) continue;
             if (!RenderingPolicy.CanWarmDdaFrame(region, required, eligible,
                 _warmFrameAttempts.GetValueOrDefault(region))) continue;
             if (_outputs.TryGetValue(region, out var output) && output.Texture != null) continue;
@@ -378,6 +479,23 @@ internal sealed class DdaDesktopCapture
                 !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
                 throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
             long now = Environment.TickCount64;
+            bool roiEligible = skipUnchanged && adaptive && !gap && selected.Length == 1 &&
+                RenderingPolicy.CanDirectDdaRoi(selected[0], bounds);
+            if (_roiCandidate != bounds) { _roiCandidate = bounds; _roiStableSince = now; }
+            if (_roiActive && (!roiEligible || _roiOutput != selected[0] || _roiBounds != bounds || _lastComposedOutputRevision < 0))
+            {
+                LeaveDirectRoi(); _roiStableSince = now;
+            }
+            if (roiEligible && (_roiActive || (now - _roiStableSince >= 500 && _lastBounds == bounds &&
+                _lastComposedOutputRevision >= 0 && _outputs.TryGetValue(selected[0], out var candidate) && candidate.Texture != null)))
+            {
+                _roiActive = true; _roiOutput = selected[0]; _roiBounds = bounds;
+                var direct = _outputs[_roiOutput]; direct.LastUsedMs = now;
+                int wait = RenderingPolicy.AdaptivePrimaryWait(primaryWaitMs,
+                    direct.LastPresentQpc > 0 ? Stopwatch.GetElapsedTime(direct.LastPresentQpc).TotalMilliseconds : double.NaN,
+                    direct.SourceIntervalMs, false);
+                return CaptureDirectRoi(device, direct, bounds, wait, publishNotBefore, out detail);
+            }
             long activePixels = selected.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top));
             int retained = selected.Length;
             foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).OrderByDescending(x => _outputs[x].LastUsedMs).ToArray())
@@ -518,6 +636,8 @@ internal sealed class DdaDesktopCapture
     {
         StageIs("close duplication");
         _inputSampleAt = Stopwatch.GetTimestamp();
+        LeaveDirectRoi();
+        _roiCandidate = default; _roiStableSince = 0;
         _lastPolledRequired = _lastPolledBounds = default;
         _acquireTimes.Take(); _copyTimes.Take();
         Volatile.Write(ref _inputSample, "awaiting per-output sample");

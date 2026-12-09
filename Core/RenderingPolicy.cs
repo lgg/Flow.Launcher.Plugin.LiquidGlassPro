@@ -429,8 +429,19 @@ internal static class RenderingPolicy
     internal static bool CanRetainDdaAllocations(bool requested, IntPtr currentDevice, IntPtr allocationDevice) =>
         requested && currentDevice != IntPtr.Zero && currentDevice == allocationDevice;
 
+    internal static bool CanDirectDdaRoi(PixelRegion output, PixelRegion roi)
+    {
+        if (roi.IsEmpty || !output.Contains(roi)) return false;
+        long whole = (long)(output.Right-output.Left)*(output.Bottom-output.Top);
+        long area = (long)(roi.Right-roi.Left)*(roi.Bottom-roi.Top);
+        return whole > 0 && area > 0 && area <= whole / 2;
+    }
+
     internal static bool CanWarmDdaFrame(PixelRegion output, PixelRegion required, IReadOnlyList<PixelRegion> eligible, int attempts) =>
-        attempts < 3 && !output.Intersects(required) && eligible.Contains(output);
+        attempts < 3 && !output.Intersects(required) && eligible.Contains(output) &&
+        // Only a nearby monitor can become relevant during the next movement.
+        (long)output.Left <= (long)required.Right + 256 && (long)output.Right >= (long)required.Left - 256 &&
+        (long)output.Top <= (long)required.Bottom + 256 && (long)output.Bottom >= (long)required.Top - 256;
 
     internal static bool CanReusePrivateOptical(bool pending, bool resize, bool blurChanged, bool force, bool lumaChanged,
         bool geometryChanged, float previousSweep, float sweep) =>
