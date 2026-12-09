@@ -48,7 +48,11 @@ internal sealed class PerformanceBenchmark
     internal bool Optics { get; }
     internal int Cycles => TotalStages / _modeCount;
     private readonly List<Measurement> _measurements = new();
-    internal sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback, double? AgeP95);
+    internal sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback, double? AgeP95,
+        double? P50 = null, double P99 = 0, int Over50 = 0, double Seconds = 0,
+        double SourceFrames = 0, double ProducedFrames = 0, int GateSkips = 0, string Actual = "",
+        bool StagePercentiles = false, bool StageAgePercentile = false);
+    internal Measurement[] Measurements => _measurements.ToArray();
     private readonly List<double> _p95 = new(), _p99 = new(), _ageP95 = new();
     private readonly List<double> _stageIntervals = new(), _stageAges = new();
     private const int MaxStageSamples = 8192;
@@ -133,11 +137,15 @@ internal sealed class PerformanceBenchmark
         if (values.Count == 0) return 0;
         values.Sort(); int n = values.Count; return (values[(n - 1) / 2] + values[n / 2]) / 2;
     }
-    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; {(HasStageIntervals ? "stage p50/p95/p99=" + Percentile(_stageIntervals, .5).ToString("F2") + "/" : "median-window p95/p99=")}{StageP95:F2}/{(HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99)):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(StageAgeP95 is double age ? age.ToString("F2") + "ms" : "n/a")} ({(HasStageAges ? "stage" : "median-window")}); DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends)}";
+    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; {(HasStageIntervals ? "stage p50/p95/p99=" + Percentile(_stageIntervals, .5).ToString("F2") + "/" : "median-window p95/p99=")}{StageP95:F2}/{(HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99)):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(StageAgeP95 is double age ? age.ToString("F2") + "ms" : "n/a")} ({(HasStageAges ? "stage" : "median-window")}); DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends.OrderBy(x => x))}";
     internal string CompleteStage()
     {
         _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),
-            StageP95, _intervals, _over33, _fallback, StageAgeP95));
+            StageP95, _intervals, _over33, _fallback, StageAgeP95,
+            HasStageIntervals ? Percentile(_stageIntervals, .5) : null,
+            HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99),
+            _over50, _seconds, _sourceFrames, _producedFrames, _gateSkips,
+            string.Join(" | ", _backends.OrderBy(x => x)), HasStageIntervals, HasStageAges));
         return Summary();
     }
 

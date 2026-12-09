@@ -159,3 +159,5 @@ See [hardware validation](docs/rendering-validation.md) for GPU and monitor chec
 Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).
 
 The experimental Optimized optics shader uses algebraic Snell refraction, a reference-equivalent flat-edge gradient fast path and one RGB sample when UVs coincide. The original trig shader remains the default. Diagnostics show the actual GPU shader. Native WARP checks compare original/optimized BGRA8 output with a maximum per-channel delta of 3; hardware performance is not inferred from WARP.
+
+Completed benchmark runs also write `last-benchmark.json` and `last-benchmark.csv` beside `last-benchmark.txt` in the diagnostic directory. CSV numbers use invariant culture; `displayed_fps` is deliberately empty because plugin scanout attribution is unavailable. `stage_percentiles=false` denotes median-of-window fallback rather than a pooled distribution.

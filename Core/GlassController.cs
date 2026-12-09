@@ -2095,6 +2095,13 @@ internal sealed class GlassController : IDisposable
                 Environment.NewLine + _benchmarkResults;
             if (!BenchmarkHistory.Save(_journal.RootPath, _lastCompletedBenchmark))
                 Trace("BENCHMARK", "Completed report could not be saved to disk; kept in memory.");
+            var export = new BenchmarkHistory.Export(1, DateTimeOffset.UtcNow,
+                typeof(GlassController).Assembly.GetName().Version?.ToString() ?? "unknown",
+                (_benchmark.Optics ? "optics" : _benchmark.Sources ? "sources" : "render") + (_benchmarkFull ? "-full" : "-compact"),
+                _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top,
+                _benchmarkDpi, _benchmarkRelocated, _benchmarkResults, Stopwatch.Frequency, _benchmark.Measurements);
+            if (!BenchmarkHistory.SaveExport(_journal.RootPath, export))
+                Trace("BENCHMARK", "JSON/CSV export could not be saved completely.");
         }
         _benchmark = null; _benchmarkOriginal = null; _benchmarkAdvanceQueued = false;
         _savedBenchmark = null; ClearBenchmarkCheckpoint();

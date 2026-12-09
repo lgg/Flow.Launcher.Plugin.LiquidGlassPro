@@ -99,6 +99,28 @@ internal static class BenchmarkHistory
         }
     }
 
+    internal sealed record Export(int Version, DateTimeOffset CompletedAt, string PluginVersion, string Profile,
+        int Width, int Height, double Dpi, bool Relocated, string Recommendation, long QpcFrequency,
+        PerformanceBenchmark.Measurement[] Stages);
+
+    internal static bool SaveExport(string root, Export report)
+    {
+        static string Csv(string? value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
+        static string N(double? value) => value?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,optical_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,displayed_fps\n");
+        for (int i = 0; i < report.Stages.Length; i++)
+        {
+            var s = report.Stages[i];
+            rows.AppendLine(string.Join(",", new[] { N(i+1), Csv(s.Mode.Name), Csv(s.Actual), N(s.Seconds), N(s.Optical),
+                N(s.Accepted), N(s.SourceFrames), N(s.ProducedFrames), N(s.Intervals), N(s.P50), N(s.P95), N(s.P99),
+                N(s.Over33), N(s.Over50), N(s.AgeP95), N(s.GateSkips), s.Fallback ? "true" : "false",
+                s.StagePercentiles ? "true" : "false", s.StageAgePercentile ? "true" : "false", "" }));
+        }
+        bool json = WriteJson(root, "last-benchmark.json", report);
+        bool csv = SaveText(root, "last-benchmark.csv", rows.ToString());
+        return json && csv;
+    }
+
     internal static string Load(string root)
     {
         try
@@ -111,14 +133,16 @@ internal static class BenchmarkHistory
         catch (UnauthorizedAccessException) { return "No readable completed benchmark."; }
     }
 
-    internal static bool Save(string root, string report)
+    internal static bool Save(string root, string report) => SaveText(root, "last-benchmark.txt", report);
+
+    private static bool SaveText(string root, string name, string report)
     {
-        string temporary = Path.Combine(root, "last-benchmark-" + Guid.NewGuid().ToString("N") + ".tmp");
+        string temporary = Path.Combine(root, name + "." + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
             Directory.CreateDirectory(root);
             File.WriteAllText(temporary, report, Encoding.UTF8);
-            File.Move(temporary, Path.Combine(root, "last-benchmark.txt"), true);
+            File.Move(temporary, Path.Combine(root, name), true);
             return true;
         }
         catch (IOException) { return false; }
