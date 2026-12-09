@@ -547,6 +547,30 @@ Check(RenderingPolicy.AsyncFrameFresh(20, 16) && !RenderingPolicy.AsyncFrameFres
 Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 300) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
+var quickBench = new PerformanceBenchmark(0, quick: true);
+Check(quickBench.TotalStages == 21 && quickBench.Remaining(0) == 294 && quickBench.MeasurementSeconds == 9, "Quick profile covers all 21 modes within five minutes nominally");
+var quickNames = new List<string>();
+for (int stage = 0; stage < quickBench.TotalStages; stage++)
+{
+    double start = stage * 14000d;
+    quickNames.Add(quickBench.Current.Name);
+    Check(quickBench.CurrentSources == (stage >= 11 && stage < 19) && quickBench.CurrentOptics == (stage >= 19), "Quick stage uses its own profile");
+    var quickSettings = new PluginSettings { BackgroundSource = BackgroundSourceMode.WindowGraphicsCapture, ExperimentalDdaExclusion = false };
+    quickBench.ApplyCurrentTo(quickSettings);
+    if (stage < 11) Check(quickSettings.BackgroundSource == BackgroundSourceMode.Auto && quickSettings.ExperimentalDdaExclusion, "Quick render mode requests verified DXGI");
+    if (stage >= 19) Check(quickSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture && !quickSettings.ExperimentalDdaExclusion, "Quick optics preserves original capture");
+    for (int sample = 1; sample <= 9; sample++)
+        Check(quickBench.Add(start + (5 + sample) * 1000, 1, 50, 45, (50,16,20,33,1,0)) == (sample == 9), "Quick stage has nine measured seconds after warmup");
+    quickBench.CompleteStage();
+    if (stage < 20) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
+}
+Check(quickNames.Distinct().Count() == 21 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
+var quickPartial = new PerformanceBenchmark(0, quick: true);
+quickPartial.Add(6000, 1, 50, 45, (50,16,20,33,1,0));
+var quickRestored = PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint(), 100000);
+Check(quickRestored is { Quick: true, Paused: true, MeasurementSeconds: 9 } && quickRestored.MeasuredSeconds == 1, "Quick checkpoint restores timing and progress");
+Check(PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint() with { Cycles = 2 }, 0) == null, "Reject multi-cycle quick checkpoints");
+Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalOptimizedOptics = true }, false, quick: true) != BenchmarkHistory.ContextKey(new PluginSettings(), false, quick: true), "Quick resume requires original settings");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
 Check(sourceBench.TotalStages == 16 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
 var opticsBench = new PerformanceBenchmark(0, 2, optics: true);

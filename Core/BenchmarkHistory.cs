@@ -14,9 +14,14 @@ internal static class BenchmarkHistory
         string Results, PerformanceBenchmark.Checkpoint State, PluginSettings? OriginalSettings = null, string Adapter = "");
     internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
         bool Sources, bool Optics, string Description, string Adapter = "", int Width = 0, int Height = 0, double Dpi = 0);
-    internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false)
+    internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false, bool quick = false)
     {
         var normalized = settings.Copy();
+        if (quick)
+        {
+            normalized.TraceDispatcherOperations = false;
+            return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(normalized)));
+        }
         if (optics) normalized.ExperimentalOptimizedOptics = false;
         else
         {
@@ -40,7 +45,7 @@ internal static class BenchmarkHistory
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.Results == null ||
             s.Results.Length > 128 * 1024 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 ||
             s.SavedAt == default || s.Adapter == null || s.Adapter.Length > 256 || PerformanceBenchmark.Restore(s.State, 0) == null ||
-            (s.OriginalSettings != null && s.Context != ContextKey(s.OriginalSettings, s.State.Sources, s.State.Optics))) return null;
+            (s.OriginalSettings != null && s.Context != ContextKey(s.OriginalSettings, s.State.Sources, s.State.Optics, s.State.Quick))) return null;
         return s;
     }
     internal static Session CreateSession(string context, bool full, PixelRegion window, PixelRegion stageWindow,
@@ -106,7 +111,7 @@ internal static class BenchmarkHistory
 
     internal sealed record Export(int Version, DateTimeOffset CompletedAt, string PluginVersion, string Profile,
         int Width, int Height, double Dpi, bool Relocated, string Recommendation, long QpcFrequency,
-        PerformanceBenchmark.Measurement[] Stages);
+        PerformanceBenchmark.Measurement[] Stages, string? Diagnostics = null, int WarmupSeconds = 5, int MeasurementSeconds = 20);
 
     internal static bool SaveExport(string root, Export report)
     {

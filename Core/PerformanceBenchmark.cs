@@ -57,6 +57,16 @@ internal sealed class PerformanceBenchmark
     private readonly int _modeCount;
     internal bool Sources { get; }
     internal bool Optics { get; }
+    internal bool Quick { get; }
+    internal bool CurrentSources => Sources || (Quick && Index >= Modes.Length && Index < Modes.Length + SourceModes.Length);
+    internal bool CurrentOptics => Optics || (Quick && Index >= Modes.Length + SourceModes.Length);
+    internal int WarmupSeconds => 5;
+    internal int MeasurementSeconds => Quick ? 9 : 20;
+    internal void ApplyCurrentTo(PluginSettings settings)
+    {
+        Current.ApplyTo(settings, CurrentSources || (Quick && !CurrentOptics));
+        if (Quick && !CurrentOptics) settings.ExperimentalDdaExclusion = true;
+    }
     internal int Cycles => TotalStages / _modeCount;
     private readonly List<Measurement> _measurements = new();
     internal sealed record WindowMetrics(int UniqueSources, int RepeatedSources, long OpticalSubmissions,
@@ -117,11 +127,11 @@ internal sealed class PerformanceBenchmark
     internal double MeasuredSeconds => _seconds;
     internal void Pause() => Paused = true;
     internal void Resume(double now) { Paused = false; StartedAt = now; }
-    internal int WarmupRemaining(double now) => (int)Math.Ceiling(Math.Clamp((5000 - (now - StartedAt)) / 1000, 0, 5));
-    internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, 20 - _seconds));
+    internal int WarmupRemaining(double now) => (int)Math.Ceiling(Math.Clamp((WarmupSeconds * 1000 - (now - StartedAt)) / 1000, 0, WarmupSeconds));
+    internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, MeasurementSeconds - _seconds));
     internal int TotalStages => _schedule.Length;
     internal int CompletedStages => _measurements.Count;
-    internal int Remaining(double now) => (TotalStages - Index - 1) * 25 + MeasurementRemaining + WarmupRemaining(now);
+    internal int Remaining(double now) => (TotalStages - Index - 1) * (WarmupSeconds + MeasurementSeconds) + MeasurementRemaining + WarmupRemaining(now);
     internal enum QueryAction { Wait, Pause, Resume, Continue, Cancel }
     internal static QueryAction DecideQuery(bool visible, bool matches, bool paused, bool awaiting, bool expired)
     {
@@ -133,16 +143,17 @@ internal sealed class PerformanceBenchmark
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => _schedule[Index];
-    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false)
+    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false, bool quick = false)
     {
-        StartedAt = now; Sources = sources; Optics = optics;
-        var modes = ProfileModes(sources, optics); _modeCount = modes.Length;
+        if (quick && (sources || optics || cycles != 1)) throw new ArgumentException("Quick is a single combined cycle.");
+        StartedAt = now; Sources = sources; Optics = optics; Quick = quick;
+        var modes = quick ? Modes.Concat(SourceModes).Concat(OpticsModes).ToArray() : ProfileModes(sources, optics); _modeCount = modes.Length;
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
             .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
     internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null, double[]? rawIntervals = null, double[]? rawAges = null, bool rawIntervalsTruncated = false, bool rawAgesTruncated = false, WindowMetrics? metrics = null)
     {
-        if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
+        if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < WarmupSeconds * 1000) return false;
         _seconds += seconds; _optical += optical; _accepted += accepted;
         if (metrics != null)
         {
@@ -167,7 +178,7 @@ internal sealed class PerformanceBenchmark
             if (rawIntervalsTruncated) _fallback = true;
             _intervals += intervals.Count; _over33 += intervals.Over33; _over50 += intervals.Over50;
         }
-        return _seconds >= 20;
+        return _seconds >= MeasurementSeconds;
     }
     private static double Median(List<double> values)
     {
@@ -188,7 +199,7 @@ internal sealed class PerformanceBenchmark
 
     internal Choice? BestChoice()
     {
-        if (_measurements.Count != TotalStages) return null;
+        if (Quick || _measurements.Count != TotalStages) return null;
         int cycles = TotalStages / _modeCount;
         var ranked = _measurements.GroupBy(x => x.Mode)
             .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0 && x.UniqueRate > 0))
@@ -216,19 +227,19 @@ internal sealed class PerformanceBenchmark
     internal sealed record Checkpoint(int Cycles, bool Sources, bool Optics, int Index, double Seconds, double Optical, double Accepted,
         int Intervals, int Over33, int Over50, bool Fallback, double SourceFrames, double ProducedFrames, int GateSkips,
         Measurement[] Completed, double[] P95, double[] P99, double[] AgeP95, double[] RawIntervals, double[] RawAges,
-        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows);
+        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows, bool Quick = false);
 
     internal Checkpoint CaptureCheckpoint() => new(Cycles, Sources, Optics, Index, _seconds, _optical, _accepted,
         _intervals, _over33, _over50, _fallback, _sourceFrames, _producedFrames, _gateSkips,
         _measurements.ToArray(), _p95.ToArray(), _p99.ToArray(), _ageP95.ToArray(), _stageIntervals.ToArray(),
-        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray());
+        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray(), Quick);
 
     internal static PerformanceBenchmark? Restore(Checkpoint? state, double now)
     {
         static bool Valid(double n) => double.IsFinite(n) && n >= 0;
         static bool Samples(double[]? a) => a != null && a.Length <= MaxStageSamples && a.All(Valid);
-        if (state == null || state.Cycles is < 1 or > 3 || (state.Sources && state.Optics) || state.Index < 0 ||
-            !Valid(state.Seconds) || state.Seconds > 22.5 || !Valid(state.Optical) || !Valid(state.Accepted) ||
+        if (state == null || state.Cycles is < 1 or > 3 || (state.Sources && state.Optics) || (state.Quick && (state.Sources || state.Optics || state.Cycles != 1)) || state.Index < 0 ||
+            !Valid(state.Seconds) || state.Seconds > (state.Quick ? 11.5 : 22.5) || !Valid(state.Optical) || !Valid(state.Accepted) ||
             !Valid(state.SourceFrames) || !Valid(state.ProducedFrames) || state.GateSkips < 0 ||
             state.Intervals < 0 || state.Over33 < 0 || state.Over50 < 0 ||
             state.Over50 > state.Over33 || state.Over33 > state.Intervals ||
@@ -239,7 +250,7 @@ internal sealed class PerformanceBenchmark
             state.Windows == null || state.Windows.Length > 64 || state.Windows.Any(m => m == null || !m.Valid) ||
             state.Backends == null || state.Backends.Length > 32 ||
             state.Backends.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 512)) return null;
-        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics);
+        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics, state.Quick);
         if (state.Index >= run.TotalStages) return null;
         for (int i = 0; i < state.Completed.Length; i++)
         {
@@ -262,7 +273,7 @@ internal sealed class PerformanceBenchmark
         return run;
     }
 
-    internal string Recommendation() => BestChoice()?.Description ?? (_measurements.Count != TotalStages
+    internal string Recommendation() => Quick ? "Quick screening only: compare render, capture and optics groups separately; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
         ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)
