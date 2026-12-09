@@ -347,7 +347,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     {
         if (_controller?.BenchmarkChoice is not { } choice) return;
         AddResult(results, "", $"Apply recommended configuration: {choice.Mode.Name}",
-            "Save measured capture and rendering options ·  + _controller.RecommendationProvenance, "", 200, () =>
+            "Save measured capture and rendering options · " + _controller.RecommendationProvenance, "", 200, () =>
             {
                 Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
                 {

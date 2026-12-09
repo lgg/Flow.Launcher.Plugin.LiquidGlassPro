@@ -6,11 +6,13 @@ internal sealed class FrameIntervalStats
 {
     private readonly double[] _values = new double[256];
     private int _count, _next, _over33, _over50;
+    private bool _truncated;
     internal void Add(double ms)
     {
         if (!double.IsFinite(ms) || ms < 0) return;
         if (_count == _values.Length)
         {
+            _truncated = true;
             if (_values[_next] > 1000.0 / 30) _over33--;
             if (_values[_next] > 50) _over50--;
         }
@@ -20,8 +22,11 @@ internal sealed class FrameIntervalStats
         if (ms > 50) _over50++;
     }
     internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take() => Take(out _);
-    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take(out double[] sorted)
+    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take(out double[] sorted) => Take(out sorted, out _);
+    internal (int Count, double P50, double P95, double P99, int Over33, int Over50) Take(out double[] sorted, out bool truncated)
     {
+        truncated = _truncated;
+        _truncated = false;
         sorted = _values.AsSpan(0, _count).ToArray();
         Array.Sort(sorted);
         var samples = sorted;

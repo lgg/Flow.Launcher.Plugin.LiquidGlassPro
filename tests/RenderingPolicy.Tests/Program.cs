@@ -363,7 +363,9 @@ reader1.Dispose(); reader1.Dispose(); Check(leaseReleaseCount == 0, "One remaini
 reader2.Dispose(); Check(leaseReleaseCount == 1, "Last reader releases exactly once");
 var rolling = new FrameIntervalStats();
 for (int i = 0; i < 256; i++) rolling.Add(100);
-rolling.Add(10); var roll = rolling.Take();
+rolling.Add(10); var roll = rolling.Take(out var retainedIntervals, out bool intervalsTruncated);
+Check(intervalsTruncated && retainedIntervals.Length == 256 && rolling.Take(out _, out bool nextTruncated).Count == 0 && !nextTruncated,
+    "Interval overflow is reported and reset for the next window");
 Check(roll.Count == 256 && roll.Over50 == 255, "Rolling latency sample counts only retained values");
 Check(ToggleCommand.TryParse("asyncgpu", "asyncgpu", out var toggleTarget) && toggleTarget == null &&
     ToggleCommand.Resolve(false, toggleTarget), "Bare command toggles current value");
@@ -525,6 +527,10 @@ for (int second = 6; second <= 25; second++)
 Check(distributionBench.Summary().Contains("stage p50/p95/p99=10") && distributionBench.Summary().Contains("/100") &&
     distributionBench.Summary().Contains("age P95=100"), "Stage percentiles weight individual frames instead of windows");
 distributionBench.RestartStage(30000);
+distributionBench.Add(36000, 1, 50, 45, (50,16,20,33,1,0), backend: "DXGI");
+distributionBench.Add(37000, 1, 50, 45, (50,16,20,33,1,0), backend: "WGC");
+Check(distributionBench.Summary().Contains("async fallback=True"), "Mixed actual capture backends invalidate comparison");
+distributionBench.RestartStage(38000);
 Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 

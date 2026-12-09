@@ -35,7 +35,23 @@ internal sealed class DdaDesktopCapture
         internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
         internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
         { Bounds = bounds; Duplication = duplication; }
-        public void Dispose() { Texture?.Dispose(); Duplication.Dispose(); }
+        internal bool FrameHeld;
+        internal void ReleaseHeldFrame(bool checkResult)
+        {
+            if (!FrameHeld) return;
+            FrameHeld = false;
+            var result = Duplication.ReleaseFrame();
+            if (checkResult) result.CheckError();
+        }
+        public void Dispose()
+        {
+            try { ReleaseHeldFrame(checkResult: false); }
+            finally
+            {
+                try { Texture?.Dispose(); }
+                finally { Duplication.Dispose(); }
+            }
+        }
     }
 
     private readonly Dictionary<PixelRegion, OutputState> _outputs = new();
@@ -186,6 +202,7 @@ internal sealed class DdaDesktopCapture
                 // retried on a later pass; no frame is published by warmup.
                 if (UpdateOutput(output, region, out _) && output.Texture != null)
                 {
+                    output.ReleaseHeldFrame(checkResult: true);
                     Interlocked.Increment(ref _warmFrames);
                     _journal.Write("DDA-WARMUP", $"First frame ready; output={region}; eligible=True");
                 }
@@ -266,6 +283,8 @@ internal sealed class DdaDesktopCapture
     private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated, int waitMs = 0)
     {
         accumulated = 0;
+        StageIs("Release previous frame");
+        output.ReleaseHeldFrame(checkResult: true);
         StageIs("AcquireNextFrame");
         long acquiredAt = Stopwatch.GetTimestamp();
         output.LastPollMs = Environment.TickCount64; output.LastWaitMs = waitMs;
@@ -274,13 +293,15 @@ internal sealed class DdaDesktopCapture
         if (res == Vortice.DXGI.ResultCode.WaitTimeout)
         { Interlocked.Increment(ref _timeouts); output.SampleTimeouts++; resource?.Dispose(); return output.Texture != null; }
         if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
+        output.FrameHeld = true;
+        bool copied = false;
         try
         {
             if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
             if (info.LastPresentTime == 0)
             {
                 Interlocked.Increment(ref _pointerOnly);
-                if (output.Texture != null) return true;
+                if (output.Texture != null) { copied = true; return true; }
             }
             else
             {
@@ -320,9 +341,16 @@ internal sealed class DdaDesktopCapture
             }
             _copyTimes.Add(Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
             accumulated = info.AccumulatedFrames;
+            copied = true;
             return true;
         }
-        finally { StageIs("ReleaseFrame"); resource?.Dispose(); output.Duplication.ReleaseFrame().CheckError(); }
+        finally
+        {
+            // No acquired resource escapes this scope. The independently owned
+            // output texture is used for composition after the duplication lease ends.
+            try { resource?.Dispose(); }
+            finally { if (!copied) output.ReleaseHeldFrame(checkResult: false); }
+        }
     }
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
@@ -356,7 +384,7 @@ internal sealed class DdaDesktopCapture
             {
                 long pixels = (long)(old.Right - old.Left) * (old.Bottom - old.Top);
                 if (verifiedOutputs.Contains(old) && retained < 4 && activePixels + pixels <= 16_000_000)
-                { retained++; activePixels += pixels; continue; }
+                { _outputs[old].ReleaseHeldFrame(checkResult: true); retained++; activePixels += pixels; continue; }
                 _outputs[old].Dispose(); _outputs.Remove(old); _warmFrameAttempts.Remove(old);
                 _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }

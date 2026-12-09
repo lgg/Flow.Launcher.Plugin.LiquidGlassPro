@@ -131,7 +131,7 @@ internal sealed class GlassController : IDisposable
     private BenchmarkHistory.Session? _savedBenchmark;
     private string _benchmarkContext = "";
     private double _lastCheckpointMs;
-    internal bool BenchmarkFull => _benchmarkFull || (_benchmark == null && _savedBenchmark?.Full == true);
+    internal bool BenchmarkFull => _benchmark != null ? _benchmarkFull : _savedBenchmark?.Full == true;
     internal bool HasBenchmark => _benchmark != null || _savedBenchmark != null;
     internal string RecommendationProvenance => _savedRecommendation is { } saved ? $"Measured {saved.SavedAt:yyyy-MM-dd HH:mm} UTC; explicit apply only" : "";
     internal PerformanceBenchmark.Choice? BenchmarkChoice => Volatile.Read(ref _benchmarkChoice);
@@ -245,7 +245,7 @@ internal sealed class GlassController : IDisposable
             if (!_benchmarkApplying && _benchmark != null)
             {
                 _benchmarkOriginal = settings;
-                PauseBenchmark("settings changed");
+                PauseBenchmark("settings changed", restoreRendering: false);
             }
             _settings = settings;
             if (!_settings.LiveWindowBackgroundRefresh || _settings.RefreshFps == 0) _backgroundCapture.Stop();
@@ -516,7 +516,7 @@ internal sealed class GlassController : IDisposable
 
     private void DetachInternal()
     {
-        PauseBenchmark("detached");
+        PauseBenchmark("detached", restoreRendering: false);
         if (_benchmark != null)
         {
             SaveBenchmarkCheckpoint();
@@ -1890,7 +1890,7 @@ internal sealed class GlassController : IDisposable
 
     private void SaveBenchmarkCheckpoint()
     {
-        if (_benchmark == null) return;
+        if (_benchmark == null || _benchmark.CaptureCheckpoint().Completed.Length != _benchmark.Index) return;
         if (!BenchmarkHistory.SaveSession(_journal.RootPath, _benchmarkContext, _benchmarkFull,
             _benchmarkWindow, _benchmarkStageWindow, _benchmarkMonitorBounds, _benchmarkDpi,
             _benchmarkRelocated, _benchmarkResults, _benchmark))
@@ -1983,18 +1983,24 @@ internal sealed class GlassController : IDisposable
     private bool BenchmarkQueryMatches => _benchmarkQueryBox != null &&
         PerformanceBenchmark.MatchesQuery(_benchmarkQueryBox.Text, _benchmarkQuery);
 
-    private void PauseBenchmark(string reason = "window hidden")
+    private void PauseBenchmark(string reason = "window hidden", bool restoreRendering = true)
     {
-        if (_benchmark == null) return;
+        var benchmark = _benchmark;
+        if (benchmark == null) return;
         _benchmarkAwaitingQuery = false;
-        if (_benchmark.Paused) return;
-        _benchmark.Pause();
+        if (benchmark.Paused) return;
+        benchmark.Pause();
         _benchmarkModeApplied = false;
         _benchmarkAwaitingQuery = false;
         _benchmarkApplying = true;
-        try { UpdateSettings(_benchmarkOriginal!); }
+        try
+        {
+            if (restoreRendering) UpdateSettings(_benchmarkOriginal!);
+            else _settings = _benchmarkOriginal!;
+        }
         finally { _benchmarkApplying = false; }
-        _benchmarkStatus = $"Paused · {_benchmark.Index + 1}/{_benchmark.TotalStages} · {_benchmark.MeasurementRemaining}s left";
+        if (!ReferenceEquals(_benchmark, benchmark)) return;
+        _benchmarkStatus = $"Paused · {benchmark.Index + 1}/{benchmark.TotalStages} · {benchmark.MeasurementRemaining}s left";
         _benchmarkReport = $"Paused ({reason})" + Environment.NewLine + _benchmarkResults;
         if (_benchmarkLayer != null) _benchmarkLayer.Visibility = Visibility.Collapsed;
         SaveBenchmarkCheckpoint();
@@ -2045,8 +2051,8 @@ internal sealed class GlassController : IDisposable
                 else _benchmarkStatus = $"{step} · {benchmark.MeasurementRemaining}s left · total ~{benchmark.Remaining(now)}s";
                 _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
             }
-            // A host may reopen with its query cleared. Stay paused, with
-            // original settings, until the same command is entered again.
+            // A matching measurement query is not permission to resume. Only
+            // the explicit resume action arms the next warmup.
         }
         bool show = visible && matches && _benchmarkStatus.Length > 0;
         _benchmarkLayer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
@@ -2104,7 +2110,7 @@ internal sealed class GlassController : IDisposable
     }
 
     private void RecordBenchmark(double now, double seconds, int optical, int accepted,
-        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95, double[] rawIntervals, double[] rawAges)
+        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95, double[] rawIntervals, double[] rawAges, bool rawIntervalsTruncated, bool rawAgesTruncated)
     {
         var benchmark = _benchmark;
         if (benchmark == null || benchmark.Paused || !_benchmarkModeApplied || _benchmarkAdvanceQueued ||
@@ -2131,12 +2137,13 @@ internal sealed class GlassController : IDisposable
         }
         if (benchmark.Current.Async && _gpuRenderer.AsyncTrialFailed) benchmark.MarkFallback();
         var active = _displayedSnapshot;
+        if (!benchmark.Sources && active?.IsDda != true) benchmark.MarkFallback();
         if (benchmark.Sources && (active?.IsLive != true ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)))) benchmark.MarkFallback();
         bool complete = benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
-            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges);
+            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated);
         if (!complete)
         {
             if (now - _lastCheckpointMs >= 5000) SaveBenchmarkCheckpoint();
@@ -2165,14 +2172,14 @@ internal sealed class GlassController : IDisposable
         _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; GPU gate skips={_gpuGateSkips - _lastGpuGateSkips}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms; geometry samples={_geometrySamples}; cache hits={_geometryCacheHits}; geometry avg/max={(_pipelineSamples == 0 ? 0 : _geometryMs / _pipelineSamples):F2}/{_geometryMax:F2}ms; drain avg/max={(_pipelineSamples == 0 ? 0 : _drainMs / _pipelineSamples):F2}/{_drainMax:F2}ms";
         Trace("PACING", _lastPacingSample);
         Trace("DWM", _dwmRate);
-        var intervalSample = _presentationIntervals.Take(out var rawIntervals);
-        var ageSample = _sourceAge.Take(out var rawAges);
+        var intervalSample = _presentationIntervals.Take(out var rawIntervals, out bool rawIntervalsTruncated);
+        var ageSample = _sourceAge.Take(out var rawAges, out bool rawAgesTruncated);
         Trace("FRAME-TIMING", $"optical submissions {FrameIntervalStats.Format(intervalSample)}; primary source age at submission {FrameIntervalStats.Format(ageSample)}; direct samples={_gpuRenderer.DirectSamples}; {_gpuRenderer.DirectViewDiagnostics}; compact={_ddaCompact}; async={_gpuRenderer.AsyncDiagnostics}; compositor clock={_settings.ExperimentalCompositionPacing}");
         if (_ddaVerified) Trace("DDA-OUTPUTS", _backgroundCapture.DdaInputSample);
         Trace("GPU-COPY", _gpuRenderer.TakeCopyTiming());
         Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
         TrimBackgroundRate(_backgroundUpdates, now); TrimBackgroundRate(_backgroundChanges, now);
-        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null, rawIntervals, rawAges);
+        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated);
         ResetPacingCounters();
         _fpsFrames = 0;
         _fpsStart = now;

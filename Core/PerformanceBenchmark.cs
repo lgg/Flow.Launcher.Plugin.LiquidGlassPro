@@ -92,21 +92,26 @@ internal sealed class PerformanceBenchmark
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
             .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
-    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null, double[]? rawIntervals = null, double[]? rawAges = null)
+    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null, double[]? rawIntervals = null, double[]? rawAges = null, bool rawIntervalsTruncated = false, bool rawAgesTruncated = false)
     {
         if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
         _seconds += seconds; _optical += optical; _accepted += accepted;
         if (sourceAgeP95 is double age && double.IsFinite(age) && age >= 0)
         {
             _ageP95.Add(age);
-            _rawAgesComplete &= AppendSamples(_stageAges, rawAges, rawAges?.Length ?? 0);
+            _rawAgesComplete &= !rawAgesTruncated && AppendSamples(_stageAges, rawAges, rawAges?.Length ?? 0);
         }
         _sourceFrames += Math.Max(0, sourceFrames); _producedFrames += Math.Max(0, producedFrames); _gateSkips += Math.Max(0, gateSkips);
-        if (!string.IsNullOrEmpty(backend)) _backends.Add(backend);
+        if (!string.IsNullOrEmpty(backend))
+        {
+            _backends.Add(backend);
+            if (_backends.Count > 1) _fallback = true;
+        }
         if (intervals.Count > 0)
         {
             _p95.Add(intervals.P95); _p99.Add(intervals.P99);
-            _rawIntervalsComplete &= AppendSamples(_stageIntervals, rawIntervals, intervals.Count);
+            _rawIntervalsComplete &= !rawIntervalsTruncated && AppendSamples(_stageIntervals, rawIntervals, intervals.Count);
+            if (rawIntervalsTruncated) _fallback = true;
             _intervals += intervals.Count; _over33 += intervals.Over33; _over50 += intervals.Over50;
         }
         return _seconds >= 20;
