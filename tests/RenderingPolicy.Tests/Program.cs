@@ -565,6 +565,20 @@ for (int stage = 0; stage < quickBench.TotalStages; stage++)
     if (stage < 20) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
 }
 Check(quickNames.Distinct().Count() == 21 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
+Check(PerformanceBenchmark.GeometryInvalid(false, true, true, 5000, 1) &&
+    PerformanceBenchmark.GeometryInvalid(true, false, true, 5000, 1) &&
+    PerformanceBenchmark.GeometryInvalid(true, true, false, 5000, 1) &&
+    PerformanceBenchmark.GeometryInvalid(true, true, true, 400, 1), "Detect geometry and adapter changes independently of frame stalls");
+Check(!PerformanceBenchmark.GeometryInvalid(true, true, true, 5000, 3.2), "A slow sampling interval alone is not geometry instability");
+var quickRetry = new PerformanceBenchmark(0, quick: true);
+for (int quickTick = 1; quickTick <= 9; quickTick++)
+    quickRetry.Add((5 + quickTick) * 1000, 1, 50, 45, (50,16,20,33,1,0));
+quickRetry.CompleteStage();
+quickRetry.Advance(14000);
+quickRetry.Add(20000, 1, 50, 45, (50,16,20,33,1,0));
+quickRetry.RestartStage(21000);
+Check(quickRetry.CompletedStages == 1 && quickRetry.Index == 1 && quickRetry.MeasuredSeconds == 0 &&
+    !quickRetry.Paused && quickRetry.WarmupRemaining(21000) == 5, "Automatic retry restarts only the unstable quick stage without entering pause");
 var quickPartial = new PerformanceBenchmark(0, quick: true);
 quickPartial.Add(6000, 1, 50, 45, (50,16,20,33,1,0));
 Check(quickPartial.Recommendation().StartsWith("Incomplete quick screening"), "Incomplete quick results are explicitly identified");
