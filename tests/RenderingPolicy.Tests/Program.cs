@@ -313,4 +313,22 @@ Check(RenderingPolicy.SelectDdaOutputs(Array.Empty<PixelRegion>(), new[] { adjac
 Check(RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, physicalScope, true, false).Length == 0, "A device reset invalidates scope");
 Check(RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, new[] { adjacentA }, true, true).SequenceEqual(new[] { adjacentA }), "Disconnected outputs cannot remain eligible");
 Check(!RenderingPolicy.CoversDdaRegion(offBottom, trialScope, physicalScope, out _), "Incompatible physical output still prevents DXGI composition");
+var fixedCrop = RenderingPolicy.FitSnapshotCrop(new PixelRegion(10, 10, 710, 489), 24, primary);
+Check(fixedCrop == new PixelRegion(0, 0, 748, 527), "Snapshot padding shifts at edge without changing texture size");
+Check(RenderingPolicy.FitSnapshotCrop(new PixelRegion(1220, 601, 1920, 1080), 24, primary) == new PixelRegion(1172, 553, 1920, 1080), "Opposite edge retains size and window coverage");
+Check(RenderingPolicy.FitSnapshotCrop(new PixelRegion(-10, 0, 700, 479), 24, primary).IsEmpty, "Crop cannot invent uncaptured pixels");
+Check(RenderingPolicy.FitSnapshotCrop(new PixelRegion(0, 0, 700, 479), 24, new PixelRegion(0, 0, 700, 479)) == new PixelRegion(0, 0, 700, 479), "Narrow snapshot uses available size");
+Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, false) == 1000.0 / 30, "Static stable desktop reduces capture polling");
+Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 10, false) == 1000.0 / 60 && RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, true) == 1000.0 / 60, "Movement and first frame retain full polling cadence");
+Check(RenderingPolicy.AdaptiveDdaInterval(15, 700, 500, false) == 1000.0 / 15, "Adaptive polling respects lower preset");
+Check(RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, firstCrossing, trialScope, 0), "Warm only inactive eligible outputs");
+Check(!RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, new[] { adjacentA }, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 3), "Ineligible and repeatedly unavailable outputs are not warmed");
+Check(RenderingPolicy.CanReusePrivateOptical(true, false, false, false, false, false, 0.1f, 0.1f), "Unchanged deferred optical frame is reused");
+Check(!RenderingPolicy.CanReusePrivateOptical(true, false, true, false, false, false, 0.1f, 0.1f) && !RenderingPolicy.CanReusePrivateOptical(true, false, false, false, false, false, 0.1f, 0.2f), "New background or animation invalidates pending optical frame");
+Check(RenderingPolicy.CanRetainDdaAllocations(true, new IntPtr(1), new IntPtr(1)), "Same device may retain allocations");
+Check(!RenderingPolicy.CanRetainDdaAllocations(false, new IntPtr(1), new IntPtr(1)) &&
+    !RenderingPolicy.CanRetainDdaAllocations(true, new IntPtr(1), new IntPtr(2)) &&
+    !RenderingPolicy.CanRetainDdaAllocations(true, IntPtr.Zero, IntPtr.Zero), "Invalidation and device change cannot retain allocations");
+Check(!RenderingPolicy.CanReusePrivateOptical(true, true, false, false, false, false, 0.1f, 0.1f) &&
+    !RenderingPolicy.CanReusePrivateOptical(true, false, false, true, false, false, 0.1f, 0.1f), "Resize and settings invalidate deferred work");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

@@ -92,11 +92,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private float _lastBlurPx = -1;
     private float _lastSweepPos = float.NaN;
     private bool _outputValid;
+    private bool _privateOpticalPending;
+    private float _pendingSweepPos;
     private IntPtr _presentedSurface;
     private bool _windowCaptureProtection;
     internal bool RenderDeferred { get; private set; }
     internal bool HasPresentedSurface => _presentedSurface != IntPtr.Zero;
-    internal void InvalidatePresentation() { _presentedSurface = IntPtr.Zero; _outputValid = false; }
+    internal void InvalidatePresentation() { _presentedSurface = IntPtr.Zero; _outputValid = false; _privateOpticalPending = false; }
     internal long PresentationDeferrals { get; private set; }
     internal int ConsecutivePresentationDeferrals { get; private set; }
     internal double LastPresentationWaitMs { get; private set; }
@@ -166,8 +168,8 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         }
     }
 
-    private readonly SizedResourceCache<CachedCapture> _fullCaptureCache = new(2, 1_500_000);
-    private readonly SizedResourceCache<CachedCapture> _halfCaptureCache = new(2, 1_500_000);
+    private readonly SizedResourceCache<CachedCapture> _fullCaptureCache = new(6, 4_000_000);
+    private readonly SizedResourceCache<CachedCapture> _halfCaptureCache = new(6, 4_000_000);
     internal int CaptureAllocations { get; private set; }
     internal int CaptureCacheHits { get; private set; }
 
@@ -421,7 +423,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             DeviceReuses++;
             _journal.Write("GPU", $"Reuse default snapshot device across outputs 0x{_monitor.ToInt64():X} -> 0x{monitor.ToInt64():X}; adapter={AdapterName}");
             _hasCapture = false; _hasCapturedOnce = false; _uploadedSnapshot = null;
-            _blurValid = false; _outputValid = false;
+            _blurValid = false; _outputValid = false; _privateOpticalPending = false;
         }
         else Reset();
         _monitor = monitor; _gdiOnly = snapshotMode;
@@ -435,7 +437,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         if (!_gdiOnly) { Reset(); return; }
         _uploadedSnapshot = null;
         _hasCapture = false; _hasCapturedOnce = false;
-        _blurValid = false; _outputValid = false;
+        _blurValid = false; _outputValid = false; _privateOpticalPending = false;
         _lumaDirty = true; _sampledLuminance = 0.2;
         CaptureBackend = "Suspended";
         _journal.Write("GPU", "Snapshot rendering suspended; device retained.");
@@ -520,7 +522,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             desktop = new PixelRegion(virtualLeft, virtualTop, virtualLeft + Win32Interop.GetSystemMetrics(78),
                 virtualTop + Win32Interop.GetSystemMetrics(79));
         }
-        var capture = RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad, desktop);
+        var capture = snapshot != null
+            ? RenderingPolicy.FitSnapshotCrop(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), pad, desktop)
+            : RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad, desktop);
         if (capture.IsEmpty) return false;
         int capLeft = capture.Left, capTop = capture.Top, capRight = capture.Right, capBottom = capture.Bottom;
         int capW = capRight - capLeft, capH = capBottom - capTop;
@@ -534,7 +538,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             _hasCapture = false;
             _hasCapturedOnce = false;
-            _outputValid = false;
+            _outputValid = false; _privateOpticalPending = false;
         }
 
         // A single duplication output cannot cover a window spanning displays.
@@ -588,7 +592,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
 
         // Render into a private GPU texture. On a steady-size frame the
         // compositor lock is needed only for the final copy and dirty rect.
-        if (!resizeOutput)
+        bool reusePending = RenderingPolicy.CanReusePrivateOptical(_privateOpticalPending, resizeOutput, blurChanged,
+            force, lumaChanged, geometryChanged, _pendingSweepPos, sweepPos);
+        if (!resizeOutput && !reusePending)
             RenderOptical();
         var d3dImg = _d3dImage ??= new D3DImage();
         var wait = System.Diagnostics.Stopwatch.StartNew();
@@ -630,6 +636,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         _presentedFrames++;
+        _privateOpticalPending = false;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
         return true;
@@ -648,6 +655,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             ReportSlowPresentation("optical submission", _lastSubmitMs);
             _blurValid = true;
             _lastBlurPx = blurPx;
+            _privateOpticalPending = true; _pendingSweepPos = sweepPos;
         }
     }
 
@@ -965,7 +973,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _capH = capH;
         _blurW = blurW; _blurH = blurH;
         _hasCapture = false; _hasCapturedOnce = false;
-        _blurValid = false; _outputValid = false;
+        _blurValid = false; _outputValid = false; _privateOpticalPending = false;
 
         var cache = blurW < capW || blurH < capH ? _halfCaptureCache : _fullCaptureCache;
         if (cache.Take(capW, capH) is { } cached)
@@ -1177,7 +1185,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     {
         _presentedSurface = IntPtr.Zero;
         _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
-        _windowCaptureProtection = false; RenderDeferred = false;
+        _windowCaptureProtection = false; RenderDeferred = false; _privateOpticalPending = false;
         ConsecutivePresentationDeferrals = 0;
         ReleaseGdiBuffers();
 
