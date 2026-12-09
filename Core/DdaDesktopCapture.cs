@@ -186,7 +186,7 @@ internal sealed class DdaDesktopCapture
                         _context!.CopySubresourceRegion(texture,0,0,0,0,frame,0,new Box(x,y,0,x+w,y+h,1));
                         var next = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI direct ROI", gpuTexture:texture,
                             gpuDevice:device.NativePointer, gpuRevision:++_revision, recycle:t=>Recycle(t,generation,w,h),
-                            isDda:true, sourcePresentAt:present);
+                            isDda:true, sourcePresentAt:present, isDirectRoi:true);
                         transferred = true;
                         _roiPending?.ReleaseGpu(); _roiPending = next;
                         output.Revision = ++_outputRevision;
@@ -490,7 +490,7 @@ internal sealed class DdaDesktopCapture
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
         PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
-        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false)
+        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false, bool directRoi = false)
     {
         failed = false;
         LastCaptureUnchanged = false;
@@ -513,7 +513,7 @@ internal sealed class DdaDesktopCapture
                 !RenderingPolicy.IsFrameSizeValid(bounds.Right - bounds.Left, bounds.Bottom - bounds.Top))
                 throw new InvalidOperationException("DXGI composition exceeds capture memory budget.");
             long now = Environment.TickCount64;
-            bool roiEligible = skipUnchanged && adaptive && !gap && selected.Length == 1 &&
+            bool roiEligible = directRoi && skipUnchanged && adaptive && !gap && selected.Length == 1 &&
                 RenderingPolicy.CanDirectDdaRoi(selected[0], bounds);
             if (_roiCandidate != bounds) { _roiCandidate = bounds; _roiStableSince = now; }
             if (_roiActive && (!roiEligible || _roiOutput != selected[0] || _roiBounds != bounds || _lastComposedOutputRevision < 0))

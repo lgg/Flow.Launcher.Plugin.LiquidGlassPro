@@ -7,7 +7,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 3;
+    private const int Schema = 4;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
@@ -21,7 +21,7 @@ internal static class BenchmarkHistory
         else
         {
             normalized.DdaWait = normalized.DdaCompact = normalized.DdaDirect = false;
-            normalized.DdaAutoCrop = normalized.DdaSinglePoll = normalized.DdaLowLatency = false;
+            normalized.DdaAutoCrop = normalized.DdaSinglePoll = normalized.DdaLowLatency = normalized.ExperimentalDirectRoi = false;
             normalized.ExperimentalCompositionPacing = normalized.ExperimentalAsyncOptical = false;
         }
         normalized.TraceDispatcherOperations = false;

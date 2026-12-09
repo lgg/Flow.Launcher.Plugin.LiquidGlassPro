@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false, bool DirectRoi = false);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -99,7 +99,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
                 _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
-                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.Fps != request.Fps)
+                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.DirectRoi != request.DirectRoi || _streamRequest.Fps != request.Fps)
                 return false;
             if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
@@ -140,7 +140,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long lastRecompose = Interlocked.Read(ref _recomposeRevision);
                 long stableSince = Environment.TickCount64, lastWarmup = stableSince - 75;
                 bool idlePolling = false;
-                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact, lastSinglePoll = request.SinglePoll, lastAligned = request.PresentationAligned;
+                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact, lastSinglePoll = request.SinglePoll, lastAligned = request.PresentationAligned, lastRoi = request.DirectRoi;
                 double captureLead = 2;
                 int lastFps = request.Fps;
                 int recoveries = 0; bool hadFrame = false, warmupAllowed = true;
@@ -176,9 +176,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
                         retryAt = double.PositiveInfinity;
                     }
-                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.SinglePoll != lastSinglePoll || current.PresentationAligned != lastAligned || current.Fps != lastFps)
+                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.SinglePoll != lastSinglePoll || current.PresentationAligned != lastAligned || current.DirectRoi != lastRoi || current.Fps != lastFps)
                     {
-                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastSinglePoll = current.SinglePoll; lastAligned = current.PresentationAligned; lastFps = current.Fps;
+                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastSinglePoll = current.SinglePoll; lastAligned = current.PresentationAligned; lastRoi = current.DirectRoi; lastFps = current.Fps;
                         nextPublication = 0; next = clock.Elapsed.TotalMilliseconds;
                         retryAt = double.PositiveInfinity; idlePolling = false;
                         stableSince = pendingSince = Environment.TickCount64;
@@ -208,7 +208,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
                             current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
                             publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
-                            targetFps: current.Fps, adaptive: current.Compact); }
+                            targetFps: current.Fps, adaptive: current.Compact, directRoi: current.DirectRoi); }
                         finally { EndDdaCall(); }
                     }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;

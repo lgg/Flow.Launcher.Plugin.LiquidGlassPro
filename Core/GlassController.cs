@@ -232,7 +232,7 @@ internal sealed class GlassController : IDisposable
         _journal.Write(category, $"g={_captureGeneration} hwnd=0x{_hwnd.ToInt64():X} {detail}");
 
     private void LogSettings(string reason) =>
-        Trace("SETTINGS", $"{reason}: enabled={_settings.Enabled}; source={_settings.BackgroundSource}; dda={_settings.ExperimentalDdaExclusion}; adapterTrial={_settings.DdaAdapterWideTrial}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; singlePoll={_settings.DdaSinglePoll}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}; auto={_settings.LiveWindowBackgroundRefresh}; fps={_settings.RefreshFps}; preset={_settings.Preset}; mode={_settings.StyleMode}; blur={_settings.BlurRadius}; refraction={_settings.RefractionStrength}; dispersion={_settings.EdgeDispersion}; sweep={_settings.MirrorSweep}; adaptive={_settings.AdaptiveContrast}");
+        Trace("SETTINGS", $"{reason}: enabled={_settings.Enabled}; source={_settings.BackgroundSource}; dda={_settings.ExperimentalDdaExclusion}; adapterTrial={_settings.DdaAdapterWideTrial}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; singlePoll={_settings.DdaSinglePoll}; roi={_settings.ExperimentalDirectRoi}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}; auto={_settings.LiveWindowBackgroundRefresh}; fps={_settings.RefreshFps}; preset={_settings.Preset}; mode={_settings.StyleMode}; blur={_settings.BlurRadius}; refraction={_settings.RefractionStrength}; dispersion={_settings.EdgeDispersion}; sweep={_settings.MirrorSweep}; adaptive={_settings.AdaptiveContrast}");
 
     private static string DescribeMonitor(IntPtr monitor) =>
         Win32Interop.TryGetMonitorInfo(monitor, out var info)
@@ -1348,7 +1348,7 @@ internal sealed class GlassController : IDisposable
             _ddaCompact = compact;
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
-                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll, _settings.ExperimentalCompositionPacing);
+                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll, _settings.ExperimentalCompositionPacing, _settings.ExperimentalDirectRoi);
             if (_backgroundCapture.UpdateDdaStream(request))
             {
                 _snapshotRefreshPending = false;
@@ -1752,9 +1752,9 @@ internal sealed class GlassController : IDisposable
             long sourceId = _gpuRenderer.LastPresentedFrameId;
             if (sourceId > 0)
             {
-                if (sourceId != _lastPresentedSourceId) _uniqueSourceFrames++;
+                if (sourceId > _lastPresentedSourceId) _uniqueSourceFrames++;
                 else _repeatedSourceFrames++;
-                _lastPresentedSourceId = sourceId;
+                _lastPresentedSourceId = Math.Max(sourceId, _lastPresentedSourceId);
             }
             long nowQpc = Stopwatch.GetTimestamp();
             if (_lastPresentationQpc > 0) _presentationIntervals.Add(Stopwatch.GetElapsedTime(_lastPresentationQpc, nowQpc).TotalMilliseconds);
@@ -2142,9 +2142,12 @@ internal sealed class GlassController : IDisposable
         {
             _benchmarkWindow = bounds; _benchmarkMonitorBounds = _sampledMonitorBounds; _benchmarkDpi = _dpiScale;
         }
-        if (benchmark.Current.Async && _gpuRenderer.AsyncTrialFailed) benchmark.MarkFallback();
+        if (benchmark.Current.Async && (_gpuRenderer.AsyncTrialFailed || !_gpuRenderer.AsyncOpticalActive)) benchmark.MarkFallback();
         var active = _displayedSnapshot;
-        if (!benchmark.Sources && !benchmark.Optics && active?.IsDda != true) benchmark.MarkFallback();
+        if (_activeBackend != "Direct3D 11 Liquid Glass") benchmark.MarkFallback();
+        if (!benchmark.Sources && !benchmark.Optics && (active?.IsDda != true ||
+            (benchmark.Current.Roi != (active?.IsDirectRoi == true)) ||
+            (benchmark.Current.Direct != _gpuRenderer.IsDirectSampling))) benchmark.MarkFallback();
         if (benchmark.Optics && (active?.IsLive != true || !_activeBackend.StartsWith("Direct3D 11 Liquid Glass", StringComparison.Ordinal) ||
             _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback();
         if (benchmark.Sources && (active?.IsLive != true ||

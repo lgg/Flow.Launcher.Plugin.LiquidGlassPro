@@ -2,13 +2,13 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class PerformanceBenchmark
 {
-    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false, bool? OptimizedOptics = null)
+    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false, bool? OptimizedOptics = null, bool Roi = false)
     {
         internal void ApplyTo(PluginSettings settings, bool sources)
         {
             if (OptimizedOptics is bool optimized) { settings.ExperimentalOptimizedOptics = optimized; return; }
             settings.DdaWait = Wait; settings.DdaCompact = Crop; settings.DdaDirect = Direct;
-            settings.DdaAutoCrop = false; settings.DdaSinglePoll = SinglePoll;
+            settings.DdaAutoCrop = false; settings.DdaSinglePoll = SinglePoll; settings.ExperimentalDirectRoi = Roi;
             settings.ExperimentalCompositionPacing = Clock; settings.ExperimentalAsyncOptical = Async;
             if (sources) settings.BackgroundSource = Source;
         }
@@ -28,7 +28,8 @@ internal sealed class PerformanceBenchmark
         new("async+crop+direct", false, true, true, false, true),
         new("crop+direct+singlepoll", false, true, true, false, false, SinglePoll: true),
         new("direct+singlepoll", false, false, true, false, false, SinglePoll: true),
-        new("crop+direct+singlepoll+clock", false, true, true, true, false, SinglePoll: true)
+        new("crop+direct+singlepoll+clock", false, true, true, true, false, SinglePoll: true),
+        new("crop+direct+roi", false, true, true, false, false, Roi: true)
     };
     internal static readonly Mode[] SourceModes =
     {
@@ -196,7 +197,7 @@ internal sealed class PerformanceBenchmark
         return new(best.Mode, false, $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
             $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +
-            $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}, ddasinglepoll {Flag(best.Mode.SinglePoll)}. " +
+            $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}, ddasinglepoll {Flag(best.Mode.SinglePoll)}, ddaroi {Flag(best.Mode.Roi)}. " +
             "Score=min(distinct source submissions, accepted) - 30 × long-interval fraction - 0.15 × age P95 above 25ms (when available); verify visually.");
     }
 

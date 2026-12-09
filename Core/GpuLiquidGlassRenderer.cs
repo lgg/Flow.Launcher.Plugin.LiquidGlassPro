@@ -98,6 +98,8 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private readonly ResourceViewCache<ID3D11ShaderResourceView> _directViews = new(6, 8_000_000);
     internal string DirectViewDiagnostics => $"SRV cache hits={_directViews.Hits}; misses={_directViews.Misses}; idle renderer texture bytes={_surfaceCache.TotalCost + _fullCaptureCache.TotalCost + _halfCaptureCache.TotalCost}";
     private bool _lastDirectSampling, _directSamplingFailed;
+    internal bool IsDirectSampling => _lastDirectSampling;
+    internal bool AsyncOpticalActive => _asyncOptical != null && !_asyncFailed;
     internal long DirectSamples { get; private set; }
     private static readonly Vector4 IdentityUv = new(0, 0, 1, 1);
     private void ClearDirectView()
