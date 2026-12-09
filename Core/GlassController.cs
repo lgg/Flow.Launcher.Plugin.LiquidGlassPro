@@ -10,6 +10,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Media3D;
 using System.Windows.Threading;
+using Vortice.Direct3D11;
 using Flow.Launcher.Plugin.LiquidGlassPro.Native;
 using Flow.Launcher.Plugin.LiquidGlassPro.Shaders;
 
@@ -31,14 +32,24 @@ internal sealed class GlassController : IDisposable
     private bool _ddaAttempted, _ddaVerified;
     private readonly DdaProbeRetry _ddaRetry = new();
     private readonly HashSet<PixelRegion> _verifiedDdaOutputs = new();
+    private readonly HashSet<PixelRegion> _preflightOutputs = new(), _preflightAttempted = new();
+    private HwndSource? _preflightSource;
+    private DdaExclusionProbe? _preflightProbe;
+    private PixelRegion _preflightRegion;
+    private bool _geometryInvalidated = true, _geometryValid, _geometryHighContrast;
+    private double _lastGeometrySampleMs = double.NegativeInfinity, _geometryAnimationUntil;
+    private int _geometrySamples, _geometryCacheHits;
 
     private PixelRegion[] _physicalOutputs = Array.Empty<PixelRegion>();
-    private bool DdaCovers(PixelRegion region) => _verifiedDdaOutputs.Any(output => output.Contains(region)) ||
-        RenderingPolicy.CoversDdaRegion(region, _verifiedDdaOutputs, _physicalOutputs, out _);
+    private PixelRegion[] EligibleDdaOutputs() => _verifiedDdaOutputs.Concat(
+        _preflightOutputs.Where(_ => RenderingPolicy.CanUsePreflight(_verifiedDdaOutputs.Count > 0, true))).Distinct().ToArray();
+    private bool DdaCovers(PixelRegion region) => RenderingPolicy.CoversDdaRegion(region, EligibleDdaOutputs(), _physicalOutputs, out _);
     private void ClearDdaCache(string reason)
     {
         if (_verifiedDdaOutputs.Count > 0) Trace("DDA", $"Clear verified output cache: {reason}");
+        CancelPreflight(retry: false);
         _verifiedDdaOutputs.Clear();
+        _preflightOutputs.Clear(); _preflightAttempted.Clear();
     }
     private string _ddaDetail = "Not tested for this output.";
     private readonly BackgroundCaptureService _backgroundCapture;
@@ -321,6 +332,7 @@ internal sealed class GlassController : IDisposable
                     Attach();
 
                 _logicalVisible = true;
+                _geometryInvalidated = true;
                 _ddaRetry.GeometryChanged(_frameClock.Elapsed.TotalMilliseconds);
                 _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + RenderingPolicy.DdaPreferenceMs;
                 _captureGeneration++;
@@ -422,6 +434,7 @@ internal sealed class GlassController : IDisposable
         _gpuRenderer.Reset();
         _allowDirectCapture = true;
         _lastMonitor = IntPtr.Zero;
+        _geometryValid = false; _geometryInvalidated = true;
 
         if (_window != null)
         {
@@ -520,6 +533,11 @@ internal sealed class GlassController : IDisposable
 
     private IntPtr OnDisplayMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == 0x0047 && lParam != IntPtr.Zero)
+        {
+            var position = Marshal.PtrToStructure<Win32Interop.WINDOWPOS>(lParam);
+            if ((position.Flags & 0x0003) != 0x0003) _geometryInvalidated = true;
+        }
         if ((msg == 0x0046 || msg == 0x0018) && !_snapshotCaptureInProgress && !_excludeFromCaptureOk && Win32Interop.IsWindowCaptureHidden(hwnd))
         {
             // Capture before the OS shows the layered launcher, when the final
@@ -549,6 +567,7 @@ internal sealed class GlassController : IDisposable
             ReplaceSnapshot(null); _openingSnapshot = null; _snapshotActive = false; _preShowCapture = false;
             _snapshotOpenPending = _logicalVisible;
             _lastMonitor = IntPtr.Zero;
+            _geometryValid = false; _geometryInvalidated = true;
             ClearDdaCache("display topology/device changed");
             _physicalOutputs = Win32Interop.GetDisplayRegions();
             RefreshDisplayRates();
@@ -566,7 +585,7 @@ internal sealed class GlassController : IDisposable
             _ddaRetry.GeometryChanged(_frameClock.Elapsed.TotalMilliseconds);
             CancelProbe(resetAttempt: true);
             _gdiExclusionVerified = false;
-            _geometryDirty = true;
+            _geometryDirty = true; _geometryInvalidated = true;
             Trace("DDA", $"DPI changed; retained {_verifiedDdaOutputs.Count} verified output(s).");
             RequestSnapshotRefresh("DPI change", RenderingPolicy.SnapshotMoveDebounceMs);
             _forceNextRender = true;
@@ -576,7 +595,7 @@ internal sealed class GlassController : IDisposable
 
     private void QueueGeometryUpdate()
     {
-        _geometryDirty = true;
+        _geometryDirty = true; _geometryInvalidated = true;
         if (_logicalVisible && _window?.IsVisible == true) HookRenderingLoop();
     }
 
@@ -708,7 +727,7 @@ internal sealed class GlassController : IDisposable
         { _compositionPaced++; UpdateFpsSample(); return; }
         _compositionRendered++;
         long started = Stopwatch.GetTimestamp();
-        try { RenderFrameNow(geometryCurrent: true); }
+        try { RenderFrameNow(geometryCurrent: true); TryPreflightNextOutput(now); }
         finally
         {
             double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -722,6 +741,10 @@ internal sealed class GlassController : IDisposable
         if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true || _rootBorder == null)
             return false;
         double now = _frameClock.Elapsed.TotalMilliseconds;
+        bool highContrast = SystemParameters.HighContrast;
+        if (!RenderingPolicy.NeedsGeometrySample(_geometryInvalidated || highContrast != _geometryHighContrast,
+            _geometryValid, now < _geometryAnimationUntil, now - _lastGeometrySampleMs))
+        { _geometryCacheHits++; return true; }
         if (_rootBorder.ActualWidth < 2 || _rootBorder.ActualHeight < 2)
             return false;
 
@@ -736,6 +759,8 @@ internal sealed class GlassController : IDisposable
             return false;
         }
 
+        _geometryValid = true; _geometryInvalidated = false; _geometryHighContrast = highContrast;
+        _lastGeometrySampleMs = now; _geometrySamples++;
         int screenX = (int)Math.Round(tl.X);
         int screenY = (int)Math.Round(tl.Y);
         int pxW = Math.Max(2, (int)Math.Round(br.X - tl.X));
@@ -752,7 +777,8 @@ internal sealed class GlassController : IDisposable
 
         var monitor = Win32Interop.MonitorAt(screenX + pxW / 2, screenY + pxH / 2);
         var windowRegion = new PixelRegion(screenX, screenY, screenX + pxW, screenY + pxH);
-        bool keepDda = _ddaVerified && DdaCovers(windowRegion) && !SystemParameters.HighContrast;
+        if (_preflightProbe != null && windowRegion.Intersects(_preflightRegion)) CancelPreflight(retry: true);
+        bool keepDda = _ddaVerified && DdaCovers(windowRegion) && !highContrast;
         if (monitor != _lastMonitor)
         {
             Trace("MONITOR", $"{DescribeMonitor(_lastMonitor)} -> {DescribeMonitor(monitor)}; window={screenX},{screenY} {pxW}x{pxH}; DPI={dpiScale*96:F0}; dda={_ddaVerified}; probe={_ddaProbe != null}");
@@ -1075,7 +1101,7 @@ internal sealed class GlassController : IDisposable
         _lastSnapshotAttemptMs = _frameClock.Elapsed.TotalMilliseconds;
         if (!Win32Interop.TryGetMonitorInfo(monitor, out var info)) return;
         var display = new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom);
-        if (!display.Contains(windowRegion))
+        if (!_ddaVerified && !display.Contains(windowRegion))
         {
             int x = Win32Interop.GetSystemMetrics(76), y = Win32Interop.GetSystemMetrics(77);
             display = new PixelRegion(x, y, x + Win32Interop.GetSystemMetrics(78), y + Win32Interop.GetSystemMetrics(79));
@@ -1086,7 +1112,7 @@ internal sealed class GlassController : IDisposable
             RenderingPolicy.SnapshotPaddingPx, display);
         if (_ddaVerified)
         {
-            var verified = _verifiedDdaOutputs.ToArray();
+            var verified = EligibleDdaOutputs();
             region = RenderingPolicy.StableDdaRegion(windowRegion, display, _ddaRequestedRegion, verified, _physicalOutputs);
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
@@ -1275,6 +1301,71 @@ internal sealed class GlassController : IDisposable
         else if (previouslyExcluded) InvalidateProbe("display affinity lost");
     }
 
+    // Preflight other displays using a small independent, non-activating
+    // layered WPF HWND. The real launcher must already have passed both
+    // marker phases; a test HWND alone never authorizes a live stream.
+    private void TryPreflightNextOutput(double now)
+    {
+        if (!_ddaVerified || _verifiedDdaOutputs.Count == 0 || !_backgroundCapture.DdaStreamActive ||
+            _preflightProbe != null || !_settings.ExperimentalDdaExclusion || !_settings.LiveWindowBackgroundRefresh ||
+            !_logicalVisible || _window?.IsVisible != true || SystemParameters.HighContrast || CanCapture ||
+            !_ddaRetry.Ready(now)) return;
+        var current = new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight);
+        var target = _physicalOutputs.FirstOrDefault(output => !output.Intersects(current) &&
+            !_verifiedDdaOutputs.Contains(output) && !_preflightAttempted.Contains(output) &&
+            output.Right - output.Left >= 128 && output.Bottom - output.Top >= 96);
+        if (target.IsEmpty) return;
+        _preflightAttempted.Add(target);
+        _preflightRegion = target;
+        ID3D11Device? device = null;
+        try
+        {
+            device = _gpuRenderer.AcquireWindowCaptureDevice(_screenX + _pixelWidth / 2, _screenY + _pixelHeight / 2);
+            if (device == null) throw new InvalidOperationException("No renderer device for output preflight.");
+            var parameters = new HwndSourceParameters("LiquidGlassPro DXGI preflight")
+            {
+                PositionX = target.Left + 16, PositionY = target.Top + 16,
+                Width = 96, Height = 64, UsesPerPixelOpacity = true,
+                WindowStyle = unchecked((int)0x90000000), // WS_POPUP | WS_VISIBLE
+                ExtendedWindowStyle = 0x080000A8 // WS_EX_NOACTIVATE | TOOLWINDOW | TOPMOST | TRANSPARENT
+            };
+            var source = new HwndSource(parameters);
+            _preflightSource = source;
+            var grid = new Grid { Background = Brushes.Transparent, IsHitTestVisible = false };
+            source.RootVisual = grid;
+            if (!Win32Interop.IsLayered(source.Handle) || !Win32Interop.GetWindowRect(source.Handle, out var rect) ||
+                !target.Contains(new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom)))
+                throw new InvalidOperationException("Preflight HWND not fully located on the requested display.");
+            Trace("DDA-PREFLIGHT", $"Starting layered output test: {target}");
+            _preflightProbe = new DdaExclusionProbe(grid, source.Handle, device, _journal, (outcome, detail) =>
+            {
+                _preflightProbe = null;
+                _preflightSource?.Dispose(); _preflightSource = null;
+                if (outcome == DdaProbeOutcome.Passed && _verifiedDdaOutputs.Count > 0)
+                {
+                    _preflightOutputs.Add(target);
+                    _geometryInvalidated = true;
+                    RequestSnapshotRefresh("additional output preflight passed", 0);
+                }
+                Trace("DDA-PREFLIGHT", $"Output={target}; outcome={outcome}; {detail}");
+            });
+            device = null; // probe owns this COM reference
+        }
+        catch (Exception ex)
+        {
+            device?.Dispose();
+            CancelPreflight(retry: false);
+            Trace("DDA-PREFLIGHT", $"Output={target}; unavailable: {ex.Message}");
+        }
+    }
+
+    private void CancelPreflight(bool retry)
+    {
+        if (retry && _preflightProbe != null) _preflightAttempted.Remove(_preflightRegion);
+        _preflightProbe?.Dispose(); _preflightProbe = null;
+        _preflightSource?.Dispose(); _preflightSource = null;
+    }
+
     private void TryActivateCachedDda(PixelRegion region)
     {
         if (_ddaVerified || _ddaProbe != null || _captureProbe != null || !_settings.ExperimentalDdaExclusion ||
@@ -1288,7 +1379,7 @@ internal sealed class GlassController : IDisposable
         }
         _ddaVerified = _ddaAttempted = true;
         _ddaRetry.Complete(DdaProbeOutcome.Passed, _frameClock.Elapsed.TotalMilliseconds);
-        _ddaDetail = "Cached marker exclusion reapplied; visual correctness remains experimental.";
+        _ddaDetail = "Cached launcher marker exclusion reapplied; per-output preflight may supplement real-window checks; visual correctness remains experimental.";
         Trace("DDA", $"Cached exclusion activated; outputs={_verifiedDdaOutputs.Count}");
         _captureGeneration++;
         _backgroundCapture.Stop();
@@ -1382,6 +1473,7 @@ internal sealed class GlassController : IDisposable
     {
         if (_ddaAttempted || _ddaVerified || _ddaProbe != null)
             Trace("DDA", $"Reset; reason={reason}; retry={retry}; attempted={_ddaAttempted}; active={_ddaVerified}; probing={_ddaProbe != null}; last={_ddaDetail}");
+        CancelPreflight(retry: true);
         _ddaProbe?.Dispose(); _ddaProbe = null;
         if (_ddaVerified)
         {
@@ -1505,6 +1597,7 @@ internal sealed class GlassController : IDisposable
         _renderNoChange = _renderDeferredCount = _renderHoldCount = 0;
         _renderWallSum = _renderWallMax = 0;
         _deliveryCount = 0; _deliveryAgeSum = _deliveryAgeMax = 0;
+        _geometrySamples = _geometryCacheHits = 0;
         _pipelineSamples = 0; _geometryMs = _drainMs = _geometryMax = _drainMax = 0;
         _lastStreamPolls = _backgroundCapture.StreamSamples;
         _lastStreamProduced = _backgroundCapture.StreamProduced;
@@ -1518,7 +1611,7 @@ internal sealed class GlassController : IDisposable
         double seconds = (now - _fpsStart) / 1000;
         _presentedFps = _fpsFrames / seconds;
         SampleDwm(seconds);
-        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms; geometry avg/max={(_pipelineSamples == 0 ? 0 : _geometryMs / _pipelineSamples):F2}/{_geometryMax:F2}ms; drain avg/max={(_pipelineSamples == 0 ? 0 : _drainMs / _pipelineSamples):F2}/{_drainMax:F2}ms";
+        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms; geometry samples={_geometrySamples}; cache hits={_geometryCacheHits}; geometry avg/max={(_pipelineSamples == 0 ? 0 : _geometryMs / _pipelineSamples):F2}/{_geometryMax:F2}ms; drain avg/max={(_pipelineSamples == 0 ? 0 : _drainMs / _pipelineSamples):F2}/{_drainMax:F2}ms";
         Trace("PACING", _lastPacingSample);
         Trace("DWM", _dwmRate);
         Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
@@ -1575,7 +1668,7 @@ internal sealed class GlassController : IDisposable
             $"Detail: {_backendDetail}",
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
             $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; marker exclusion passed {_ddaVerified}; active {_displayedSnapshot?.IsDda == true}; {_ddaDetail}",
-            $"DXGI retry: failures {_ddaRetry.Failures}/{DdaProbeRetry.MaximumFailures}; blocked {_ddaAttempted && !_ddaVerified && _ddaProbe == null}; cooldown/stability wait {_ddaRetry.WaitMs(now):F0}ms; gate {_lastDdaBlocked}; cached outputs {_verifiedDdaOutputs.Count}",
+            $"DXGI retry: failures {_ddaRetry.Failures}/{DdaProbeRetry.MaximumFailures}; blocked {_ddaAttempted && !_ddaVerified && _ddaProbe == null}; cooldown/stability wait {_ddaRetry.WaitMs(now):F0}ms; gate {_lastDdaBlocked}; cached actual outputs {_verifiedDdaOutputs.Count}; preflight passed {_preflightOutputs.Count}/{_physicalOutputs.Length}; preflight active {_preflightProbe != null}",
             $"HWND: 0x{_hwnd.ToInt64():X}; layered: {Win32Interop.IsLayered(_hwnd)}; AllowsTransparency: {_window?.AllowsTransparency}",
             $"Layered GDI: {_gdiExclusionVerified}; single-monitor region: {_insideVerifiedMonitor}; {_probeDetail}",
             $"Static snapshot: {_snapshotActive && _displayedSnapshot is { IsLive: false }}; background source: {_displayedSnapshot?.Backend ?? "None"}; unchanged pixels age: {_displayedSnapshot?.AgeSeconds:F1}s; {_snapshotDetail}",
@@ -1712,6 +1805,7 @@ internal sealed class GlassController : IDisposable
 
     private void PlayOpenAnimation()
     {
+        _geometryAnimationUntil = _frameClock.Elapsed.TotalMilliseconds + 500;
         if (_rootBorder is null) return;
 
         if (_rootBorder.RenderTransform is not ScaleTransform st)

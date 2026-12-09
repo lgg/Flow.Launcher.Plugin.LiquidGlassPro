@@ -107,45 +107,31 @@ internal static class RenderingPolicy
         return false;
     }
 
-    internal const int MaximumMonitorGapPx = 4;
-
-    // Only fill small holes in the physical desktop, never pixels belonging
-    // to an unverified output. A narrow edge strip may precede the
-    // adjacent verified display without intersecting that display yet.
+    // A window can extend past the physical desktop or into a gap between
+    // displays. Only those non-display pixels may be synthesized. Every
+    // intersecting physical display must be eligible for capture.
     internal static bool CoversDdaRegion(PixelRegion required, IEnumerable<PixelRegion> verified,
         IReadOnlyList<PixelRegion> physical, out bool hasGap)
     {
         hasGap = false;
         if (required.IsEmpty) return false;
-        var allVerified = verified.Distinct().ToArray();
-        var outputs = allVerified.Where(x => x.Intersects(required)).ToArray();
-        if (CoversRegion(required, outputs)) return true;
-        if (physical.Count == 0 || outputs.Length == 0 || allVerified.Length < 2 ||
-            physical.Any(x => x.Intersects(required) && !outputs.Contains(x))) return false;
-        // Only nearby verified displays may justify filling an edge strip.
-        var nearby = allVerified.Where(x => Intersect(
-            new PixelRegion(required.Left - MaximumMonitorGapPx, required.Top - MaximumMonitorGapPx,
-                required.Right + MaximumMonitorGapPx, required.Bottom + MaximumMonitorGapPx), x).IsEmpty == false).ToArray();
-        if (nearby.Length < 2) return false;
-        var envelope = nearby.Aggregate(Union);
-        if (!envelope.Contains(required)) return false;
-        var remaining = new List<PixelRegion> { required };
-        foreach (var output in outputs)
-        {
-            remaining = remaining.SelectMany(piece => Subtract(piece, output)).ToList();
-            if (remaining.Count > 64) return false;
-        }
-        long area = 0;
-        foreach (var gap in remaining)
-        {
-            int w = gap.Right - gap.Left, h = gap.Bottom - gap.Top;
-            if (Math.Min(w, h) > MaximumMonitorGapPx || physical.Any(x => x.Intersects(gap))) return false;
-            area += (long)w * h;
-        }
-        if (area > (long)MaximumMonitorGapPx * ((required.Right - required.Left) + (required.Bottom - required.Top))) return false;
-        hasGap = remaining.Count > 0;
+        var eligible = verified.Distinct().Where(output => output.Intersects(required)).ToArray();
+        if (eligible.Length == 0) return false;
+        if (physical.Any(output => output.Intersects(required) && !eligible.Contains(output))) return false;
+        if (CoversRegion(required, eligible)) return true;
+        if (physical.Count == 0 || !physical.Any(output => output.Intersects(required))) return false;
+        hasGap = true;
         return true;
     }
+
+    internal const double GeometryWatchdogMs = 100;
+    internal static bool NeedsGeometrySample(bool invalidated, bool valid, bool animating, double ageMs) =>
+        invalidated || !valid || animating || ageMs < 0 || ageMs >= GeometryWatchdogMs;
+
+    // Output preflight is supplementary: it cannot authorize capture on an
+    // untested real launcher HWND.
+    internal static bool CanUsePreflight(bool launcherMarkerPassed, bool outputMarkerPassed) =>
+        launcherMarkerPassed && outputMarkerPassed;
 
     internal static PixelRegion StableDdaRegion(PixelRegion required, PixelRegion display, PixelRegion previous,
         IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
@@ -153,7 +139,8 @@ internal static class RenderingPolicy
         const int guard = 64, padding = 256, tile = 64;
         // A bounded crop may extend into a verified adjacent output before the
         // window crosses it. Prefer that envelope only if every pixel is safe.
-        var envelope = verified.Aggregate(display, Union);
+        var localLimit = Union(display, required);
+        var envelope = verified.Aggregate(localLimit, Union);
         PixelRegion Crop(int pad, PixelRegion limit) => ClipCapture(required.Left, required.Top,
             required.Right - required.Left, required.Bottom - required.Top, pad, limit);
         bool FitsBudget(PixelRegion region)
@@ -163,19 +150,19 @@ internal static class RenderingPolicy
                 IsFrameSizeValid(region.Right - region.Left, region.Bottom - region.Top);
         }
         var expandedGuard = Crop(guard, envelope);
-        var inner = FitsBudget(expandedGuard) && CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, display);
-        if (previous.Contains(inner) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
+        var inner = FitsBudget(expandedGuard) && CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, localLimit);
+        if (previous.Contains(required) && previous.Contains(inner) && FitsBudget(previous) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
         var expanded = Crop(padding, envelope);
         bool crossOutput = FitsBudget(expanded) &&
             CoversDdaRegion(expanded, verified, physical, out _);
-        var limit = crossOutput ? envelope : display;
-        var padded = crossOutput ? expanded : Crop(padding, display);
+        var limit = crossOutput ? envelope : localLimit;
+        var padded = crossOutput ? expanded : Crop(padding, localLimit);
         int Down(int x) => (int)Math.Floor(x / (double)tile) * tile;
         int Up(int x) => (int)Math.Ceiling(x / (double)tile) * tile;
         var aligned = Intersect(limit, new PixelRegion(Down(padded.Left), Down(padded.Top), Up(padded.Right), Up(padded.Bottom)));
         if (aligned.Contains(required) && FitsBudget(aligned) &&
             CoversDdaRegion(aligned, verified, physical, out _)) return aligned;
-        if (CoversDdaRegion(padded, verified, physical, out _)) return padded;
+        if (padded.Contains(required) && FitsBudget(padded) && CoversDdaRegion(padded, verified, physical, out _)) return padded;
         return required;
     }
 
