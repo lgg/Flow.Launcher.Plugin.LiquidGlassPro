@@ -81,6 +81,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
             image.AddDirtyRect(new Int32Rect(0, 0, _outW, _outH));
             _presentedFrames++; LastPresentedSourceAt = frame.SourceAt;
+            LastPresentedFrameId = frame.FrameId;
             OpticsStatus = optimized ? "Optimized" : requestOptimized ? "Original (optimized unavailable)" : "Original";
             _lastSubmitMs = frame.SubmitMs;
             result = true;
@@ -170,7 +171,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
             public void Dispose() { Event.Dispose(); Target.Dispose(); Texture.Dispose(); }
         }
-        internal sealed record Completed(AsyncFrameKey Key, long CreatedAt, long SourceAt, double SubmitMs, Slot Slot);
+        internal sealed record Completed(AsyncFrameKey Key, long CreatedAt, long SourceAt, long FrameId, double SubmitMs, Slot Slot);
         internal sealed class Frame : IDisposable
         {
             private readonly AsyncOpticalStage _owner;
@@ -178,6 +179,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             internal Frame(AsyncOpticalStage owner, Completed value) { _owner = owner; _value = value; }
             internal ID3D11Texture2D Texture => _value!.Slot.Texture;
             internal long SourceAt => _value!.SourceAt;
+            internal long FrameId => _value!.FrameId;
             internal double SubmitMs => _value!.SubmitMs;
             private Completed DetachValue() => Interlocked.Exchange(ref _value, null)!;
             internal void Return() => _owner.ReturnReady(DetachValue());
@@ -279,7 +281,8 @@ internal sealed partial class GpuLiquidGlassRenderer
                         double submit = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                         _lastRequested = snapshot; _lastCrop = crop; _lastKey = key; _lastRadius = blurPx; _lastGlass = glass; _hasLast = true;
                         Interlocked.Increment(ref _submitted);
-                        _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, submit, slot), source, start);
+                        if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot.FrameId, Stopwatch.GetTimestamp(), 1);
+                        _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, snapshot.FrameId, submit, slot), source, start);
                         transferred = true; slot = null;
                         Volatile.Write(ref _pendingGpu, 1);
                         PollPending();

@@ -1302,6 +1302,7 @@ internal sealed class GlassController : IDisposable
         {
             double now = _frameClock.Elapsed.TotalMilliseconds;
             _liveAcceptedTotal++;
+            if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.SourceAccepted(snapshot.FrameId, Stopwatch.GetTimestamp(), unchanged ? 1 : 0);
             _backgroundUpdates.Enqueue(now);
             TrimBackgroundRate(_backgroundUpdates, now);
             if (!unchanged) _backgroundChanges.Enqueue(now);
@@ -1764,6 +1765,7 @@ internal sealed class GlassController : IDisposable
             long nowQpc = Stopwatch.GetTimestamp();
             if (_lastPresentationQpc > 0) _presentationIntervals.Add(Stopwatch.GetElapsedTime(_lastPresentationQpc, nowQpc).TotalMilliseconds);
             _lastPresentationQpc = nowQpc;
+            if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.WpfSubmitted(_gpuRenderer.LastPresentedFrameId, nowQpc, frames);
             long present = _gpuRenderer.LastPresentedSourceAt;
             if (present > 0 && present <= nowQpc) _sourceAge.Add(Stopwatch.GetElapsedTime(present, nowQpc).TotalMilliseconds);
             _lastFrameUtc = DateTimeOffset.UtcNow;
@@ -2099,7 +2101,7 @@ internal sealed class GlassController : IDisposable
                 typeof(GlassController).Assembly.GetName().Version?.ToString() ?? "unknown",
                 (_benchmark.Optics ? "optics" : _benchmark.Sources ? "sources" : "render") + (_benchmarkFull ? "-full" : "-compact"),
                 _benchmarkWindow.Right - _benchmarkWindow.Left, _benchmarkWindow.Bottom - _benchmarkWindow.Top,
-                _benchmarkDpi, _benchmarkRelocated, _benchmarkResults, Stopwatch.Frequency, _benchmark.Measurements);
+                _benchmarkDpi, _benchmarkRelocated, _benchmarkRelocated ? "Unavailable: relocated" : _benchmark.Recommendation(), Stopwatch.Frequency, _benchmark.Measurements);
             if (!BenchmarkHistory.SaveExport(_journal.RootPath, export))
                 Trace("BENCHMARK", "JSON/CSV export could not be saved completely.");
         }
@@ -2162,6 +2164,7 @@ internal sealed class GlassController : IDisposable
         }
         string summary = $"stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + $"; position={bounds.Left},{bounds.Top}";
         Trace("BENCHMARK", summary);
+        if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.StageCompleted(benchmark.Index + 1, Stopwatch.GetTimestamp(), benchmark.Current.Name);
         _benchmarkResults += summary + Environment.NewLine;
         _benchmarkAdvanceQueued = true;
         bool moreStages = benchmark.Advance(now);

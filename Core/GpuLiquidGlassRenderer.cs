@@ -115,6 +115,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     }
     private long _presentedFrames;
     internal long LastPresentedSourceAt { get; private set; }
+    internal long LastPresentedFrameId { get; private set; }
     public long PresentedFrames => _presentedFrames;
     public string AdapterName { get; private set; } = "Not initialized";
     public string CaptureBackend { get; private set; } = "None";
@@ -769,6 +770,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
         }
         _presentedFrames++; LastPresentedSourceAt = snapshot?.SourcePresentAt ?? 0;
+        LastPresentedFrameId = snapshot?.FrameId ?? 0;
         _privateOpticalPending = false;
         _blurValid = true; _outputValid = true;
         _lastBlurPx = blurPx; _lastSweepPos = sweepPos;
@@ -785,6 +787,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             }
             finally { _passTimer.End(_ctx11!); }
             _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot?.FrameId ?? 0, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
             ReportSlowPresentation("optical submission", _lastSubmitMs);
             _blurValid = true;
             _lastBlurPx = blurPx;

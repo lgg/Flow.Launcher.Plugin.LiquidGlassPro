@@ -10,6 +10,8 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 // Pixel buffers stay in memory; the visible launcher is never sampled.
 internal sealed class DesktopSnapshot
 {
+    private static long _nextFrameId;
+    internal long FrameId { get; } = System.Threading.Interlocked.Increment(ref _nextFrameId);
     internal PixelRegion Bounds { get; }
     internal byte[] Pixels { get; }
     private readonly RetainedResource<ID3D11Texture2D>? _gpu;
