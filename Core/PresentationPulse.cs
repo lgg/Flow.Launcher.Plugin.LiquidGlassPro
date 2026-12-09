@@ -25,7 +25,7 @@ internal sealed class PresentationPulse : IDisposable
         _queueCount = _callbackCount = 0;
         return result;
     }
-    private long _lastTickError = long.MinValue;
+    private long _lastTickError = long.MinValue, _lastSlowTick = long.MinValue;
     internal long Requests => Interlocked.Read(ref _requests);
     internal long Coalesced => Interlocked.Read(ref _coalesced);
 
@@ -79,6 +79,9 @@ internal sealed class PresentationPulse : IDisposable
                         {
                             double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                             _callbackCount++; _callbackSum += elapsed; _callbackMax = Math.Max(_callbackMax, elapsed);
+                            long wall = Environment.TickCount64;
+                            if ((delay >= 50 || elapsed >= 33) && (_lastSlowTick == long.MinValue || wall - _lastSlowTick >= 500))
+                            { _lastSlowTick = wall; _journal.Write("UI-SLOW", $"dispatcher queue={delay:F1}ms; callback={elapsed:F1}ms; rate={Volatile.Read(ref _rate)}"); }
                             Volatile.Write(ref _queued, 0);
                         }
                     }));

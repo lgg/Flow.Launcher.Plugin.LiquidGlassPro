@@ -108,7 +108,7 @@ Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a c
 Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
 Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
 Check(RenderingPolicy.PresentationWaitMs(0) == 0, "Presentation first attempts a nonblocking lock");
-Check(RenderingPolicy.PresentationWaitMs(3) == 3, "Repeated contention uses a short bounded wait");
+Check(RenderingPolicy.PresentationWaitMs(3) == 0 && RenderingPolicy.PresentationWaitMs(100) == 0, "Repeated presentation contention never adds dispatcher wait");
 Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 17, 1000.0/60) - 1000.0/30) < 0.001, "Capture deadlines preserve absolute phase despite late wakeup");
 Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 100, 20) - 120) < 0.001, "Capture skips missed deadlines rather than bursting");
 Check(RenderingPolicy.DeferWgc(true, false, 3000, 2000), "Never start visible capture while native window is hidden");
@@ -287,4 +287,19 @@ Check(RenderingPolicy.NeedsGeometrySample(true, true, false, 1) && RenderingPoli
 Check(RenderingPolicy.NeedsGeometrySample(false, true, false, 100) && RenderingPolicy.NeedsGeometrySample(false, false, false, 1), "Watchdog and uninitialized geometry force sampling");
 Check(!RenderingPolicy.CoversDdaRegion(adjacentB, new[] { adjacentA }, new[] { adjacentA, adjacentB }, out _), "Enumerating a connected display does not authorize capture there");
 Check(RenderingPolicy.CoversDdaRegion(offBottom, new[] { adjacentA }, new[] { adjacentA }, out bool edgeFill) && edgeFill, "Physical edge fill remains available with just the launcher-verified display");
+var motionCrop = RenderingPolicy.StableDdaRegion(stableRequired, stableDisplay, default, new[] { stableDisplay }, new[] { stableDisplay }, 180, 0);
+Check(motionCrop.Right > stableRegion.Right && motionCrop.Contains(stableRequired), "Fast movement expands crop in its direction");
+var predictedLeft = RenderingPolicy.PredictDdaCrop(new PixelRegion(1000, 100, 1600, 600), stableDisplay, -1000, 0);
+Check(predictedLeft.Left == 488 && predictedLeft.Right == 1600, "Motion prediction is bounded and directional");
+Check(RenderingPolicy.StableDdaRegion(edgeWindow, adjacentA, default, new[] { adjacentA }, new[] { adjacentA, adjacentB }, 1000, 0).Right <= 1920, "Prediction cannot cross an unverified physical display");
+Check(RenderingPolicy.CanPrepareOutput(adjacentB, new[] { adjacentA }), "A connected output can reserve empty texture memory");
+Check(!RenderingPolicy.CanPrepareOutput(largeB, new[] { largeA }), "Preparation obeys combined memory budget");
+Check(!RenderingPolicy.CanPrepareOutput(new PixelRegion(7680, 0, 9600, 1080), new[] { adjacentA, adjacentB, belowDisplay, new PixelRegion(3840, 0, 5760, 1080) }), "Preparation obeys output count budget");
+Check(RenderingPolicy.ShouldRecoverDda(true, true, 1, 0) && RenderingPolicy.ShouldRecoverDda(false, false, 500, 0), "Recover a stalled or previously working duplication once");
+Check(!RenderingPolicy.ShouldRecoverDda(true, true, 1200, 1) && !RenderingPolicy.ShouldRecoverDda(false, true, 1, 0), "Persistent and initial unsupported failures are bounded");
+Check(double.IsPositiveInfinity(RenderingPolicy.DdaRetryDeadline(16, 8, 1000.0 / 60, 10, false)), "No chain of retries within a nominal frame");
+Check(Math.Abs(RenderingPolicy.DdaRetryDeadline(16, 0, 1000.0 / 60, 10, true) - 1000.0 / 120) < 0.001, "Retry is separate from the nominal capture deadline");
+Check(RenderingPolicy.CanAcceptDdaPacket(1, 1, stableRegion, stableRequired), "A covering packet is accepted");
+Check(!RenderingPolicy.CanAcceptDdaPacket(1, 2, stableRegion, stableRequired), "An obsolete generation is rejected");
+Check(!RenderingPolicy.CanAcceptDdaPacket(1, 1, stableRegion, new PixelRegion(1800, 0, 2000, 200)), "A non-covering packet is rejected");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
