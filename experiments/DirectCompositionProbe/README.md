@@ -22,3 +22,5 @@ a separate compatibility investigation. No production DirectComposition backend
 or performance claim is implied by a successful build.
 
 Run `DirectCompositionProbe.exe --waitable` to compare a frame-latency waitable flip-model chain (maximum frame latency 1) with the regular path. The probe falls back if creation of the waitable chain is unsupported. It reports p95 intervals between successful Present calls, not physical scanout FPS.
+
+`--compact` selects a 712×131 client area; default is 712×479. `--benchmark` performs 5 seconds of warmup and 20 seconds of measurement, prints aggregate Present/s and interval P95/P99, and exits. Combine with `--waitable` to compare swap chains. Keep the window visible on the same display. These are synthetic presentation-only tests, not actual glass capture or optical rendering.

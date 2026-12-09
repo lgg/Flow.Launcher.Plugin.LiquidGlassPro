@@ -339,6 +339,16 @@ internal static class RenderingPolicy
         return required;
     }
 
+    internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) => ageMs <= 50 && sourceLagMs <= 34;
+
+    internal static bool PreferAutomaticCrop(PixelRegion stable, PixelRegion compact, double motionAgeMs)
+    {
+        if (motionAgeMs < 300 || stable.IsEmpty || compact.IsEmpty) return false;
+        long a = (long)(stable.Right - stable.Left) * (stable.Bottom - stable.Top);
+        long b = (long)(compact.Right - compact.Left) * (compact.Bottom - compact.Top);
+        return b <= a * .75;
+    }
+
     internal static int PrimaryDdaOutput(PixelRegion required, IReadOnlyList<PixelRegion> selected)
     {
         int primary = -1; long largest = 0;

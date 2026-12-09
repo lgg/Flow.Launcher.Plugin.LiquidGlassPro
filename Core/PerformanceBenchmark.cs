@@ -2,7 +2,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class PerformanceBenchmark
 {
-    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async);
+    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto);
     internal static readonly Mode[] Modes =
     {
         new("baseline", false, false, false, false, false),
@@ -13,10 +13,20 @@ internal sealed class PerformanceBenchmark
         new("clock+crop+direct", false, true, true, true, false),
         new("async+crop+direct", false, true, true, false, true)
     };
+    internal static readonly Mode[] SourceModes =
+    {
+        new("auto", false, false, false, false, false),
+        new("wgc-windows", false, false, false, false, false, BackgroundSourceMode.WindowGraphicsCapture),
+        new("wgc-monitor", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture)
+    };
     private readonly Mode[] _schedule;
+    private readonly int _modeCount;
+    internal bool Sources { get; }
     private readonly List<Measurement> _measurements = new();
-    private sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback);
-    private readonly List<double> _p95 = new(), _p99 = new();
+    private sealed record Measurement(Mode Mode, double Optical, double Accepted, double P95, int Intervals, int Over33, bool Fallback, double? AgeP95);
+    private readonly List<double> _p95 = new(), _p99 = new(), _ageP95 = new();
+    private readonly HashSet<string> _backends = new();
+    private double _sourceFrames, _producedFrames; private int _gateSkips;
     private double _seconds, _accepted, _optical;
     private int _intervals, _over33, _over50;
     private bool _fallback;
@@ -41,16 +51,20 @@ internal sealed class PerformanceBenchmark
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => _schedule[Index];
-    internal PerformanceBenchmark(double now, int cycles = 1)
+    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false)
     {
-        StartedAt = now;
+        StartedAt = now; Sources = sources;
+        var modes = sources ? SourceModes : Modes; _modeCount = modes.Length;
         _schedule = Enumerable.Range(0, Math.Clamp(cycles, 1, 3))
-            .SelectMany(cycle => cycle % 2 == 0 ? Modes.AsEnumerable() : Modes.Reverse()).ToArray();
+            .SelectMany(cycle => cycle % 2 == 0 ? modes.AsEnumerable() : modes.Reverse()).ToArray();
     }
-    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals)
+    internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? sourceAgeP95 = null, long sourceFrames = 0, long producedFrames = 0, int gateSkips = 0, string? backend = null)
     {
         if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
         _seconds += seconds; _optical += optical; _accepted += accepted;
+        if (sourceAgeP95 is double age && double.IsFinite(age) && age >= 0) _ageP95.Add(age);
+        _sourceFrames += Math.Max(0, sourceFrames); _producedFrames += Math.Max(0, producedFrames); _gateSkips += Math.Max(0, gateSkips);
+        if (!string.IsNullOrEmpty(backend)) _backends.Add(backend);
         if (intervals.Count > 0)
         {
             _p95.Add(intervals.P95); _p99.Add(intervals.P99);
@@ -63,42 +77,44 @@ internal sealed class PerformanceBenchmark
         if (values.Count == 0) return 0;
         values.Sort(); int n = values.Count; return (values[(n - 1) / 2] + values[n / 2]) / 2;
     }
-    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; median-window p95/p99={Median(_p95):F2}/{Median(_p99):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}";
+    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; median-window p95/p99={Median(_p95):F2}/{Median(_p99):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(_ageP95.Count == 0 ? "n/a" : Median(_ageP95).ToString("F2") + "ms")}; DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends)}";
     internal string CompleteStage()
     {
         _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),
-            Median(_p95), _intervals, _over33, _fallback));
+            Median(_p95), _intervals, _over33, _fallback, _ageP95.Count == 0 ? null : Median(_ageP95)));
         return Summary();
     }
 
     internal string Recommendation()
     {
         if (_measurements.Count != TotalStages) return "Recommendation unavailable: incomplete run.";
-        int cycles = TotalStages / Modes.Length;
+        int cycles = TotalStages / _modeCount;
         var ranked = _measurements.GroupBy(x => x.Mode)
             .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0))
             .Select(group => new
             {
                 Mode = group.Key, Optical = group.Average(x => x.Optical), Accepted = group.Average(x => x.Accepted),
                 P95 = group.Average(x => x.P95),
-                LongFraction = (double)group.Sum(x => x.Over33) / Math.Max(1, group.Sum(x => x.Intervals))
+                LongFraction = (double)group.Sum(x => x.Over33) / Math.Max(1, group.Sum(x => x.Intervals)),
+                AgeP95 = group.All(x => x.AgeP95.HasValue) ? group.Average(x => x.AgeP95!.Value) : (double?)null
             })
-            .OrderByDescending(x => Math.Min(x.Optical, x.Accepted) - 30 * x.LongFraction)
+            .OrderByDescending(x => Math.Min(x.Optical, x.Accepted) - 30 * x.LongFraction - (Sources ? 0 : Math.Max(0, (x.AgeP95 ?? 0) - 25) * .15))
             .ThenBy(x => x.P95).ToArray();
         if (ranked.Length == 0) return "Recommendation unavailable: all modes fell back or lack interval data.";
         var best = ranked[0];
         static string Flag(bool value) => value ? "on" : "off";
+        if (Sources) return $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. Compare actual backends and source-age availability; visual correctness required.";
         return $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
             $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +
             $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}. " +
-            "Score=min(optical, accepted) - 30 × long-interval fraction; verify visually.";
+            "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × median-window age P95 above 25ms (when available); verify visually.";
     }
 
     internal bool Advance(double now)
     {
         if (Index + 1 >= TotalStages) return false;
         Index++; StartedAt = now; _seconds = _accepted = _optical = 0;
-        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); return true;
+        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); _ageP95.Clear(); _backends.Clear(); _sourceFrames = _producedFrames = 0; _gateSkips = 0; return true;
     }
 }

@@ -87,6 +87,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(tests, term, "Stop performance benchmark", "Restore original settings", "benchmark stop", 140,
             () => { _controller?.StopBenchmark(); return false; });
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
+        if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
+            return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
         AddResult(tests, term, "Performance benchmark", "Seven modes, compact window; Enter starts/stops, Esc pauses",
@@ -95,6 +97,10 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
         AddResult(tests, term, "Performance benchmark — repeat", "Two cycles in opposite order",
             "benchmark repeat", 158, () => { StartBenchmark(query, false, 2); return false; });
+        AddResult(tests, term, "Capture source benchmark", "Auto, WGC windows, WGC monitor; report actual backend and fallback", "benchmark sources", 156,
+            () => { StartBenchmark(query, false, 1, sources: true); return false; });
+        AddResult(tests, term, "Capture source benchmark — repeat", "Two reversed-order source cycles", "benchmark sources repeat", 155,
+            () => { StartBenchmark(query, false, 2, sources: true); return false; });
         AddResult(tests, term, "Performance benchmark — full window, repeat", "Two cycles with a larger launcher",
             "benchmark full repeat", 157, () => { StartBenchmark(query, true, 2); return false; });
         if (testScope && term == "benchmark stop") return tests.Where(result => result.Title == "Stop performance benchmark").ToList();
@@ -134,6 +140,9 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddToggle(results, query, term, "ddacrop", "DXGI compact settled crop",
             "Reduce capture area after movement stops", "compact region", 125,
             () => _settings.DdaCompact, value => _settings.DdaCompact = value);
+        AddToggle(results, query, term, "ddaautocrop", "Automatic compact capture",
+            "Opt-in: use compact region when settled area is at least 25% smaller", "adaptive crop", 125,
+            () => _settings.DdaAutoCrop, value => _settings.DdaAutoCrop = value);
         AddToggle(results, query, term, "ddadirect", "Direct GPU snapshot sampling",
             "Skip intermediate crop copy; reuse SRV", "direct texture", 125,
             () => _settings.DdaDirect, value => _settings.DdaDirect = value);
@@ -257,7 +266,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (route.Scope == CommandScope.Root) return basic;
         if (route.Scope == CommandScope.Test) return tests;
         results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddadirect", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
@@ -275,18 +284,18 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return term is "benchmark" or "bench" or "benchmark full" or "benchmark repeat" or "benchmark full repeat";
     }
 
-    private void StartBenchmark(Query query, bool full, int cycles)
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false)
     {
         string keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword;
-        string command = keyword + " test benchmark" + (full ? " full" : "") + (cycles > 1 ? " repeat" : "");
-        _controller?.StartBenchmark(command, cycles, full);
+        string command = keyword + " test benchmark" + (sources ? " sources" : full ? " full" : "") + (cycles > 1 ? " repeat" : "");
+        _controller?.StartBenchmark(command, cycles, full, sources);
     }
 
-    private List<Result> BenchmarkResults(Query query, bool full, int cycles)
+    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false)
     {
         var results = new List<Result>();
-        Func<bool> execute = () => { StartBenchmark(query, full, cycles); return false; };
-        AddResult(results, "", "Performance benchmark" + (full ? " — full window" : ""),
+        Func<bool> execute = () => { StartBenchmark(query, full, cycles, sources); return false; };
+        AddResult(results, "", (sources ? "Capture source benchmark" : "Performance benchmark") + (full ? " — full window" : ""),
             $"{cycles} cycle(s) · Enter starts/stops · Esc pauses · keep stationary", "", 160, execute);
         if (full)
         {

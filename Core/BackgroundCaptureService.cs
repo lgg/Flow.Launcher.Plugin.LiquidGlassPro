@@ -21,6 +21,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     private readonly WindowGraphicsCapture _capture;
     private readonly DdaDesktopCapture _dda;
     private readonly DiagnosticJournal _journal;
+    private readonly GpuAccessGate _gpuAccess;
     private bool? _lastMode;
     private readonly object _streamGate = new();
     private DdaStreamRequest? _streamRequest;
@@ -125,7 +126,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 Marshal.ThrowExceptionForHR(Win32Interop.RoInitialize(1));
                 initialized = true;
                 using var waiter = new CaptureDeadlineWaiter();
-                _capture.Close();
+                using (var access = _gpuAccess.EnterWorker()) _capture.Close();
                 _lastMode = true;
                 _dda.InvalidateComposition();
                 _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms; high-resolution timer={waiter.HighResolution}");
@@ -195,14 +196,19 @@ internal sealed class BackgroundCaptureService : IDisposable
                     bool regularPoll = now >= next;
                     if (regularPoll) next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
                     retryAt = double.PositiveInfinity;
-                    var started = Stopwatch.GetTimestamp();
+                    long started;
                     DesktopSnapshot? snapshot; string detail; bool failed;
-                    BeginDdaCall();
-                    try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
-                        current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
-                        publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
-                        targetFps: current.Fps, adaptive: current.Compact); }
-                    finally { EndDdaCall(); }
+                    using (var access = _gpuAccess.EnterWorker())
+                    {
+                        if (epoch != Volatile.Read(ref _epoch)) break;
+                        started = Stopwatch.GetTimestamp();
+                        BeginDdaCall();
+                        try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
+                            current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
+                            publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
+                            targetFps: current.Fps, adaptive: current.Compact); }
+                        finally { EndDdaCall(); }
+                    }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     if (frameWait > 0) next = RenderingPolicy.NextFrameDrivenDeadline(now, clock.Elapsed.TotalMilliseconds, current.Fps);
                     Interlocked.Increment(ref _streamSamples);
@@ -214,6 +220,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     {
                         snapshot?.ReleaseGpu(); recoveries++; Interlocked.Increment(ref _ddaRecoveries);
                         _journal.Write("DDA-RECOVERY", $"Reopening duplication on capture worker; elapsed={elapsed:F1}ms; failed={failed}; timeout={timedOut}");
+                        using var access = _gpuAccess.EnterWorker();
                         BeginDdaCall();
                         try { _dda.Close(preservePrepared: true); }
                         finally { EndDdaCall(); }
@@ -258,7 +265,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                     long wall = Environment.TickCount64;
                     if (warmupAllowed && hadFrame && wall - stableSince >= 50 && wall - lastWarmup >= 75 && epoch == Volatile.Read(ref _epoch))
                     {
-                        lastWarmup = wall; BeginDdaCall();
+                        lastWarmup = wall;
+                        using var access = _gpuAccess.EnterWorker();
+                        BeginDdaCall();
                         long warmStart = Stopwatch.GetTimestamp();
                         try { _dda.PrepareNextOutput(device, current.Physical, current.Verified, current.Required); }
                         finally { EndDdaCall(); }
@@ -280,7 +289,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             }
             finally
             {
-                try { BeginDdaCall(); _dda.Close(preservePrepared: Volatile.Read(ref _disposed) == 0); }
+                try { using var access = _gpuAccess.EnterWorker(); BeginDdaCall(); _dda.Close(preservePrepared: Volatile.Read(ref _disposed) == 0); }
                 catch (Exception ex) { _journal.Write("DDA-STREAM", $"Cleanup failed: {ex.Message}"); }
 
                 finally
@@ -299,8 +308,9 @@ internal sealed class BackgroundCaptureService : IDisposable
         });
         return true;
     }
-    internal BackgroundCaptureService(DiagnosticJournal journal)
+    internal BackgroundCaptureService(DiagnosticJournal journal, GpuAccessGate? gpuAccess = null)
     {
+        _gpuAccess = gpuAccess ?? new GpuAccessGate();
         _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal);
     }
     private int _busy, _stopRequested = 1, _disposed;
@@ -320,6 +330,7 @@ internal sealed class BackgroundCaptureService : IDisposable
         {
             lock (_gate)
             {
+                using var access = _gpuAccess.EnterWorker();
                 IntPtr oldContext = IntPtr.Zero;
                 bool initialized = false;
                 var clock = Stopwatch.StartNew();
@@ -388,7 +399,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal void DiscardPreparedOutputs()
     {
         if (Volatile.Read(ref _disposed) == 0)
-            _ = _worker.Submit(() => { _dda.DiscardPrepared(); return true; });
+            _ = _worker.Submit(() => { using var access = _gpuAccess.EnterWorker(); _dda.DiscardPrepared(); return true; });
     }
 
     internal void Stop()
@@ -406,6 +417,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             lock (_gate)
             {
                 if (epoch != Volatile.Read(ref _epoch) || Volatile.Read(ref _stopRequested) == 0) return false;
+                using var access = _gpuAccess.EnterWorker();
                 int hr = Win32Interop.RoInitialize(1);
                 try { _capture.Close(); _dda.Close(preservePrepared: Volatile.Read(ref _disposed) == 0); _lastMode = null; _journal.Write("WORKER", $"Capture sessions stopped; epoch={epoch}"); }
                 finally { if (hr >= 0) Win32Interop.RoUninitialize(); }
@@ -418,7 +430,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Stop();
-        _ = _worker.Submit(() => { _dda.Close(); return true; });
+        _ = _worker.Submit(() => { using var access = _gpuAccess.EnterWorker(); _dda.Close(); return true; });
         _worker.Dispose();
     }
 }

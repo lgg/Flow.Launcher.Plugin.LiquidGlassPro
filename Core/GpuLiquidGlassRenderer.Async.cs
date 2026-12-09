@@ -40,12 +40,12 @@ internal sealed partial class GpuLiquidGlassRenderer
         if (_asyncFailed) return false;
         try
         {
-            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, _glassBytecode!, _journal);
+            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, _glassBytecode!, _journal, _gpuAccess);
             var stage = _asyncOptical;
             if (stage.Failed || stage.BusyAgeMs >= 250)
                 throw new InvalidOperationException(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.");
             stage.Submit(key, snapshot, crop, blurPx, inputUv, glass);
-            using var frame = stage.Take(key);
+            using var frame = stage.Take(key, snapshot.SourcePresentAt);
             if (frame == null)
             {
                 // Initial switch retains the last complete sync frame. No UI wait.
@@ -99,6 +99,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly byte[] _vsCode, _blurCode, _glassCode;
         private readonly DiagnosticJournal _journal;
         private readonly CaptureWorker _worker;
+        private readonly GpuAccessGate _gpuAccess;
         private readonly System.Threading.Timer _completionTimer;
         private readonly object _gate = new();
         private readonly List<Slot> _free = new(3);
@@ -125,8 +126,9 @@ internal sealed partial class GpuLiquidGlassRenderer
         private LiquidGlassParamsCB _lastGlass;
         private float _lastRadius;
         private bool _hasLast;
-        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal)
+        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal, GpuAccessGate gpuAccess)
         {
+            _gpuAccess = gpuAccess;
             _device = device.QueryInterface<ID3D11Device>();
             _vsCode = vs; _blurCode = blur; _glassCode = glass; _journal = journal;
             try
@@ -217,13 +219,14 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
         }
         private bool _readyPresent;
-        internal Frame? Take(AsyncFrameKey key)
+        internal Frame? Take(AsyncFrameKey key, long newestSourceAt)
         {
             lock (_gate)
             {
                 var ready = _ready.Take(); _readyPresent = false;
                 if (ready == null) return null;
-                if (ready.Key != key || Stopwatch.GetElapsedTime(ready.CreatedAt).TotalMilliseconds > 100)
+                if (ready.Key != key || !RenderingPolicy.AsyncFrameFresh(Stopwatch.GetElapsedTime(ready.CreatedAt).TotalMilliseconds,
+                    ready.SourceAt > 0 && newestSourceAt > ready.SourceAt ? Stopwatch.GetElapsedTime(ready.SourceAt, newestSourceAt).TotalMilliseconds : 0))
                 { ReturnSlot(ready.Slot); _hasLast = false; return null; }
                 return new Frame(this, ready);
             }
@@ -248,6 +251,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                     bool transferred = false;
                     try
                     {
+                        using var access = _gpuAccess.EnterWorker();
                         if (Volatile.Read(ref _closed) != 0) return false;
                         // Poll once, then submit the newest requested frame in
                         // this same job if the previous event has completed.
@@ -308,7 +312,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             if (Volatile.Read(ref _closed) != 0) { Volatile.Write(ref _busy, 0); return; }
             _ = _worker.Submit(() =>
             {
-                try { if (Volatile.Read(ref _closed) == 0) PollPending(); return true; }
+                try { using var access = _gpuAccess.EnterWorker(); if (Volatile.Read(ref _closed) == 0) PollPending(); return true; }
                 catch (Exception ex) { Volatile.Write(ref _failure, ex.Message); return false; }
                 finally { Volatile.Write(ref _busy, 0); }
             });
@@ -415,6 +419,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             {
                 try
                 {
+                    using var access = _gpuAccess.EnterWorker();
                     // Commands already submitted to the immediate context retain
                     // native references; subsequent recycled writes are ordered on
                     // the same context. Never return an incomplete private slot.
