@@ -441,6 +441,17 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _journal.Write("GPU", "Snapshot rendering suspended; device retained.");
     }
 
+    internal PixelRegion[] GetDdaCompatibleOutputs()
+    {
+        if (!IsReady || _dev11 == null) return Array.Empty<PixelRegion>();
+        try { return DdaDesktopCapture.GetCompatibleOutputs(_dev11); }
+        catch (Exception ex)
+        {
+            _journal.Write("DDA-WARMUP", $"Compatible output enumeration failed: {ex.Message}");
+            return Array.Empty<PixelRegion>();
+        }
+    }
+
     internal unsafe ID3D11Device? AcquireWindowCaptureDevice(int x, int y)
     {
         var monitor = Win32Interop.MonitorAt(x, y);
@@ -474,24 +485,20 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int winPxH,
         double dpiScale,
         float sweepPos,
-        PluginSettings settings, bool force = false, bool gdiOnly = false, DesktopSnapshot? snapshot = null)
+        PluginSettings settings, bool force = false, bool gdiOnly = false, DesktopSnapshot? snapshot = null, IntPtr physicalMonitor = default)
     {
         RenderDeferred = false;
         if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
 
-        var monitor = Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
+        var monitor = physicalMonitor != IntPtr.Zero ? physicalMonitor : Win32Interop.MonitorAt(winScreenX + winPxW / 2, winScreenY + winPxH / 2);
         SelectOutput(monitor, gdiOnly);
         if (_failedPermanently || (!_initialized && !EnsureInitialized(winScreenX + winPxW / 2, winScreenY + winPxH / 2)))
             return false;
 
         float bezelPx = (float)Math.Clamp(settings.BezelWidth * dpiScale, 6.0, 80.0);
         int pad = (int)Math.Ceiling(bezelPx);
-        // SM_X/Y/CX/CYVIRTUALSCREEN: physical desktop bounds, including negative origins.
-        int virtualLeft = Win32Interop.GetSystemMetrics(76), virtualTop = Win32Interop.GetSystemMetrics(77);
-        int virtualRight = virtualLeft + Win32Interop.GetSystemMetrics(78);
-        int virtualBottom = virtualTop + Win32Interop.GetSystemMetrics(79);
-        var desktop = new PixelRegion(virtualLeft, virtualTop, virtualRight, virtualBottom);
+        PixelRegion desktop;
         if (snapshot != null)
         {
             desktop = snapshot.Bounds;
@@ -505,6 +512,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             if (!display.Contains(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH)))
                 return false;
             desktop = display; // padding must not extend onto an unverified output
+        }
+        else
+        {
+            // Only direct desktop capture needs the virtual desktop bounds.
+            int virtualLeft = Win32Interop.GetSystemMetrics(76), virtualTop = Win32Interop.GetSystemMetrics(77);
+            desktop = new PixelRegion(virtualLeft, virtualTop, virtualLeft + Win32Interop.GetSystemMetrics(78),
+                virtualTop + Win32Interop.GetSystemMetrics(79));
         }
         var capture = RenderingPolicy.ClipCapture(winScreenX, winScreenY, winPxW, winPxH, pad, desktop);
         if (capture.IsEmpty) return false;

@@ -10,7 +10,7 @@ using Vortice.Mathematics;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
-// Owns duplication sessions for verified unrotated outputs on the renderer's
+// Owns duplication sessions for eligible unrotated outputs on the renderer's
 // D3D11 adapter. Only used after the real launcher exclusion probe passes.
 // All frame operations are serialized by BackgroundCaptureService.
 internal sealed class DdaDesktopCapture
@@ -68,6 +68,24 @@ internal sealed class DdaDesktopCapture
     private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(3, 3_000_000);
     private long _poolGeneration;
 
+    internal static PixelRegion[] GetCompatibleOutputs(ID3D11Device device)
+    {
+        using var dxgi = device.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgi.GetAdapter();
+        var result = new List<PixelRegion>();
+        for (uint i = 0; adapter.EnumOutputs(i, out var output).Success; i++)
+        {
+            using (output)
+            {
+                var desc = output.Description;
+                var r = desc.DesktopCoordinates;
+                var bounds = new PixelRegion(r.Left, r.Top, r.Right, r.Bottom);
+                if ((int)desc.Rotation <= 1 && !bounds.IsEmpty) result.Add(bounds);
+            }
+        }
+        return result.Distinct().ToArray();
+    }
+
     private static IDXGIOutputDuplication OpenOutput(ID3D11Device device, PixelRegion required, out PixelRegion bounds)
     {
         using var dxgi = device.QueryInterface<IDXGIDevice>();
@@ -110,8 +128,9 @@ internal sealed class DdaDesktopCapture
 
     internal void PrepareNextOutput(ID3D11Device device, PixelRegion[] physical, PixelRegion[] verified)
     {
-        // Only allocation and adapter capability discovery for unverified
-        // outputs. No HWND, no marker, no frame acquisition or exclusion grant.
+        // Only allocation and capability discovery outside the eligible scope.
+        // Eligible outputs may open duplication without reading pixels here.
+        // No HWND, no marker and no independent exclusion grant.
         EnsurePreparedTopology(device, physical);
         foreach (var region in physical)
         {
@@ -140,12 +159,12 @@ internal sealed class DdaDesktopCapture
                 }
                 if (verified.Contains(region))
                 {
-                    StageIs("warmup verified duplication");
+                    StageIs("warmup eligible duplication");
                     var duplicate = OpenOutput(device, region, out var actual);
                     if (actual != region) { duplicate.Dispose(); throw new InvalidOperationException("Warmup geometry changed."); }
                     _outputs.Add(region, new OutputState(region, duplicate) { LastUsedMs = Environment.TickCount64 });
                 }
-                _journal.Write("DDA-WARMUP", $"Prepared output={region}; verified={verified.Contains(region)}; no pixels acquired");
+                _journal.Write("DDA-WARMUP", $"Prepared output={region}; eligible={verified.Contains(region)}; no pixels acquired");
             }
             catch (Exception ex) { _journal.Write("DDA-WARMUP", $"Skipped {region}: {ex.Message}"); }
             finally { StageIs("idle"); }
@@ -259,7 +278,7 @@ internal sealed class DdaDesktopCapture
             EnsurePreparedTopology(device, physicalOutputs);
             var usable = verifiedOutputs.Distinct().ToArray();
             if (!RenderingPolicy.CoversDdaRegion(required, verifiedOutputs, physicalOutputs, out bool gap))
-                throw new InvalidOperationException("Required desktop area is not covered by verified DXGI outputs.");
+                throw new InvalidOperationException("Required desktop area is not covered by eligible DXGI outputs.");
             // Padding may be dropped if it reaches an unverified output.
             bool padded = RenderingPolicy.CoversDdaRegion(wanted, verifiedOutputs, physicalOutputs, out bool paddingGap) && wanted.Contains(required);
             var bounds = padded ? wanted : required;

@@ -302,4 +302,15 @@ Check(Math.Abs(RenderingPolicy.DdaRetryDeadline(16, 0, 1000.0 / 60, 10, true) - 
 Check(RenderingPolicy.CanAcceptDdaPacket(1, 1, stableRegion, stableRequired), "A covering packet is accepted");
 Check(!RenderingPolicy.CanAcceptDdaPacket(1, 2, stableRegion, stableRequired), "An obsolete generation is rejected");
 Check(!RenderingPolicy.CanAcceptDdaPacket(1, 1, stableRegion, new PixelRegion(1800, 0, 2000, 200)), "A non-covering packet is rejected");
+var physicalScope = new[] { adjacentA, adjacentB, belowDisplay };
+var trialScope = RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, physicalScope, true, true);
+Check(trialScope.SequenceEqual(new[] { adjacentA, adjacentB }), "Adapter-wide trial includes compatible outputs only after actual launcher proof");
+var firstCrossing = new PixelRegion(1800, 200, 2500, 680);
+Check(RenderingPolicy.CoversDdaRegion(firstCrossing, trialScope, physicalScope, out _), "Eligible adjacent output does not require a separate first-visit reset");
+Check(!RenderingPolicy.CoversDdaRegion(firstCrossing, new[] { adjacentA }, physicalScope, out _), "Strict per-output mode still rejects an unproven crossing");
+Check(RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, physicalScope, false, true).SequenceEqual(new[] { adjacentA }), "Strict scope retains actual proof only");
+Check(RenderingPolicy.SelectDdaOutputs(Array.Empty<PixelRegion>(), new[] { adjacentA, adjacentB }, physicalScope, true, true).Length == 0, "Enumeration never substitutes for the initial real launcher marker proof");
+Check(RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, physicalScope, true, false).Length == 0, "A device reset invalidates scope");
+Check(RenderingPolicy.SelectDdaOutputs(new[] { adjacentA }, new[] { adjacentA, adjacentB }, new[] { adjacentA }, true, true).SequenceEqual(new[] { adjacentA }), "Disconnected outputs cannot remain eligible");
+Check(!RenderingPolicy.CoversDdaRegion(offBottom, trialScope, physicalScope, out _), "Incompatible physical output still prevents DXGI composition");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

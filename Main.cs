@@ -119,6 +119,19 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             });
 
         AddResult(results, term,
+            title: $"DXGI adapter-wide trial: {(_settings.DdaAdapterWideTrial ? "ON" : "OFF")}",
+            subtitle: "Cold-start compatible outputs after a real launcher probe; OFF = strict per-display checks",
+            keywords: "ddascope cold-start monitor scope",
+            score: 123,
+            action: () =>
+            {
+                _settings.DdaAdapterWideTrial = !_settings.DdaAdapterWideTrial;
+                ApplySettings(syncTheme: false);
+                _controller?.RefreshBackground();
+                return false;
+            });
+
+        AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
             subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
             keywords: "toggle enable disable on off",

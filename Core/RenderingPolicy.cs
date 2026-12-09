@@ -124,6 +124,15 @@ internal static class RenderingPolicy
         return true;
     }
 
+    internal static PixelRegion[] SelectDdaOutputs(IEnumerable<PixelRegion> actualVerified,
+        IReadOnlyList<PixelRegion> compatible, IReadOnlyList<PixelRegion> physical, bool trialEnabled, bool proofCurrent)
+    {
+        if (!proofCurrent) return Array.Empty<PixelRegion>();
+        var actual = actualVerified.Where(output => physical.Contains(output)).Distinct().ToArray();
+        if (actual.Length == 0 || !trialEnabled) return actual;
+        return actual.Concat(compatible.Where(output => physical.Contains(output))).Distinct().ToArray();
+    }
+
     internal const double GeometryWatchdogMs = 100;
     internal static bool NeedsGeometrySample(bool invalidated, bool valid, bool animating, double ageMs) =>
         invalidated || !valid || animating || ageMs < 0 || ageMs >= GeometryWatchdogMs;
