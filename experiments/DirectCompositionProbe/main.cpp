@@ -57,6 +57,114 @@ static void draw(ID3D11DeviceContext* c, Target& t, ID3D11PixelShader* ps, ID3D1
     c->PSSetConstantBuffers(0,1,&cb);c->PSSetShaderResources(0,1,&input);c->Draw(3,0);
     ID3D11ShaderResourceView* empty=nullptr;c->PSSetShaderResources(0,1,&empty);c->OMSetRenderTargets(0,nullptr,nullptr);
 }
+struct OpticalPresenter {
+    ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IDXGISwapChain1> chain; ComPtr<IDCompositionDevice> comp;
+    ComPtr<IDCompositionTarget> target; ComPtr<IDCompositionVisual> visual;
+    ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> scenePs,blurPs,glassPs;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11Buffer> timeBuffer,blurBuffer,glassBuffer;
+    Target scene{},horizontal{},vertical{},intermediate{},back{};
+    BlurCB h{},v{}; GlassCB g{};
+    HANDLE latency=nullptr; bool copy;
+    OpticalPresenter(HWND hwnd,UINT width,UINT height,bool requestWaitable,bool useCopy,bool optimized):copy(useCopy){
+        try {
+        
+        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx));
+        ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi));
+        ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter));
+        ComPtr<IDXGIFactory2> factory; check(adapter->GetParent(IID_PPV_ARGS(&factory)));
+        DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width=width; desc.Height=height; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
+        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.Scaling=DXGI_SCALING_STRETCH; desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (requestWaitable) desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        
+        HRESULT created = factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain);
+        if (FAILED(created) && requestWaitable) {
+            desc.Flags = 0; fprintf(stderr, "Waitable swap chain unavailable; using regular flip model.\n");
+            created = factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain);
+        }
+        check(created);
+        if (desc.Flags) {
+            ComPtr<IDXGISwapChain2> paced;
+            if (SUCCEEDED(chain.As(&paced)) && SUCCEEDED(paced->SetMaximumFrameLatency(1)))
+                latency = paced->GetFrameLatencyWaitableObject();
+        }
+         check(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp)));
+        
+        check(comp->CreateTargetForHwnd(hwnd, TRUE, &target)); check(comp->CreateVisual(&visual));
+        check(visual->SetContent(chain.Get())); check(target->SetRoot(visual.Get())); check(comp->Commit());
+        back.width=width;back.height=height;
+        check(chain->GetBuffer(0,IID_PPV_ARGS(&back.texture)));
+        check(device->CreateRenderTargetView(back.texture.Get(),nullptr,&back.rtv));
+        constexpr UINT padding=32;const UINT sw=width+padding*2,sh=height+padding*2;
+        scene=makeTarget(device.Get(),sw,sh);horizontal=makeTarget(device.Get(),sw/2,sh/2);vertical=makeTarget(device.Get(),sw/2,sh/2);
+        if(copy)intermediate=makeTarget(device.Get(),width,height);
+        const char* sceneShader=R"(
+cbuffer T:register(b0){float t;float3 pad;}
+float4 ps(float4 p:SV_POSITION):SV_TARGET{
+    float s=step(.5,frac((p.y+t*720)/48));
+    float grid=step(.88,frac((p.x+p.y*.35)/72));
+    return float4(lerp(float3(.13,.21,.35),float3(.65,.8,.95),s)+grid*.04,1);
+}
+)";
+        auto vsCode=compile(kOpticalSource,"FullscreenVS","vs_5_0"), sceneCode=compile(sceneShader,"ps","ps_5_0");
+        auto blurCode=compile(kOpticalSource,"SeparableBlurPS","ps_5_0");
+        auto glassCode=compile(kOpticalSource,optimized?"LiquidGlassOptimizedPS":"LiquidGlassPS","ps_5_0");
+        
+        check(device->CreateVertexShader(vsCode->GetBufferPointer(),vsCode->GetBufferSize(),nullptr,&vs));
+        check(device->CreatePixelShader(sceneCode->GetBufferPointer(),sceneCode->GetBufferSize(),nullptr,&scenePs));
+        check(device->CreatePixelShader(blurCode->GetBufferPointer(),blurCode->GetBufferSize(),nullptr,&blurPs));
+        check(device->CreatePixelShader(glassCode->GetBufferPointer(),glassCode->GetBufferSize(),nullptr,&glassPs));
+        timeBuffer=makeBuffer(device.Get(),16);blurBuffer=makeBuffer(device.Get(),sizeof(BlurCB));glassBuffer=makeBuffer(device.Get(),sizeof(GlassCB));
+        D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxAnisotropy=1;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
+        check(device->CreateSamplerState(&sd,&sampler));
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);
+        ctx->PSSetSamplers(0,1,sampler.GetAddressOf());
+        h.texel[0]=1.f/sw;h.texel[1]=1.f/sh;h.dir[0]=1;h.radius=12;h.map[2]=h.map[3]=1;h.half[0]=.5f/sw;h.half[1]=.5f/sh;
+        v=h;v.texel[0]=1.f/horizontal.width;v.texel[1]=1.f/horizontal.height;v.dir[0]=0;v.dir[1]=1;v.radius=6;
+        v.half[0]=.5f/horizontal.width;v.half[1]=.5f/horizontal.height;
+        g.size[0]=float(width);g.size[1]=float(height);g.padding[0]=g.padding[1]=float(padding);g.capture[0]=float(sw);g.capture[1]=float(sh);
+        g.corner=18;g.bezel=12;g.slab=7;g.index=1.5168f;g.disp=6.16f;g.saturation=1.3f;g.slope=.58f;g.intercept=.1333f;g.rim=1.19f;
+        g.scrim[0]=g.scrim[1]=.1333f;g.scrim[2]=.149f;g.scrim[3]=.4f;g.sweep=.5f;g.intensity=.24f;g.width=.22f;g.gloss=.16f;
+        g.map[2]=g.map[3]=1;g.half[0]=.5f/vertical.width;g.half[1]=.5f/vertical.height;
+
+        } catch(...) { if(latency)CloseHandle(latency);latency=nullptr;throw; }
+    }
+    HRESULT render(float seconds,UINT sync,UINT flags){
+            float time[4]={seconds,0,0,0};
+            draw(ctx.Get(),scene,scenePs.Get(),timeBuffer.Get(),time);
+            draw(ctx.Get(),horizontal,blurPs.Get(),blurBuffer.Get(),&h,scene.srv.Get());
+            draw(ctx.Get(),vertical,blurPs.Get(),blurBuffer.Get(),&v,horizontal.srv.Get());
+            draw(ctx.Get(),copy?intermediate:back,glassPs.Get(),glassBuffer.Get(),&g,vertical.srv.Get());
+            if(copy)ctx->CopyResource(back.texture.Get(),intermediate.texture.Get());
+            return chain->Present(sync,flags);
+    }
+    ~OpticalPresenter(){
+        if(ctx){ctx->ClearState();ctx->Flush();}
+        if(target&&comp){target->SetRoot(nullptr);comp->Commit();}
+        if(latency)CloseHandle(latency);
+    }
+    OpticalPresenter(const OpticalPresenter&)=delete;
+    OpticalPresenter& operator=(const OpticalPresenter&)=delete;
+};
+#ifdef LG_PROBE_LIBRARY
+extern "C" __declspec(dllexport) void* __cdecl LGProbeCreate(HWND hwnd, int width,int height,int optimized){
+    DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);
+    if(!IsWindow(hwnd)||pid!=GetCurrentProcessId()||!(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CHILD)||
+        (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED)||width<16||height<16||width>4096||height>4096)return nullptr;
+    try{return new OpticalPresenter(hwnd,static_cast<UINT>(width),static_cast<UINT>(height),false,false,optimized!=0);}
+    catch(...){return nullptr;}
+}
+extern "C" __declspec(dllexport) int __cdecl LGProbeRender(void* ptr,float seconds){
+    if(!ptr)return -1;
+    HRESULT hr=static_cast<OpticalPresenter*>(ptr)->render(seconds,0,DXGI_PRESENT_DO_NOT_WAIT);
+    if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED)return 1;
+    return FAILED(hr)?-1:0;
+}
+extern "C" __declspec(dllexport) void __cdecl LGProbeDestroy(void* ptr){delete static_cast<OpticalPresenter*>(ptr);}
+#else
 int main(int argc, char** argv) {
     HWND hwnd = nullptr; HANDLE latency = nullptr;
     bool requestWaitable = false, compact = false, timed = false, copy = false, optimized = false;
@@ -78,66 +186,8 @@ int main(int argc, char** argv) {
         hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, cls.lpszClassName, L"DirectComposition standalone probe",
             style, CW_USEDEFAULT, CW_USEDEFAULT, rect.right-rect.left, rect.bottom-rect.top, nullptr, nullptr, cls.hInstance, nullptr);
         if (!hwnd) throw std::runtime_error("CreateWindowExW");
-        ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> ctx;
-        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx));
-        ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi));
-        ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter));
-        ComPtr<IDXGIFactory2> factory; check(adapter->GetParent(IID_PPV_ARGS(&factory)));
-        DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width=width; desc.Height=height; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
-        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.Scaling=DXGI_SCALING_STRETCH; desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
-        if (requestWaitable) desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        ComPtr<IDXGISwapChain1> chain;
-        HRESULT created = factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain);
-        if (FAILED(created) && requestWaitable) {
-            desc.Flags = 0; fprintf(stderr, "Waitable swap chain unavailable; using regular flip model.\n");
-            created = factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain);
-        }
-        check(created);
-        if (desc.Flags) {
-            ComPtr<IDXGISwapChain2> paced;
-            if (SUCCEEDED(chain.As(&paced)) && SUCCEEDED(paced->SetMaximumFrameLatency(1)))
-                latency = paced->GetFrameLatencyWaitableObject();
-        }
-        ComPtr<IDCompositionDevice> comp; check(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp)));
-        ComPtr<IDCompositionTarget> target; ComPtr<IDCompositionVisual> visual;
-        check(comp->CreateTargetForHwnd(hwnd, TRUE, &target)); check(comp->CreateVisual(&visual));
-        check(visual->SetContent(chain.Get())); check(target->SetRoot(visual.Get())); check(comp->Commit());
-        Target back{};back.width=width;back.height=height;
-        check(chain->GetBuffer(0,IID_PPV_ARGS(&back.texture)));
-        check(device->CreateRenderTargetView(back.texture.Get(),nullptr,&back.rtv));
-        constexpr UINT padding=32;const UINT sw=width+padding*2,sh=height+padding*2;
-        auto scene=makeTarget(device.Get(),sw,sh),horizontal=makeTarget(device.Get(),sw/2,sh/2),vertical=makeTarget(device.Get(),sw/2,sh/2);
-        Target intermediate{};if(copy)intermediate=makeTarget(device.Get(),width,height);
-        const char* sceneShader=R"(
-cbuffer T:register(b0){float t;float3 pad;}
-float4 ps(float4 p:SV_POSITION):SV_TARGET{
-    float s=step(.5,frac((p.y+t*720)/48));
-    float grid=step(.88,frac((p.x+p.y*.35)/72));
-    return float4(lerp(float3(.13,.21,.35),float3(.65,.8,.95),s)+grid*.04,1);
-}
-)";
-        auto vsCode=compile(kOpticalSource,"FullscreenVS","vs_5_0"), sceneCode=compile(sceneShader,"ps","ps_5_0");
-        auto blurCode=compile(kOpticalSource,"SeparableBlurPS","ps_5_0");
-        auto glassCode=compile(kOpticalSource,optimized?"LiquidGlassOptimizedPS":"LiquidGlassPS","ps_5_0");
-        ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> scenePs,blurPs,glassPs;
-        check(device->CreateVertexShader(vsCode->GetBufferPointer(),vsCode->GetBufferSize(),nullptr,&vs));
-        check(device->CreatePixelShader(sceneCode->GetBufferPointer(),sceneCode->GetBufferSize(),nullptr,&scenePs));
-        check(device->CreatePixelShader(blurCode->GetBufferPointer(),blurCode->GetBufferSize(),nullptr,&blurPs));
-        check(device->CreatePixelShader(glassCode->GetBufferPointer(),glassCode->GetBufferSize(),nullptr,&glassPs));
-        auto timeBuffer=makeBuffer(device.Get(),16),blurBuffer=makeBuffer(device.Get(),sizeof(BlurCB)),glassBuffer=makeBuffer(device.Get(),sizeof(GlassCB));
-        D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.MaxAnisotropy=1;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
-        ComPtr<ID3D11SamplerState> sampler;check(device->CreateSamplerState(&sd,&sampler));
-        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);
-        ctx->PSSetSamplers(0,1,sampler.GetAddressOf());
-        BlurCB h{};h.texel[0]=1.f/sw;h.texel[1]=1.f/sh;h.dir[0]=1;h.radius=12;h.map[2]=h.map[3]=1;h.half[0]=.5f/sw;h.half[1]=.5f/sh;
-        BlurCB v=h;v.texel[0]=1.f/horizontal.width;v.texel[1]=1.f/horizontal.height;v.dir[0]=0;v.dir[1]=1;v.radius=6;
-        v.half[0]=.5f/horizontal.width;v.half[1]=.5f/horizontal.height;
-        GlassCB g{};g.size[0]=float(width);g.size[1]=float(height);g.padding[0]=g.padding[1]=float(padding);g.capture[0]=float(sw);g.capture[1]=float(sh);
-        g.corner=18;g.bezel=12;g.slab=7;g.index=1.5168f;g.disp=6.16f;g.saturation=1.3f;g.slope=.58f;g.intercept=.1333f;g.rim=1.19f;
-        g.scrim[0]=g.scrim[1]=.1333f;g.scrim[2]=.149f;g.scrim[3]=.4f;g.sweep=.5f;g.intensity=.24f;g.width=.22f;g.gloss=.16f;
-        g.map[2]=g.map[3]=1;g.half[0]=.5f/vertical.width;g.half[1]=.5f/vertical.height;
+        OpticalPresenter presenter(hwnd,width,height,requestWaitable,copy,optimized);
+        latency=presenter.latency;
         printf("Full optics; %s; %s; %s; synthetic moving input. Present calls are not measured scanout.\n",
             optimized?"optimized":"original",copy?"private target + copy":"direct back buffer",latency?"waitable":"regular");
         ShowWindow(hwnd,SW_SHOW);
@@ -148,13 +198,7 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
             if(!running)break;
             if(IsIconic(hwnd)){if(timed)throw std::runtime_error("Benchmark interrupted by minimize");Sleep(50);lastPresent={};continue;}
             if(latency){DWORD wait=MsgWaitForMultipleObjectsEx(1,&latency,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);if(wait==WAIT_OBJECT_0+1||wait==WAIT_TIMEOUT)continue;if(wait!=WAIT_OBJECT_0)throw std::runtime_error("Frame latency wait failed");}
-            float time[4]={std::chrono::duration<float>(clock::now()-start).count(),0,0,0};
-            draw(ctx.Get(),scene,scenePs.Get(),timeBuffer.Get(),time);
-            draw(ctx.Get(),horizontal,blurPs.Get(),blurBuffer.Get(),&h,scene.srv.Get());
-            draw(ctx.Get(),vertical,blurPs.Get(),blurBuffer.Get(),&v,horizontal.srv.Get());
-            draw(ctx.Get(),copy?intermediate:back,glassPs.Get(),glassBuffer.Get(),&g,vertical.srv.Get());
-            if(copy)ctx->CopyResource(back.texture.Get(),intermediate.texture.Get());
-            HRESULT hr=chain->Present(1,0);check(hr); if(hr==DXGI_STATUS_OCCLUDED){if(timed)throw std::runtime_error("Benchmark interrupted by occlusion");Sleep(50);continue;}
+            HRESULT hr=presenter.render(std::chrono::duration<float>(clock::now()-start).count(),1,0);check(hr); if(hr==DXGI_STATUS_OCCLUDED){if(timed)throw std::runtime_error("Benchmark interrupted by occlusion");Sleep(50);continue;}
             auto now=clock::now();
             if(timed && std::chrono::duration<double>(now-start).count()>=5) {
                 if(measuredAt==clock::time_point{}) measuredAt=now;
@@ -176,6 +220,8 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
             if(seconds>=1){std::sort(intervals.begin(),intervals.end());double p95=intervals.empty()?0:intervals[(intervals.size()*95+99)/100-1];wchar_t title[160];swprintf_s(title,L"DComp | %.1f Present/s | p95 %.1f ms | %ls | 720 px/s",frames/seconds,p95,latency?L"waitable":L"regular");SetWindowTextW(hwnd,title);printf("Present/s %.1f, p95 %.2f ms\n",frames/seconds,p95);frames=0;sample=now;intervals.clear();}
         }
         // All rendering stops before releasing the composition target.
-        ctx->ClearState();ctx->Flush();if(latency)CloseHandle(latency);if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return 0;
-    } catch(const std::exception& e){fprintf(stderr,"Probe failed: %s\n",e.what());if(latency)CloseHandle(latency);if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return 1;}
+        if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return timed&&measuredFrames==0?1:0;
+    } catch(const std::exception& e){fprintf(stderr,"Probe failed: %s\n",e.what());if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return 1;}
 }
+
+#endif
