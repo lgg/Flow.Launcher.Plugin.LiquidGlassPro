@@ -351,13 +351,13 @@ Check(RenderingPolicy.NextDdaPublication(1000, 999, 60000, 60) == 2000 &&
     RenderingPolicy.NextDdaPublication(1000, 3005, 60000, 60) == 4000, "Absolute publication phase tolerates jitter and skips missed slots");
 Check(RenderingPolicy.CompactDdaRegion(new PixelRegion(1200, 200, 1910, 680), adjacentA, 24, trialScope, physicalScope).Right > 1920, "Compact crop preserves optical padding across an eligible seam");
 Check(RenderingPolicy.ShouldHybridPresent(16, 60) && !RenderingPolicy.ShouldHybridPresent(5, 60), "Hybrid timer and compositor cannot both submit the same refresh interval");
-int released = 0;
-var retained = new RetainedResource<object>(new object(), _ => released++);
+int leaseReleaseCount = 0;
+var retained = new RetainedResource<object>(new object(), _ => leaseReleaseCount++);
 var reader1 = retained.Acquire()!; var reader2 = retained.Acquire()!;
 retained.ReleaseOwner(); retained.ReleaseOwner();
-Check(released == 0 && retained.OwnerValue == null && retained.Acquire() == null, "Owner retirement prevents new readers without recycling active leases");
-reader1.Dispose(); reader1.Dispose(); Check(released == 0, "One remaining reader prevents recycling");
-reader2.Dispose(); Check(released == 1, "Last reader releases exactly once");
+Check(leaseReleaseCount == 0 && retained.OwnerValue == null && retained.Acquire() == null, "Owner retirement prevents new readers without recycling active leases");
+reader1.Dispose(); reader1.Dispose(); Check(leaseReleaseCount == 0, "One remaining reader prevents recycling");
+reader2.Dispose(); Check(leaseReleaseCount == 1, "Last reader releases exactly once");
 var rolling = new FrameIntervalStats();
 for (int i = 0; i < 256; i++) rolling.Add(100);
 rolling.Add(10); var roll = rolling.Take();
