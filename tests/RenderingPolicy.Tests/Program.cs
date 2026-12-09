@@ -542,8 +542,15 @@ using (var release = new ManualResetEventSlim())
     finally { release.Set(); gateWorker.GetAwaiter().GetResult(); }
     using var readyGate = gpuGate.TryEnterUi(); Check(readyGate.Acquired, "UI recovers after native call returns");
 }
-Check(RenderingPolicy.AsyncFrameFresh(20, 16) && !RenderingPolicy.AsyncFrameFresh(51, 0) &&
-    !RenderingPolicy.AsyncFrameFresh(20, 35), "Async rejects stale ready frames");
+Check(RenderingPolicy.AsyncFrameFresh(20, 16) && RenderingPolicy.AsyncFrameFresh(70, 45) &&
+    !RenderingPolicy.AsyncFrameFresh(76, 0) && !RenderingPolicy.AsyncFrameFresh(20, 51) &&
+    !RenderingPolicy.AsyncFrameFresh(double.NaN, 0), "Async accepts bounded two-refresh lag and rejects stale ready frames");
+Check(RenderingPolicy.AsyncNeedsSyncRefresh(150, 150) && !RenderingPolicy.AsyncNeedsSyncRefresh(149, 150) &&
+    !RenderingPolicy.AsyncNeedsSyncRefresh(300, 149), "Async sync refresh prevents indefinitely held stale frame");
+Check(RenderingPolicy.RoiMetadataCanSkip(1, true) && !RenderingPolicy.RoiMetadataCanSkip(2, true) &&
+    !RenderingPolicy.RoiMetadataCanSkip(1, false), "ROI skips only primed single-frame metadata");
+Check(RenderingPolicy.DeferSupersededCapture(true, 100, 16.7) && !RenderingPolicy.DeferSupersededCapture(false, 100, 16.7) &&
+    !RenderingPolicy.DeferSupersededCapture(true, 20, 16.7) && !RenderingPolicy.DeferSupersededCapture(true, 250, 16.7), "Bounded producer pressure relief only during pending mailbox and delayed UI");
 Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 300) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
@@ -614,6 +621,40 @@ foreach (var profile in new[] { "key", "smoke" })
     Check(BenchmarkHistory.Compare(currentReport with { Relocated = true }, previousReport).Contains("unavailable"), "Relocated report rejects comparison");
     Check(BenchmarkHistory.Compare(currentReport with { Stages = new[] { comparisonStage with { Fallback = true }, comparisonRepeat } }, previousReport)
         .Split(Environment.NewLine).All(line => !line.StartsWith("baseline:")), "Fallback stage excluded from comparison");
+}
+{
+    var rankRun = new PerformanceBenchmark(0, quick: true, screening: "key");
+    for (int stageIndex = 0; stageIndex < rankRun.TotalStages; stageIndex++)
+    {
+        bool roi = rankRun.Current.Name == "crop+direct+roi";
+        bool baseMode = rankRun.Current.Name.StartsWith("baseline", StringComparison.Ordinal);
+        for (int keyTick = 1; keyTick <= 9; keyTick++)
+        {
+            var keyIntervals = Enumerable.Repeat(roi ? 35d : 50d, 25).ToArray();
+            var keyAges = Enumerable.Repeat(40d, 25).ToArray();
+            rankRun.Add(stageIndex * 12000 + (3 + keyTick) * 1000, 1, 25, 24,
+                (25, 20, roi ? 35 : 50, roi ? 35 : 50, 5, 0), sourceAgeP95: 40,
+                backend: "DuplicateOutput / DXGI", rawIntervals: keyIntervals, rawAges: keyAges,
+                metrics: new PerformanceBenchmark.WindowMetrics(24, 1, 25, 0, 0, 0, 0, 0, 800, null, null, null, null, null,
+                    "WPF", "Original", CaptureBytes: roi ? 15*1048576 : 300*1048576, DirectRoiFrames: roi ? 24 : 0));
+        }
+        if (!roi && !baseMode) rankRun.MarkFallback("synthetic rejected mode");
+        rankRun.CompleteStage();
+        if (stageIndex < rankRun.TotalStages - 1) rankRun.Advance((stageIndex+1)*12000);
+    }
+    var keyChoice = rankRun.BestChoice();
+    Check(keyChoice is { Key: true, Mode.Name: "crop+direct+roi" } && rankRun.Ranking().Contains("crop+direct+roi"), "Key ranks measured valid ROI against stable baseline");
+    var keySettings = new PluginSettings { ExperimentalOptimizedOptics = true, BackgroundSource = BackgroundSourceMode.WindowGraphicsCapture };
+    var beforeKey = keySettings.Copy();
+    keyChoice!.ApplyTo(keySettings);
+    Check(keySettings.ExperimentalDirectRoi && keySettings.ExperimentalDdaExclusion && !keySettings.ExperimentalOptimizedOptics &&
+        keySettings.BackgroundSource == BackgroundSourceMode.Auto, "Key applies exact capture and optics combination");
+    keySettings.CopyBenchmarkOptionsFrom(beforeKey);
+    Check(BenchmarkHistory.ContextKey(keySettings, false, quick: true) == BenchmarkHistory.ContextKey(beforeKey, false, quick: true), "Rollback restores exact options");
+    var pair = rankRun.RankKey().Take(2).Select(x => x.Mode.Name).ToArray();
+    var confirmation = new PerformanceBenchmark(0, quick: true, screening: "confirm", confirmation: pair);
+    Check(confirmation.TotalStages == 4 && confirmation.Remaining(0) == 48 && confirmation.Current.Name == pair[0], "Confirmation is ABBA with bounded time");
+    Check(PerformanceBenchmark.Restore(confirmation.CaptureCheckpoint(), 0)?.ScreeningProfile == "confirm", "Confirmation pair persists");
 }
 var quickBench = new PerformanceBenchmark(0, quick: true);
 Check(quickBench.TotalStages == 23 && quickBench.Remaining(0) == 322 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 23 modes within six minutes nominally");

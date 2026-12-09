@@ -18,10 +18,23 @@ internal sealed class PerformanceBenchmark
             }
         }
     }
-    internal sealed record Choice(Mode Mode, bool Sources, string Description)
+    internal sealed record Choice(Mode Mode, bool Sources, string Description, bool Key = false)
     {
         internal bool Optics => Mode.OptimizedOptics.HasValue;
+        internal void ApplyTo(PluginSettings settings)
+        {
+            Mode.ApplyTo(settings, Sources || Key);
+            if (Key)
+            {
+                settings.ExperimentalDdaExclusion = true;
+                settings.ExperimentalOptimizedOptics = Mode.CombinedOptimized;
+            }
+        }
     }
+    internal static Mode[] RecommendationModes(bool sources, bool optics, bool key) =>
+        key ? KeyModes.Where(IsKeyCandidate).ToArray() : ProfileModes(sources, optics);
+    private static bool IsKeyCandidate(Mode mode) => mode.Source == BackgroundSourceMode.Auto &&
+        !mode.OptimizedOptics.HasValue && mode.Name != "baseline-repeat";
     internal static readonly Mode[] Modes =
     {
         new("baseline", false, false, false, false, false),
@@ -76,10 +89,14 @@ internal sealed class PerformanceBenchmark
     internal bool Optics { get; }
     internal bool Quick { get; }
     internal string ScreeningProfile { get; }
-    internal bool ShortScreening => ScreeningProfile is "key" or "smoke";
+    internal bool ShortScreening => ScreeningProfile is "key" or "smoke" or "confirm";
+    internal bool KeyRecommendation => ScreeningProfile is "key" or "confirm";
+    private readonly string[]? _confirmationModes;
+    internal static bool ValidConfirmation(string[]? names) => names is { Length: 2 } &&
+        names[0] != names[1] && names.All(n => KeyModes.Any(m => IsKeyCandidate(m) && m.Name == n));
     internal bool CurrentSources => Sources || (ShortScreening ? Current.Source != BackgroundSourceMode.Auto : Quick && Index >= QuickRenderCount && Index < QuickRenderCount + SourceModes.Length);
     internal bool CurrentOptics => Optics || (ShortScreening ? Current.OptimizedOptics.HasValue : Quick && Index >= QuickRenderCount + SourceModes.Length);
-    internal int LimitSeconds => ScreeningProfile switch { "key" => 180, "smoke" => 60, _ => QuickLimitSeconds };
+    internal int LimitSeconds => ScreeningProfile switch { "key" => 180, "smoke" => 60, "confirm" => 85, _ => QuickLimitSeconds };
     internal const int QuickLimitSeconds = 350;
     internal const int QuickGeometrySettleMs = 1000;
     internal static bool GeometryInvalid(bool compatible, bool stageMatches, bool adapterMatches, double motionAgeMs, double sampleSeconds) =>
@@ -110,7 +127,9 @@ internal sealed class PerformanceBenchmark
         long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0, long? ProcessGpuLocalBytes = null, long? ProcessGpuNonLocalBytes = null,
         double? QueueMaxMs = null, double? CallbackMaxMs = null,
         long PresentationDeferrals = 0, long PreflightSkips = 0, long AsyncPresented = 0, long DirectRoiFrames = 0,
-        double? PresentationWaitMaxMs = null)
+        double? PresentationWaitMaxMs = null, double? UiGeometryMaxMs = null, double? UiDrainMaxMs = null,
+        double? UiRenderMaxMs = null, double? UiSampleMaxMs = null, string? SlowNativeOperation = null,
+        double? SlowNativeMs = null, string? AsyncStatus = null)
     {
         internal bool Valid => UniqueSources >= 0 && RepeatedSources >= 0 && OpticalSubmissions >= 0 &&
             MailboxDrops >= 0 && WgcArrivals >= 0 && WgcFrames >= 0 && WgcCopies >= 0 && WgcBytes >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
@@ -122,6 +141,9 @@ internal sealed class PerformanceBenchmark
             (QueueP95Ms == null || double.IsFinite(QueueP95Ms.Value) && QueueP95Ms >= 0) &&
             (CallbackP95Ms == null || double.IsFinite(CallbackP95Ms.Value) && CallbackP95Ms >= 0) &&
             PresentationDeferrals >= 0 && PreflightSkips >= 0 && AsyncPresented >= 0 && DirectRoiFrames >= 0 &&
+            new[] { UiGeometryMaxMs, UiDrainMaxMs, UiRenderMaxMs, UiSampleMaxMs, SlowNativeMs }.All(x => !x.HasValue || double.IsFinite(x.Value) && x.Value >= 0) &&
+            (SlowNativeOperation == null || SlowNativeOperation.Length <= 128) &&
+            (AsyncStatus == null || AsyncStatus.Length <= 512) &&
             (PresentationWaitMaxMs == null || double.IsFinite(PresentationWaitMaxMs.Value) && PresentationWaitMaxMs >= 0) &&
             (QueueMaxMs == null || double.IsFinite(QueueMaxMs.Value) && QueueMaxMs >= 0) &&
             (CallbackMaxMs == null || double.IsFinite(CallbackMaxMs.Value) && CallbackMaxMs >= 0) &&
@@ -199,17 +221,22 @@ internal sealed class PerformanceBenchmark
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => _schedule[Index];
-    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false, bool quick = false, string? screening = null)
+    internal PerformanceBenchmark(double now, int cycles = 1, bool sources = false, bool optics = false, bool quick = false, string? screening = null, string[]? confirmation = null)
     {
-        if (screening != null && (!quick || screening is not ("quick" or "key" or "smoke")))
+        if (screening != null && (!quick || screening is not ("quick" or "key" or "smoke" or "confirm")))
             throw new ArgumentException("Invalid screening profile.", nameof(screening));
         ScreeningProfile = quick ? screening ?? "quick" : "";
+        if (ScreeningProfile == "confirm" ? !ValidConfirmation(confirmation) : confirmation != null)
+            throw new ArgumentException("Invalid confirmation pair.", nameof(confirmation));
+        _confirmationModes = confirmation?.ToArray();
         if (quick && (sources || optics || cycles != 1)) throw new ArgumentException("Quick is a single combined cycle.");
         StartedAt = now; Sources = sources; Optics = optics; Quick = quick;
         var modes = ScreeningProfile switch
         {
             "key" => KeyModes,
             "smoke" => SmokeModes,
+            "confirm" => new[] { confirmation![0], confirmation[1], confirmation[1], confirmation[0] }
+                .Select(name => KeyModes.Single(m => m.Name == name)).ToArray(),
             "quick" => Modes.Concat(QuickCandidates).Concat(SourceModes).Concat(OpticsModes).ToArray(),
             _ => ProfileModes(sources, optics)
         }; _modeCount = modes.Length;
@@ -273,7 +300,10 @@ internal sealed class PerformanceBenchmark
             $"UI callback max-window P95/max ms={Peak(_metrics.Select(x => x.CallbackP95Ms))}/{Peak(_metrics.Select(x => x.CallbackMaxMs))}; " +
             $"copy MiB/s DDA/crop/shared/WGC={Rate(x => x.CaptureBytes)}/{Rate(x => x.CropBytes)}/{Rate(x => x.SharedBytes)}/{Rate(x => x.WgcBytes)}; " +
             $"mailbox drops={_metrics.Sum(x => (long)x.MailboxDrops)}; WPF deferrals/preflight skips={_metrics.Sum(x => x.PresentationDeferrals)}/{_metrics.Sum(x => x.PreflightSkips)}; " +
-            $"WPF lock max ms={Peak(_metrics.Select(x => x.PresentationWaitMaxMs))}; async presented={_metrics.Sum(x => x.AsyncPresented)}; ROI frames={_metrics.Sum(x => x.DirectRoiFrames)}";
+            $"WPF lock max ms={Peak(_metrics.Select(x => x.PresentationWaitMaxMs))}; async presented={_metrics.Sum(x => x.AsyncPresented)}; ROI frames={_metrics.Sum(x => x.DirectRoiFrames)}; " +
+            $"UI geometry/drain/render/sample max ms={Peak(_metrics.Select(x => x.UiGeometryMaxMs))}/{Peak(_metrics.Select(x => x.UiDrainMaxMs))}/{Peak(_metrics.Select(x => x.UiRenderMaxMs))}/{Peak(_metrics.Select(x => x.UiSampleMaxMs))}; " +
+            $"slowest native operation={_metrics.OrderByDescending(x => x.SlowNativeMs ?? 0).First().SlowNativeOperation ?? "n/a"} {Peak(_metrics.Select(x => x.SlowNativeMs))}ms" +
+            (Current.Async ? "; async status=" + (_metrics.LastOrDefault(x => !string.IsNullOrEmpty(x.AsyncStatus))?.AsyncStatus ?? "n/a") : "");
     }
 
     internal string CompleteStage()
@@ -289,8 +319,79 @@ internal sealed class PerformanceBenchmark
         return Summary();
     }
 
+    internal sealed record KeyRank(Mode Mode, double Score, double Unique, double P95, double P99, double Age, double? Cpu, double CopyMiB, double LongFraction);
+    private static bool KeyUsable(Measurement m) => !m.Fallback && m.StagePercentiles && m.StageAgePercentile &&
+        m.Seconds >= 8.5 && m.Intervals >= 100 && m.UniqueRate > 0 && m.Accepted > 0 && m.P95 > 0 && m.P99 >= m.P95 &&
+        m.AgeP95 is > 0 && m.Actual.StartsWith("DuplicateOutput", StringComparison.Ordinal) &&
+        m.Windows is { Length: > 0 } && (!m.Mode.Roi || m.Windows.Sum(w => w.DirectRoiFrames) > 0) &&
+        (!m.Mode.Async || m.Windows.Sum(w => w.AsyncPresented) > 0);
+    private static double RelativeDifference(double a, double b) => Math.Abs(a-b) / Math.Max(.001, (a+b)/2);
+    internal KeyRank[] RankKey()
+    {
+        if (!KeyRecommendation || CompletedStages != TotalStages) return Array.Empty<KeyRank>();
+        var candidates = _measurements.Where(m => IsKeyCandidate(m.Mode)).ToArray();
+        double referenceUnique, referenceP95, referenceAge;
+        if (ScreeningProfile == "key")
+        {
+            var first = _measurements[0]; var last = _measurements[^1];
+            if (!KeyUsable(first) || !KeyUsable(last) || first.Actual != last.Actual ||
+                RelativeDifference(first.UniqueRate, last.UniqueRate) > .15 ||
+                RelativeDifference(first.P95, last.P95) > .25) return Array.Empty<KeyRank>();
+            referenceUnique = (first.UniqueRate + last.UniqueRate) / 2;
+            referenceP95 = (first.P95 + last.P95) / 2;
+            referenceAge = (first.AgeP95!.Value + last.AgeP95!.Value) / 2;
+        }
+        else
+        {
+            if (candidates.Length != 4 || candidates.Any(m => !KeyUsable(m))) return Array.Empty<KeyRank>();
+            foreach (var group in candidates.GroupBy(m => m.Mode))
+            {
+                var pair = group.ToArray();
+                if (pair.Length != 2 || RelativeDifference(pair[0].UniqueRate, pair[1].UniqueRate) > .20 ||
+                    RelativeDifference(pair[0].P95, pair[1].P95) > .30) return Array.Empty<KeyRank>();
+            }
+            referenceUnique = candidates.Max(m => m.UniqueRate);
+            referenceP95 = candidates.Average(m => m.P95);
+            referenceAge = candidates.Average(m => m.AgeP95!.Value);
+        }
+        return candidates.GroupBy(m => m.Mode)
+            .Where(g => g.Count() == (ScreeningProfile == "confirm" ? 2 : 1) && g.All(KeyUsable))
+            .Select(g =>
+            {
+                double unique = g.Average(m => Math.Min(m.UniqueRate, m.Accepted));
+                double p95 = g.Average(m => m.P95), p99 = g.Average(m => m.P99), age = g.Average(m => m.AgeP95!.Value);
+                double fraction = (double)g.Sum(m => m.Over33) / g.Sum(m => m.Intervals);
+                var windows = g.SelectMany(m => m.Windows!).ToArray();
+                double seconds = g.Sum(m => m.Seconds);
+                double? cpu = windows.All(w => w.ProcessCpuMs.HasValue) ? windows.Sum(w => w.ProcessCpuMs!.Value) / (1000 * seconds) : null;
+                double copy = windows.Sum(w => (double)w.CaptureBytes + w.CropBytes + w.SharedBytes) / (seconds * 1048576);
+                // Dimensionless policy score. Latency and source freshness dominate; bandwidth and CPU are bounded tie-breakers.
+                double score = 45 * unique / referenceUnique - 25 * p95 / referenceP95 - 10 * Math.Min(3, p99 / 300)
+                    - 10 * age / Math.Max(1, referenceAge) - 20 * fraction - 5 * Math.Min(2, cpu ?? 1)
+                    - 5 * Math.Min(2, copy / 300);
+                return new KeyRank(g.Key, score, unique, p95, p99, age, cpu, copy, fraction);
+            })
+            .Where(x => x.Unique >= referenceUnique * .85 && x.P95 <= referenceP95 * 1.15 &&
+                x.Age <= Math.Max(60, referenceAge * 1.35))
+            .OrderByDescending(x => x.Score).ThenBy(x => x.P95).ToArray();
+    }
+    internal string Ranking()
+    {
+        if (!KeyRecommendation) return "";
+        var ranks = RankKey();
+        if (ranks.Length == 0) return "Configuration ranking: unavailable (incomplete, unstable baseline or no eligible DXGI candidate).";
+        return "Configuration ranking (eligible DXGI modes; provisional):" + Environment.NewLine +
+            string.Join(Environment.NewLine, ranks.Select((r,i) => $"{i+1}. {r.Mode.Name}; score={r.Score:F2}; distinct/accepted={r.Unique:F1}/s; P95/P99={r.P95:F1}/{r.P99:F1}ms; source age={r.Age:F1}ms; CPU={r.Cpu?.ToString("F2") ?? "n/a"}; copies={r.CopyMiB:F1}MiB/s")) +
+            (ranks.Length > 1 && ranks[0].Score - ranks[1].Score < 3 ? Environment.NewLine + "Close results: confirm the top two with the ABBA comparison before applying." : "");
+    }
     internal Choice? BestChoice()
     {
+        if (KeyRecommendation)
+        {
+            var keyBest = RankKey().FirstOrDefault();
+            return keyBest == null ? null : new(keyBest.Mode, true,
+                $"Provisional recommendation (explicit apply only): {keyBest.Mode.Name}; distinct/accepted={keyBest.Unique:F1}/s; P95/P99={keyBest.P95:F1}/{keyBest.P99:F1}ms. Verify visual quality; short samples are not proof of rare-stall rates.", Key: true);
+        }
         if (Quick || _measurements.Count != TotalStages) return null;
         int cycles = TotalStages / _modeCount;
         var ranked = _measurements.GroupBy(x => x.Mode)
@@ -319,19 +420,20 @@ internal sealed class PerformanceBenchmark
     internal sealed record Checkpoint(int Cycles, bool Sources, bool Optics, int Index, double Seconds, double Optical, double Accepted,
         int Intervals, int Over33, int Over50, bool Fallback, double SourceFrames, double ProducedFrames, int GateSkips,
         Measurement[] Completed, double[] P95, double[] P99, double[] AgeP95, double[] RawIntervals, double[] RawAges,
-        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows, bool Quick = false, string[]? FallbackReasons = null, string? Screening = null);
+        bool RawIntervalsComplete, bool RawAgesComplete, string[] Backends, WindowMetrics[] Windows, bool Quick = false, string[]? FallbackReasons = null, string? Screening = null, string[]? Confirmation = null);
 
     internal Checkpoint CaptureCheckpoint() => new(Cycles, Sources, Optics, Index, _seconds, _optical, _accepted,
         _intervals, _over33, _over50, _fallback, _sourceFrames, _producedFrames, _gateSkips,
         _measurements.ToArray(), _p95.ToArray(), _p99.ToArray(), _ageP95.ToArray(), _stageIntervals.ToArray(),
-        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray(), Quick, _fallbackReasons.OrderBy(x => x).ToArray(), Quick ? ScreeningProfile : null);
+        _stageAges.ToArray(), _rawIntervalsComplete, _rawAgesComplete, _backends.ToArray(), _metrics.ToArray(), Quick, _fallbackReasons.OrderBy(x => x).ToArray(), Quick ? ScreeningProfile : null, _confirmationModes?.ToArray());
 
     internal static PerformanceBenchmark? Restore(Checkpoint? state, double now)
     {
         static bool Valid(double n) => double.IsFinite(n) && n >= 0;
         static bool Samples(double[]? a) => a != null && a.Length <= MaxStageSamples && a.All(Valid);
         if (state == null || state.Cycles is < 1 or > 3 || (state.Sources && state.Optics) || (state.Quick && (state.Sources || state.Optics || state.Cycles != 1)) || state.Index < 0 ||
-            (state.Screening != null && (!state.Quick || state.Screening is not ("quick" or "key" or "smoke"))) ||
+            (state.Screening != null && (!state.Quick || state.Screening is not ("quick" or "key" or "smoke" or "confirm"))) ||
+            (state.Screening == "confirm" ? !ValidConfirmation(state.Confirmation) : state.Confirmation != null) ||
             !Valid(state.Seconds) || state.Seconds > (state.Screening == "smoke" ? 9.5 : state.Quick ? 11.5 : 22.5) || !Valid(state.Optical) || !Valid(state.Accepted) ||
             !Valid(state.SourceFrames) || !Valid(state.ProducedFrames) || state.GateSkips < 0 ||
             state.Intervals < 0 || state.Over33 < 0 || state.Over50 < 0 ||
@@ -344,7 +446,7 @@ internal sealed class PerformanceBenchmark
             (state.FallbackReasons != null && (state.FallbackReasons.Length > 32 || state.FallbackReasons.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 256))) ||
             state.Backends == null || state.Backends.Length > 32 ||
             state.Backends.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 512)) return null;
-        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics, state.Quick, state.Screening);
+        var run = new PerformanceBenchmark(now, state.Cycles, state.Sources, state.Optics, state.Quick, state.Screening, state.Confirmation);
         if (state.Index >= run.TotalStages) return null;
         for (int i = 0; i < state.Completed.Length; i++)
         {
@@ -367,7 +469,7 @@ internal sealed class PerformanceBenchmark
         return run;
     }
 
-    internal string Recommendation() => Quick ? (_measurements.Count != TotalStages ? $"Incomplete {ScreeningProfile} screening: " : $"{char.ToUpperInvariant(ScreeningProfile[0])}{ScreeningProfile[1..]} screening only: ") + "Compare render, capture and optics groups separately; compare combined optics candidates against their matching render mode; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
+    internal string Recommendation() => KeyRecommendation ? (BestChoice()?.Description ?? "Recommendation unavailable: incomplete, unstable or no eligible DXGI mode.") + Environment.NewLine + Ranking() : Quick ? (_measurements.Count != TotalStages ? $"Incomplete {ScreeningProfile} screening: " : $"{char.ToUpperInvariant(ScreeningProfile[0])}{ScreeningProfile[1..]} screening only: ") + "Compare render, capture and optics groups separately; compare combined optics candidates against their matching render mode; no automatic recommendation. Short samples are not proof of stable rankings." : BestChoice()?.Description ?? (_measurements.Count != TotalStages
         ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)

@@ -355,14 +355,22 @@ internal static class RenderingPolicy
     internal static PixelRegion DirectRoiCrop(PixelRegion required, PixelRegion compact, PixelRegion display, int padding,
         IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
     {
-        if (!display.Contains(required) || !verified.Contains(display) || !compact.Contains(required)) return compact;
+        if (required.IsEmpty || display.IsEmpty || compact.IsEmpty || !display.Contains(required) ||
+            !verified.Contains(display) || !compact.Contains(required)) return compact;
+        if (display.Contains(compact)) return compact;
         // Only replace padding in a desktop gap, never actual pixels on a neighbouring display.
         if (physical.Any(output => output != display && output.Intersects(compact))) return compact;
         var local = FitSnapshotCrop(required, padding, display);
         return CanDirectDdaRoi(display, local) ? local : compact;
     }
 
-    internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) => ageMs <= 50 && sourceLagMs <= 34;
+    internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) =>
+        double.IsFinite(ageMs) && double.IsFinite(sourceLagMs) && ageMs >= 0 && sourceLagMs >= 0 && ageMs <= 75 && sourceLagMs <= 50;
+    internal static bool AsyncNeedsSyncRefresh(long sinceAsyncMs, long sinceSyncMs) => sinceAsyncMs >= 150 && sinceSyncMs >= 150;
+    internal static bool RoiMetadataCanSkip(uint accumulatedFrames, bool primed) => primed && accumulatedFrames == 1;
+    internal static bool DeferSupersededCapture(bool mailboxPending, double sinceUiPulseMs, double intervalMs) =>
+        mailboxPending && double.IsFinite(sinceUiPulseMs) && double.IsFinite(intervalMs) && intervalMs > 0 &&
+        sinceUiPulseMs >= Math.Max(50, intervalMs * 3) && sinceUiPulseMs < 250;
     internal static bool YieldToCompositor(int deferrals) => deferrals >= 2;
     internal static bool PreflightPresentation(bool resize, bool hasSurface, int deferrals) => !resize && hasSurface && YieldToCompositor(deferrals);
 

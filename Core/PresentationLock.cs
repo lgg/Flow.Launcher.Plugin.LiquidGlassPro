@@ -17,8 +17,13 @@ internal sealed class PresentationLock : IDisposable
         _unlock = unlock;
     }
 
-    internal static PresentationLock TryAcquire(D3DImage image, int timeoutMs) =>
-        TryAcquire(() => image.TryLock(new Duration(TimeSpan.FromMilliseconds(timeoutMs))), image.Unlock);
+    internal static PresentationLock TryAcquire(D3DImage image, int timeoutMs, Action<double>? unlocked = null) =>
+        TryAcquire(() => image.TryLock(new Duration(TimeSpan.FromMilliseconds(timeoutMs))), () =>
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { image.Unlock(); }
+            finally { unlocked?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds); }
+        });
 
     internal static PresentationLock TryAcquire(Func<bool> tryLock, Action unlock) =>
         new(tryLock(), unlock);

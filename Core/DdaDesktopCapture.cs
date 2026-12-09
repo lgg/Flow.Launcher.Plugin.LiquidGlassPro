@@ -188,7 +188,8 @@ internal sealed class DdaDesktopCapture
                         if (ms >= 4 && ms <= 100) output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? ms : .8 * output.SourceIntervalMs + .2 * ms;
                     }
                     output.LastPresentQpc = present;
-                    if (output.Texture == null && !MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
+                    if (RenderingPolicy.RoiMetadataCanSkip(info.AccumulatedFrames, output.Texture == null) &&
+                        !MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
                     {
                         // A desktop update outside this crop does not make a new ROI frame.
                         retained = true;

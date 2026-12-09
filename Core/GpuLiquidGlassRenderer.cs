@@ -169,8 +169,18 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         ConsecutivePresentationDeferrals = 0; _deferralStarted = 0;
     }
     private long _lastPresentationWarning = long.MinValue;
+    private string? _slowNativeOperation;
+    private double _slowNativeMs;
+    internal (string? Operation, double? Ms) TakeSlowNativeOperation()
+    {
+        var result = (_slowNativeOperation, _slowNativeOperation == null ? (double?)null : _slowNativeMs);
+        _slowNativeOperation = null; _slowNativeMs = 0;
+        return result;
+    }
     private void ReportSlowPresentation(string stage, double ms)
     {
+        if (stage != "lease recovery" && ms > _slowNativeMs)
+        { _slowNativeMs = ms; _slowNativeOperation = stage; }
         long now = Environment.TickCount64;
         if (ms < 16 || (_lastPresentationWarning != long.MinValue && now - _lastPresentationWarning < 500)) return;
         _lastPresentationWarning = now;
@@ -628,7 +638,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         RenderDeferred = false;
         if (_disposed) return false;
         if (winPxW < 2 || winPxH < 2) return false;
-        if (_asyncOptical?.BusyAgeMs >= 250)
+        if (_asyncOptical?.BusyAgeMs >= 500)
         {
             FailAsyncTrial("Worker stalled; retiring without waiting on the UI.", retryable: true);
         }
@@ -741,7 +751,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _lastCapW = capW; _lastCapH = capH;
         if (!_hasCapture) { if (string.IsNullOrEmpty(LastFailure)) LastFailure = "No desktop capture frame available (DXGI / BitBlt)."; return false; }
 
+        long lumaStart = System.Diagnostics.Stopwatch.GetTimestamp();
         bool lumaChanged = TryReadLuminance() && settings.AdaptiveContrast;
+        ReportSlowPresentation("luminance readback", System.Diagnostics.Stopwatch.GetElapsedTime(lumaStart).TotalMilliseconds);
         if (settings.AdaptiveContrast)
         {
             _lumaDirty |= changed || force;
@@ -754,8 +766,14 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
         else _lumaDirty = false;
 
-        if (settings.ExperimentalAsyncOptical && asyncAllowed && direct && snapshot?.IsDda == true && _windowCaptureProtection && !resizeOutput &&
-            _presentedSurface != IntPtr.Zero && _d3dImage?.IsFrontBufferAvailable == true && settings.RefreshFps > 0)
+        bool asyncReady = asyncAllowed && direct && snapshot?.IsDda == true && _windowCaptureProtection && !resizeOutput &&
+            _presentedSurface != IntPtr.Zero && _d3dImage?.IsFrontBufferAvailable == true && settings.RefreshFps > 0;
+        if (settings.ExperimentalAsyncOptical)
+            _asyncEligibility = asyncReady ? "eligible" : !asyncAllowed ? "window moving" : !direct ? "direct sampling unavailable" :
+                snapshot?.IsDda != true ? "DXGI unavailable" : !_windowCaptureProtection ? "device protection unavailable" :
+                resizeOutput ? "surface resizing" : _presentedSurface == IntPtr.Zero ? "no presented surface" :
+                _d3dImage?.IsFrontBufferAvailable != true ? "front buffer unavailable" : "refresh disabled";
+        if (settings.ExperimentalAsyncOptical && asyncReady)
         {
             var key = new AsyncFrameKey(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), settingsRevision);
             var glass = BuildGlassParams(winPxW, winPxH, actualPadLeft, actualPadTop, capW, capH, dpiScale, bezelPx, sweepPos, settings,
@@ -836,7 +854,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
                     _presentedSurface = _sharedSurf9.NativePointer;
                 }
             }
+            long dirtyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             d3dImg.AddDirtyRect(new Int32Rect(0, 0, winPxW, winPxH));
+            ReportSlowPresentation("WPF AddDirtyRect", System.Diagnostics.Stopwatch.GetElapsedTime(dirtyStarted).TotalMilliseconds);
         }
         _presentedFrames++; LastPresentedSourceAt = snapshot?.SourcePresentAt ?? 0;
         LastPresentedFrameId = snapshot?.FrameId ?? 0;
@@ -868,7 +888,8 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private PresentationLock AcquirePresentation(D3DImage image, bool dda)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
-        var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, dda));
+        var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, dda),
+            ms => ReportSlowPresentation("WPF Unlock", ms));
         RecordPresentationWait(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         ReportSlowPresentation("TryLock", LastPresentationWaitMs);
         return lease;

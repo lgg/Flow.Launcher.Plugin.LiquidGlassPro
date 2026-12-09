@@ -15,17 +15,19 @@ internal sealed partial class GpuLiquidGlassRenderer
     private readonly record struct AsyncFrameKey(PixelRegion Window, long SettingsRevision);
     private AsyncOpticalStage? _asyncOptical, _retiringAsync;
     private bool _asyncFailed, _asyncOptimized;
-    private long _asyncLastPresentedAt;
+    private long _asyncLastPresentedAt, _asyncLastSyncFallbackAt;
+    private long _asyncSyncFallbacks;
+    private string _asyncEligibility = "";
     private long _asyncRetryAfter;
     private int _asyncRetries;
     private string _asyncLastFailure = "";
     private const int AsyncRecoveryLimit = 1;
     internal bool AsyncTrialFailed => _asyncFailed || _asyncOptical?.Failed == true;
-    internal string AsyncDiagnostics => (_asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive")) + $"; presented={AsyncPresentedFrames}; retries={_asyncRetries}; last failure={_asyncLastFailure}";
+    internal string AsyncDiagnostics => (_asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive")) + $"; presented={AsyncPresentedFrames}; retries={_asyncRetries}; last failure={_asyncLastFailure}; eligibility={_asyncEligibility}; sync refreshes={_asyncSyncFallbacks}";
 
     private void ResetAsyncTrial()
     {
-        _asyncFailed = false; _asyncRetries = 0; _asyncRetryAfter = 0; _asyncLastFailure = "";
+        _asyncFailed = false; _asyncRetries = 0; _asyncRetryAfter = 0; _asyncLastFailure = ""; _asyncLastSyncFallbackAt = 0;
     }
 
     private void FailAsyncTrial(string reason, bool retryable)
@@ -70,21 +72,30 @@ internal sealed partial class GpuLiquidGlassRenderer
             _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess, () => Interlocked.Increment(ref _opticalSubmissions));
             _asyncOptimized = optimized;
             var stage = _asyncOptical;
-            if (stage.Failed || stage.BusyAgeMs >= 250)
+            if (stage.Failed || stage.BusyAgeMs >= 500)
             {
                 FailAsyncTrial(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.", !stage.Failed || stage.TimedOut);
                 return false;
             }
+            // Consume a completed frame before queuing more work: the UI and worker share a GPU gate.
+            using var frame = stage.Take(key, snapshot.SourcePresentAt, LastPresentedFrameId);
             stage.Submit(key, snapshot, crop, blurPx, inputUv, glass);
-            using var frame = stage.Take(key, snapshot.SourcePresentAt);
             if (frame == null)
             {
-                if (Environment.TickCount64 - _asyncLastPresentedAt >= 250 && snapshot.FrameId != LastPresentedFrameId)
+                if (Environment.TickCount64 - _asyncLastPresentedAt >= 750 && snapshot.FrameId > LastPresentedFrameId && stage.NoRecentCompletion)
                 {
-                    FailAsyncTrial("No fresh async frame presented for 250 ms while the source advanced.", retryable: true);
+                    FailAsyncTrial("No async completion for 750 ms while the source advanced.", retryable: true);
                     return false;
                 }
-                // Initial switch retains the last complete sync frame. No UI wait.
+                // Retain a completed frame briefly, but never freeze indefinitely while the worker advances.
+                long now = Environment.TickCount64;
+                if (snapshot.FrameId > LastPresentedFrameId &&
+                    RenderingPolicy.AsyncNeedsSyncRefresh(now - _asyncLastPresentedAt, now - _asyncLastSyncFallbackAt))
+                {
+                    _asyncLastSyncFallbackAt = now; _asyncSyncFallbacks++;
+                    _blurValid = _outputValid = _privateOpticalPending = false;
+                    return false;
+                }
                 result = _presentedSurface != IntPtr.Zero;
                 if (!result) { StopAsyncOptical(); return false; }
                 return true;
@@ -110,7 +121,9 @@ internal sealed partial class GpuLiquidGlassRenderer
                 image.SetBackBuffer(D3DResourceType.IDirect3DSurface9, _sharedSurf9.NativePointer, true);
                 _presentedSurface = _sharedSurf9.NativePointer;
             }
+            long dirtyStarted = Stopwatch.GetTimestamp();
             image.AddDirtyRect(new Int32Rect(0, 0, _outW, _outH));
+            ReportSlowPresentation("async WPF AddDirtyRect", Stopwatch.GetElapsedTime(dirtyStarted).TotalMilliseconds);
             _presentedFrames++; AsyncPresentedFrames++; _asyncLastPresentedAt = Environment.TickCount64; LastPresentedSourceAt = frame.SourceAt;
             LastPresentedFrameId = frame.FrameId;
             OpticsStatus = optimized ? "Optimized" : requestOptimized ? "Original (optimized unavailable)" : "Original";
@@ -144,7 +157,8 @@ internal sealed partial class GpuLiquidGlassRenderer
         private int _slots, _busy, _closed, _cleanupComplete, _pendingGpu;
         private Pending? _pending;
         private sealed record Pending(Completed Frame, RetainedResource<ID3D11Texture2D>.Lease Source, long SubmittedAt);
-        private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks, _staleFrames;
+        private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks, _staleFrames, _lastCompletionAt;
+        internal bool NoRecentCompletion => Environment.TickCount64 - Interlocked.Read(ref _lastCompletionAt) >= 750;
         private string _failure = "";
         private ID3D11DeviceContext? _record, _immediate;
         private ID3D11VertexShader? _vs;
@@ -258,13 +272,13 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
         }
         private bool _readyPresent;
-        internal Frame? Take(AsyncFrameKey key, long newestSourceAt)
+        internal Frame? Take(AsyncFrameKey key, long newestSourceAt, long lastPresentedId)
         {
             lock (_gate)
             {
                 var ready = _ready.Take(); _readyPresent = false;
                 if (ready == null) return null;
-                if (ready.Key != key || !RenderingPolicy.AsyncFrameFresh(Stopwatch.GetElapsedTime(ready.CreatedAt).TotalMilliseconds,
+                if (ready.Key != key || ready.FrameId < lastPresentedId || !RenderingPolicy.AsyncFrameFresh(Stopwatch.GetElapsedTime(ready.CreatedAt).TotalMilliseconds,
                     ready.SourceAt > 0 && newestSourceAt > ready.SourceAt ? Stopwatch.GetElapsedTime(ready.SourceAt, newestSourceAt).TotalMilliseconds : 0))
                 { ReturnSlot(ready.Slot); _hasLast = false; Interlocked.Increment(ref _staleFrames); return null; }
                 return new Frame(this, ready);
@@ -386,7 +400,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             {
                 if (_closed != 0) { ReturnSlot(pending.Frame.Slot); return; }
                 if (_ready.Publish(pending.Frame, old => ReturnSlot(old.Slot))) Interlocked.Increment(ref _superseded);
-                _readyPresent = true; Interlocked.Increment(ref _completed);
+                _readyPresent = true; Interlocked.Increment(ref _completed); Interlocked.Exchange(ref _lastCompletionAt, Environment.TickCount64);
             }
         }
 

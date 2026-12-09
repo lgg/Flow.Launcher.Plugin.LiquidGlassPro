@@ -91,6 +91,23 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(tests, term, "Stop performance benchmark", "Discard unfinished run and restore original settings", "benchmark stop", 140,
             () => { _controller?.StopBenchmark(); return false; });
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
+        if (testScope && term == "benchmark ranking")
+        {
+            var rankingResults = new List<Result>();
+            AddResult(rankingResults, "", "View configuration ranking", "Eligible Key configurations and measured performance", "", 160,
+                () => { ShowDiagnostics(lastBenchmarkOnly: true, rankingOnly: true); return false; });
+            return rankingResults;
+        }
+        if (testScope && (term is "benchmark restore" or "benchmark confirm"))
+        {
+            var actions = new List<Result>();
+            AddBenchmarkFollowups(actions, query);
+            var matching = actions.Where(r => r.Title.StartsWith(term == "benchmark restore" ? "Restore" : "Confirm", StringComparison.Ordinal)).ToList();
+            if (matching.Count == 0)
+                AddResult(matching, "", term == "benchmark restore" ? "No compatible rollback" : "No compatible confirmation pair",
+                    "Finish a Key benchmark with compatible settings first; rollback requires a previously applied recommendation.", "", 160, () => false);
+            return matching;
+        }
         if (testScope && (term is "benchmark apply" or "apply"))
         {
             var applyResults = new List<Result>();
@@ -98,7 +115,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             if (applyResults.Count == 0) AddResult(applyResults, "", "No applicable recommendation", "Complete a comparable benchmark first", "", 160, () => false);
             return applyResults;
         }
-        if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
+        if (route.Scope == CommandScope.Test && term.Length == 0) { AddRecommendation(tests, query); AddBenchmarkFollowups(tests, query); }
         if (testScope && term == "benchmark running") return BenchmarkMeasurementResults(query);
         if (testScope && (term is "benchmark key" or "benchmark smoke"))
             return BenchmarkResults(query, false, 1, quick: true, screening: term == "benchmark key" ? "key" : "smoke");
@@ -351,6 +368,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (_controller?.HasBenchmark != true)
         {
             AddRecommendation(results, query);
+            AddBenchmarkFollowups(results, query);
             AddResult(results, "", "View benchmark report", "Completed results; use lg test benchmark to select a new profile", "", 160, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
             return results;
         }
@@ -398,7 +416,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
     private void AddRecommendation(List<Result> results, Query query)
     {
-        if (_controller?.BenchmarkChoice is not { } choice) return;
+        if (_controller?.BenchmarkChoice is not { } choice || !_controller.CanApplyBenchmarkChoice(choice, _settings)) return;
         AddResult(results, "", $"Apply recommended configuration: {choice.Mode.Name}",
             "Save measured capture and rendering options · " + _controller.RecommendationProvenance, "", 200, () =>
             {
@@ -406,18 +424,41 @@ public class Main : IPlugin, ISettingProvider, IDisposable
                 {
                     if (_disposed || _controller?.TryApplyBenchmarkChoice(choice, _settings) != true) return;
                     ApplySettings(syncTheme: false);
-                    RefreshQuery(query, "test last");
+                    RefreshQuery(query, "test benchmark running");
                 }));
                 return false;
             });
     }
 
-    private void ShowDiagnostics(bool lastBenchmarkOnly = false)
+    private void AddBenchmarkFollowups(List<Result> results, Query query)
+    {
+        AddResult(results, "", "View configuration ranking", "Compare eligible Key modes", "", 155,
+            () => { ShowDiagnostics(lastBenchmarkOnly: true, rankingOnly: true); return false; });
+        if (_controller?.ConfirmationPair(_settings) is { } pair && _controller.HasBenchmark == false)
+            AddResult(results, "", "Confirm top two configurations", $"{pair[0]} vs {pair[1]} · ABBA, 48s nominal", "", 190, () =>
+            {
+                _controller?.StartBenchmark(BenchmarkQuery(query), quick: true, screening: "confirm", confirmation: pair);
+                return false;
+            });
+        if (_controller?.CanRestoreBenchmarkSettings(_settings) == true && !_controller.HasBenchmark)
+            AddResult(results, "", "Restore previous configuration", "Undo the last applied benchmark recommendation", "", 180, () =>
+            {
+                Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_disposed || _controller?.TryRestoreBenchmarkSettings(_settings) != true) return;
+                    ApplySettings(syncTheme: false);
+                    RefreshQuery(query, "test benchmark running");
+                }));
+                return false;
+            });
+    }
+
+    private void ShowDiagnostics(bool lastBenchmarkOnly = false, bool rankingOnly = false)
     {
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             _journal?.Write("REPORT", "Diagnostics snapshot requested.");
-            string report = lastBenchmarkOnly
+            string report = rankingOnly ? _controller?.LastRanking ?? "No ranking." : lastBenchmarkOnly
                 ? _controller?.LastCompletedBenchmark ?? "No completed benchmark."
                 : (_controller?.GetDiagnostics() ?? "Renderer is not initialized.") + Environment.NewLine + Environment.NewLine + (_journal?.Snapshot() ?? "Journal unavailable.");
             var dialog = new DiagnosticsWindow(report, _settings.StyleMode == GlassStyleMode.DarkGlass);

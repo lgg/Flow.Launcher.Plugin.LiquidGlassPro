@@ -28,6 +28,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     private readonly LatestFrameMailbox<DdaStreamPacket> _streamMailbox = new();
     private static void ReleasePacket(DdaStreamPacket packet) => packet.Result.Snapshot?.ReleaseGpu();
     private long _lastPresentationPulseQpc;
+    private bool PendingPacket { get { lock (_streamGate) return _streamMailbox.HasItem; } }
     internal void NotePresentationPulse(long timestamp) => Interlocked.Exchange(ref _lastPresentationPulseQpc, timestamp);
     private long _streamSamples, _streamProduced, _streamDropped, _streamRejected, _recomposeRevision, _ddaCallStarted, _ddaRecoveries;
     internal long StreamRejected => Interlocked.Read(ref _streamRejected);
@@ -214,6 +215,14 @@ internal sealed class BackgroundCaptureService : IDisposable
                         Environment.TickCount64 - stableSince, !hadFrame || !_dda.LastCaptureUnchanged);
                     idlePolling = interval > RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0);
                     int frameWait = RenderingPolicy.DdaFrameWaitMs(current.FrameWait, current.Fps, Environment.TickCount64 - stableSince, idlePolling);
+                    long uiPulse = Interlocked.Read(ref _lastPresentationPulseQpc);
+                    if (hadFrame && uiPulse > 0 && RenderingPolicy.DeferSupersededCapture(PendingPacket,
+                        Stopwatch.GetElapsedTime(uiPulse).TotalMilliseconds, interval))
+                    {
+                        next = now + interval; retryAt = double.PositiveInfinity;
+                        waiter.Wait(interval);
+                        continue;
+                    }
                     bool regularPoll = now >= next;
                     if (regularPoll) next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
                     retryAt = double.PositiveInfinity;

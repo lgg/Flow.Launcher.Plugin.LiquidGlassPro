@@ -91,6 +91,17 @@ public sealed class PluginSettings
         ExperimentalWgcModern = false;
     }
     internal PluginSettings Copy() => (PluginSettings)MemberwiseClone();
+    internal void CopyBenchmarkOptionsFrom(PluginSettings other)
+    {
+        BackgroundSource = other.BackgroundSource;
+        ExperimentalDdaExclusion = other.ExperimentalDdaExclusion;
+        DdaWaitOverride = other.DdaWaitOverride; DdaCompactOverride = other.DdaCompactOverride; DdaDirectOverride = other.DdaDirectOverride;
+        DdaAutoCrop = other.DdaAutoCrop; DdaSinglePoll = other.DdaSinglePoll;
+        ExperimentalDirectRoi = other.ExperimentalDirectRoi; ExperimentalCompositionPacing = other.ExperimentalCompositionPacing;
+        ExperimentalAsyncOptical = other.ExperimentalAsyncOptical; ExperimentalOptimizedOptics = other.ExperimentalOptimizedOptics;
+        ExperimentalWgcEvents = other.ExperimentalWgcEvents; ExperimentalWgcModern = other.ExperimentalWgcModern;
+        ExperimentalDuplicateOutput1 = other.ExperimentalDuplicateOutput1;
+    }
     public bool ExperimentalAsyncOptical { get; set; } = false;
     public bool ExperimentalOptimizedOptics { get; set; } = false;
     public bool ExperimentalCompositionPacing { get; set; } = false;

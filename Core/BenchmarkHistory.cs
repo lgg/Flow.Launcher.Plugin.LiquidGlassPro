@@ -13,7 +13,7 @@ internal static class BenchmarkHistory
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
         string Results, PerformanceBenchmark.Checkpoint State, PluginSettings? OriginalSettings = null, string Adapter = "");
     internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
-        bool Sources, bool Optics, string Description, string Adapter = "", int Width = 0, int Height = 0, double Dpi = 0);
+        bool Sources, bool Optics, string Description, string Adapter = "", int Width = 0, int Height = 0, double Dpi = 0, bool Key = false, string[]? Pair = null);
     internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false, bool quick = false)
     {
         var normalized = settings.Copy();
@@ -66,14 +66,33 @@ internal static class BenchmarkHistory
         var s = ReadJson<Recommendation>(root, "benchmark-recommendation.json");
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.SavedAt == default ||
             string.IsNullOrWhiteSpace(s.Description) || s.Description.Length > 8192 ||
-            s.Adapter == null || s.Adapter.Length > 256 || s.Width < 0 || s.Height < 0 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 || (s.Sources && s.Optics) || !PerformanceBenchmark.ProfileModes(s.Sources, s.Optics).Any(x => x.Name == s.Mode)) return null;
+            s.Adapter == null || s.Adapter.Length > 256 || s.Width < 0 || s.Height < 0 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 || (s.Sources && s.Optics) || (s.Key && (!s.Sources || s.Optics)) ||
+            (s.Pair != null && (!s.Key || !PerformanceBenchmark.ValidConfirmation(s.Pair) || s.Pair[0] != s.Mode)) ||
+            !PerformanceBenchmark.RecommendationModes(s.Sources, s.Optics, s.Key).Any(x => x.Name == s.Mode)) return null;
         return s;
     }
     internal static PerformanceBenchmark.Choice ChoiceOf(Recommendation recommendation) =>
-        new(PerformanceBenchmark.ProfileModes(recommendation.Sources, recommendation.Optics)
-            .Single(x => x.Name == recommendation.Mode), recommendation.Sources, recommendation.Description);
-    internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice, string adapter = "", int width = 0, int height = 0, double dpi = 0) =>
-        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Optics, choice.Description, adapter, width, height, dpi);
+        new(PerformanceBenchmark.RecommendationModes(recommendation.Sources, recommendation.Optics, recommendation.Key)
+            .Single(x => x.Name == recommendation.Mode), recommendation.Sources, recommendation.Description, recommendation.Key);
+    internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice, string adapter = "", int width = 0, int height = 0, double dpi = 0, string[]? pair = null) =>
+        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Optics, choice.Description, adapter, width, height, dpi, choice.Key, pair);
+    internal static void ClearRecommendation(string root)
+    {
+        try { File.Delete(Path.Combine(root, "benchmark-recommendation.json")); }
+        catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+    internal sealed record Rollback(PluginSettings Before, string AppliedContext);
+    internal static Rollback? LoadRollback(string root)
+    {
+        var value = ReadJson<Rollback>(root, "benchmark-rollback.json");
+        return value is { Before: not null } && ValidContext(value.AppliedContext) ? value : null;
+    }
+    internal static bool SaveRollback(string root, Rollback value) => WriteJson(root, "benchmark-rollback.json", value);
+    internal static void ClearRollback(string root)
+    {
+        try { File.Delete(Path.Combine(root, "benchmark-rollback.json")); }
+        catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
     internal static bool SaveRecommendation(string root, Recommendation recommendation) =>
         WriteJson(root, "benchmark-recommendation.json", recommendation);
     private static T? ReadJson<T>(string root, string name) where T : class
@@ -177,7 +196,7 @@ internal static class BenchmarkHistory
     {
         static string Csv(string? value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
         static string N(double? value) => value?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "";
-        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,wgc_arrivals,wgc_frames,wgc_copies,wgc_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,peak_process_gpu_local_bytes,peak_process_gpu_nonlocal_bytes,displayed_fps,ui_queue_max_ms,ui_callback_max_ms,wpf_deferrals,preflight_skips,async_presented,roi_frames,presentation_wait_max_ms,fallback_reasons\n");
+        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,wgc_arrivals,wgc_frames,wgc_copies,wgc_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,peak_process_gpu_local_bytes,peak_process_gpu_nonlocal_bytes,displayed_fps,ui_queue_max_ms,ui_callback_max_ms,wpf_deferrals,preflight_skips,async_presented,roi_frames,presentation_wait_max_ms,ui_geometry_max_ms,ui_drain_max_ms,ui_render_max_ms,ui_sample_max_ms,slow_native_operation,slow_native_ms,async_status,fallback_reasons\n");
         for (int i = 0; i < report.Stages.Length; i++)
         {
             var s = report.Stages[i];
@@ -201,6 +220,13 @@ internal static class BenchmarkHistory
                 N(s.Windows?.Sum(w => (double)w.PresentationDeferrals)), N(s.Windows?.Sum(w => (double)w.PreflightSkips)),
                 N(s.Windows?.Sum(w => (double)w.AsyncPresented)), N(s.Windows?.Sum(w => (double)w.DirectRoiFrames)),
                 N(s.Windows is { Length: > 0 } pw ? pw.Max(w => w.PresentationWaitMaxMs) : null),
+                N(s.Windows is { Length: > 0 } geo ? geo.Max(w => w.UiGeometryMaxMs) : null),
+                N(s.Windows is { Length: > 0 } drain ? drain.Max(w => w.UiDrainMaxMs) : null),
+                N(s.Windows is { Length: > 0 } render ? render.Max(w => w.UiRenderMaxMs) : null),
+                N(s.Windows is { Length: > 0 } sample ? sample.Max(w => w.UiSampleMaxMs) : null),
+                Csv(s.Windows?.OrderByDescending(w => w.SlowNativeMs ?? 0).FirstOrDefault()?.SlowNativeOperation),
+                N(s.Windows is { Length: > 0 } native ? native.Max(w => w.SlowNativeMs) : null),
+                Csv(s.Windows?.LastOrDefault(w => !string.IsNullOrEmpty(w.AsyncStatus))?.AsyncStatus),
                 Csv(string.Join("; ", s.FallbackReasons ?? Array.Empty<string>())) }));
         }
         bool json = WriteJson(root, "last-benchmark.json", report);
