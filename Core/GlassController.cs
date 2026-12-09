@@ -87,6 +87,8 @@ internal sealed class GlassController : IDisposable
     private double _fpsStart, _presentedFps;
     private int _fpsFrames;
     private double _ddaPriorityUntil;
+    private double _deliveryAgeSum, _deliveryAgeMax;
+    private int _deliveryCount;
     private int _compositionTicks, _compositionDuplicates, _compositionIdle, _compositionPaced, _compositionRendered;
     private int _renderNoChange, _renderDeferredCount, _renderHoldCount;
     private double _lastCompositionTime = double.NaN, _renderWallSum, _renderWallMax;
@@ -318,7 +320,7 @@ internal sealed class GlassController : IDisposable
 
                 _logicalVisible = true;
                 _ddaRetry.GeometryChanged(_frameClock.Elapsed.TotalMilliseconds);
-                _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + 2000;
+                _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + RenderingPolicy.DdaPreferenceMs;
                 _captureGeneration++;
                 RefreshCaptureAffinity();
                 _snapshotActive = false;
@@ -742,7 +744,6 @@ internal sealed class GlassController : IDisposable
         if (geometryChanged)
         {
             _ddaRetry.GeometryChanged(now);
-            _ddaPriorityUntil = now + 2000;
             _ddaProbe?.CancelForMovement();
             if (!_snapshotOpenPending) RequestSnapshotRefresh("physical window bounds changed", RenderingPolicy.SnapshotMoveDebounceMs);
         }
@@ -754,6 +755,8 @@ internal sealed class GlassController : IDisposable
         {
             Trace("MONITOR", $"{DescribeMonitor(_lastMonitor)} -> {DescribeMonitor(monitor)}; window={screenX},{screenY} {pxW}x{pxH}; DPI={dpiScale*96:F0}; dda={_ddaVerified}; probe={_ddaProbe != null}");
             _captureGeneration++;
+            if (!keepDda)
+                _ddaPriorityUntil = now + RenderingPolicy.DdaPreferenceMs;
             if (!keepDda)
             {
                 _backgroundCapture.Stop();
@@ -1193,6 +1196,11 @@ internal sealed class GlassController : IDisposable
                 _lastWorkerMs = result.ElapsedMs;
                 _consecutiveCaptureFailures = 0;
                 _captureFailureSinceMs = double.NaN;
+                if (!result.Unchanged && result.Snapshot.IsDda)
+                {
+                    double age = result.Snapshot.AgeSeconds * 1000;
+                    _deliveryCount++; _deliveryAgeSum += age; _deliveryAgeMax = Math.Max(_deliveryAgeMax, age);
+                }
                 PublishSnapshot(result.Snapshot, result.Unchanged);
             }
             else
@@ -1372,6 +1380,7 @@ internal sealed class GlassController : IDisposable
         _ddaProbe?.Dispose(); _ddaProbe = null;
         if (_ddaVerified)
         {
+            if (retry) _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + RenderingPolicy.DdaPreferenceMs;
             _ddaVerified = false;
             _ddaRequestedRegion = default;
             _captureGeneration++;
@@ -1475,7 +1484,7 @@ internal sealed class GlassController : IDisposable
         string frameRate = _lastDwmFrame is ulong frame && sample.Frame >= frame ? ((sample.Frame - frame) / seconds).ToString("F1") : "n/a";
         string refreshRate = _lastDwmRefresh is ulong refresh && sample.Refresh >= refresh ? ((sample.Refresh - refresh) / seconds).ToString("F1") : "n/a";
         _lastDwmFrame = sample.Frame; _lastDwmRefresh = sample.Refresh;
-        _dwmRate = $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; frame counter/s={frameRate}; refresh counter/s={refreshRate}";
+        _dwmRate = $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; system composition counter/s={frameRate}; composition refresh counter/s={refreshRate}";
     }
 
     private void ResetPacingCounters()
@@ -1490,6 +1499,7 @@ internal sealed class GlassController : IDisposable
         _lastDdaRelevant = _backgroundCapture.DdaRelevantFrames;
         _renderNoChange = _renderDeferredCount = _renderHoldCount = 0;
         _renderWallSum = _renderWallMax = 0;
+        _deliveryCount = 0; _deliveryAgeSum = _deliveryAgeMax = 0;
         _lastStreamPolls = _backgroundCapture.StreamSamples;
         _lastStreamProduced = _backgroundCapture.StreamProduced;
         _lastStreamDropped = _backgroundCapture.StreamDropped;
@@ -1502,7 +1512,7 @@ internal sealed class GlassController : IDisposable
         double seconds = (now - _fpsStart) / 1000;
         _presentedFps = _fpsFrames / seconds;
         SampleDwm(seconds);
-        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}";
+        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}; {_presentationPulse?.TakeTimingSample() ?? "pulse inactive"}; DXGI delivery avg={(_deliveryCount == 0 ? 0 : _deliveryAgeSum / _deliveryCount):F2}ms; DXGI delivery max={_deliveryAgeMax:F2}ms";
         Trace("PACING", _lastPacingSample);
         Trace("DWM", _dwmRate);
         Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
@@ -1528,7 +1538,7 @@ internal sealed class GlassController : IDisposable
             _backgroundCapture.Stop();
             if (_desktopSnapshot?.IsGpu == true) ReplaceSnapshot(null);
             _gpuRenderer.Reset();
-            _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + 2000;
+            _ddaPriorityUntil = _frameClock.Elapsed.TotalMilliseconds + RenderingPolicy.DdaPreferenceMs;
             _allowDirectCapture = true;
             _gpuError = "";
             _fallbackShaderAttempted = false;

@@ -14,6 +14,17 @@ internal sealed class PresentationPulse : IDisposable
     private readonly DiagnosticJournal _journal;
     private int _rate, _stopped, _queued;
     private long _requests, _coalesced;
+    private double _queueSum, _queueMax, _callbackSum, _callbackMax;
+    private int _queueCount, _callbackCount;
+
+    // Called on the dispatcher, just like the timing accumulators.
+    internal string TakeTimingSample()
+    {
+        string result = $"queue avg={(_queueCount == 0 ? 0 : _queueSum / _queueCount):F2}ms; queue max={_queueMax:F2}ms; full tick avg={(_callbackCount == 0 ? 0 : _callbackSum / _callbackCount):F2}ms; full tick max={_callbackMax:F2}ms";
+        _queueSum = _queueMax = _callbackSum = _callbackMax = 0;
+        _queueCount = _callbackCount = 0;
+        return result;
+    }
     private long _lastTickError = long.MinValue;
     internal long Requests => Interlocked.Read(ref _requests);
     internal long Coalesced => Interlocked.Read(ref _coalesced);
@@ -48,8 +59,12 @@ internal sealed class PresentationPulse : IDisposable
                 { Interlocked.Increment(ref _coalesced); continue; }
                 try
                 {
-                    _dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+                    long queuedAt = Stopwatch.GetTimestamp();
+                    _dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
                     {
+                        long started = Stopwatch.GetTimestamp();
+                        double delay = Stopwatch.GetElapsedTime(queuedAt, started).TotalMilliseconds;
+                        _queueCount++; _queueSum += delay; _queueMax = Math.Max(_queueMax, delay);
                         try { if (Volatile.Read(ref _stopped) == 0) _tick(); }
                         catch (Exception ex)
                         {
@@ -60,7 +75,12 @@ internal sealed class PresentationPulse : IDisposable
                                 _journal.Write("PULSE", $"UI update failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
                             }
                         }
-                        finally { Volatile.Write(ref _queued, 0); }
+                        finally
+                        {
+                            double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                            _callbackCount++; _callbackSum += elapsed; _callbackMax = Math.Max(_callbackMax, elapsed);
+                            Volatile.Write(ref _queued, 0);
+                        }
                     }));
                 }
                 catch (InvalidOperationException) { Volatile.Write(ref _queued, 0); break; }
