@@ -63,13 +63,14 @@ internal sealed class PerformanceBenchmark
         long MailboxDrops, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes,
         double? ProcessCpuMs, long? ProcessWorkingSetBytes, long? ProcessPrivateBytes,
         double? GpuPassMs, double? QueueP95Ms, double? CallbackP95Ms, string Presentation, string Optics, long CaptureCopies = 0, long CaptureBytes = 0,
-        long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0)
+        long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0, long? ProcessGpuLocalBytes = null, long? ProcessGpuNonLocalBytes = null)
     {
         internal bool Valid => UniqueSources >= 0 && RepeatedSources >= 0 && OpticalSubmissions >= 0 &&
             MailboxDrops >= 0 && WgcArrivals >= 0 && WgcFrames >= 0 && WgcCopies >= 0 && WgcBytes >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
             (ProcessCpuMs == null || double.IsFinite(ProcessCpuMs.Value) && ProcessCpuMs >= 0) &&
             (ProcessWorkingSetBytes == null || ProcessWorkingSetBytes >= 0) &&
             (ProcessPrivateBytes == null || ProcessPrivateBytes >= 0) &&
+            (ProcessGpuLocalBytes == null || ProcessGpuLocalBytes >= 0) && (ProcessGpuNonLocalBytes == null || ProcessGpuNonLocalBytes >= 0) &&
             (GpuPassMs == null || double.IsFinite(GpuPassMs.Value) && GpuPassMs >= 0) &&
             (QueueP95Ms == null || double.IsFinite(QueueP95Ms.Value) && QueueP95Ms >= 0) &&
             (CallbackP95Ms == null || double.IsFinite(CallbackP95Ms.Value) && CallbackP95Ms >= 0) &&

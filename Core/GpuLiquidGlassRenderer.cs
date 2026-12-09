@@ -551,6 +551,29 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         _journal.Write("GPU", "Snapshot rendering suspended; device retained.");
     }
 
+    // DXGI Adapter3 reports process usage on this adapter/node, not plugin-only VRAM.
+    // Sample only during benchmark, without blocking the render/capture gate.
+    internal unsafe (long? Local, long? NonLocal) SampleVideoMemory()
+    {
+        using var access = _gpuAccess.TryEnterUi();
+        if (!access.Acquired || _dev11 == null) return default;
+        IntPtr adapter3 = IntPtr.Zero;
+        try
+        {
+            using var dxgi = _dev11.QueryInterface<IDXGIDevice>();
+            using var adapter = dxgi.GetAdapter();
+            Guid iid = new("645967A4-1392-4310-A798-8053CE3E93FD");
+            if (Marshal.QueryInterface(adapter.NativePointer, ref iid, out adapter3) < 0) return default;
+            var query = (delegate* unmanaged[Stdcall]<IntPtr, uint, int, ulong*, int>)(*(IntPtr**)adapter3)[14];
+            ulong* info = stackalloc ulong[4];
+            long? local = query(adapter3, 0, 0, info) >= 0 && info[1] <= long.MaxValue ? (long)info[1] : null;
+            long? nonLocal = query(adapter3, 0, 1, info) >= 0 && info[1] <= long.MaxValue ? (long)info[1] : null;
+            return (local, nonLocal);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return default; }
+        finally { if (adapter3 != IntPtr.Zero) Marshal.Release(adapter3); }
+    }
+
     internal PixelRegion[] GetDdaCompatibleOutputs()
     {
         if (!IsReady || _dev11 == null) return Array.Empty<PixelRegion>();

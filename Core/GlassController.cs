@@ -2224,7 +2224,7 @@ internal sealed class GlassController : IDisposable
 
     private PerformanceBenchmark.WindowMetrics SampleBenchmarkMetrics()
     {
-        double? cpu = null; long? workingSet = null, privateBytes = null;
+        double? cpu = null; long? workingSet = null, privateBytes = null, gpuLocal = null, gpuNonLocal = null;
         if (_benchmark != null && !_benchmark.Paused)
         {
             try
@@ -2234,6 +2234,7 @@ internal sealed class GlassController : IDisposable
                 if (_previousProcessCpu is { } previous && current >= previous) cpu = (current - previous).TotalMilliseconds;
                 _previousProcessCpu = current;
                 workingSet = process.WorkingSet64; privateBytes = process.PrivateMemorySize64;
+                (gpuLocal, gpuNonLocal) = _gpuRenderer.SampleVideoMemory();
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
             { _previousProcessCpu = null; }
@@ -2252,7 +2253,7 @@ internal sealed class GlassController : IDisposable
             _presentationPulse?.LastQueueP95Ms, _presentationPulse?.LastCallbackP95Ms,
             _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes),
             Delta(_backgroundCapture.WgcArrivals, _previousWgcArrivals), Delta(_backgroundCapture.WgcFrames, _previousWgcFrames),
-            Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes));
+            Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes), gpuLocal, gpuNonLocal);
     }
 
     private void UpdateFpsSample()
