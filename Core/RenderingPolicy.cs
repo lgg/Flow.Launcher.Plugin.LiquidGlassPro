@@ -128,11 +128,6 @@ internal static class RenderingPolicy
     internal static bool NeedsGeometrySample(bool invalidated, bool valid, bool animating, double ageMs) =>
         invalidated || !valid || animating || ageMs < 0 || ageMs >= GeometryWatchdogMs;
 
-    // Output preflight is supplementary: it cannot authorize capture on an
-    // untested real launcher HWND.
-    internal static bool CanUsePreflight(bool launcherMarkerPassed, bool outputMarkerPassed) =>
-        launcherMarkerPassed && outputMarkerPassed;
-
     internal static PixelRegion StableDdaRegion(PixelRegion required, PixelRegion display, PixelRegion previous,
         IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
     {

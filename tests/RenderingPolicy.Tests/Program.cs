@@ -285,5 +285,6 @@ Check(RenderingPolicy.CoversDdaRegion(offBottom, new[] { adjacentA, belowDisplay
 Check(!RenderingPolicy.NeedsGeometrySample(false, true, false, 16), "Stable window reuses physical geometry");
 Check(RenderingPolicy.NeedsGeometrySample(true, true, false, 1) && RenderingPolicy.NeedsGeometrySample(false, true, true, 1), "Movement and animation bypass geometry cache");
 Check(RenderingPolicy.NeedsGeometrySample(false, true, false, 100) && RenderingPolicy.NeedsGeometrySample(false, false, false, 1), "Watchdog and uninitialized geometry force sampling");
-Check(!RenderingPolicy.CanUsePreflight(false, true) && !RenderingPolicy.CanUsePreflight(true, false) && RenderingPolicy.CanUsePreflight(true, true), "Preflight supplements but never replaces actual launcher marker verification");
+Check(!RenderingPolicy.CoversDdaRegion(adjacentB, new[] { adjacentA }, new[] { adjacentA, adjacentB }, out _), "Enumerating a connected display does not authorize capture there");
+Check(RenderingPolicy.CoversDdaRegion(offBottom, new[] { adjacentA }, new[] { adjacentA }, out bool edgeFill) && edgeFill, "Physical edge fill remains available with just the launcher-verified display");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
