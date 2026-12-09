@@ -152,3 +152,13 @@ See [hardware validation](docs/rendering-validation.md) for GPU and monitor chec
 ## License
 
 Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).
+
+### Low-latency DXGI (2.1.26)
+
+`lg ddafast` toggles the new default low-latency path: bounded primary-output frame waits, settled compact capture and direct GPU snapshot sampling. OFF retains the previous poll/crop/copy path. Moving windows keep the predictive capture envelope; eligible inactive duplications and first-frame warmup remain available. Direct sampling clamps bilinear taps to the same logical crop and keeps the existing optical and blur resolution. Per-output source timestamps, accumulated updates, timeouts, capture/copy CPU time, optical submission intervals and source age are logged. These are not physical scanout FPS.
+
+`lg asyncgpu` enables an experimental stationary-DXGI optical worker (default OFF). It records state-restoring D3D11 command lists on a dedicated thread, retains snapshot leases until GPU submission completes, and publishes only completed private frames through a bounded three-slot pool. The WPF thread still owns the D3DImage lease, shared-surface copy and D3D11/D3D9Ex flush. Driver-dependent command-list overhead and an extra frame of latency are possible. Moving/resizing, hide, reset and failure return to the synchronous renderer; the worker never creates windows. `lg compclock` optionally uses unique WPF composition callbacks with the high-resolution timer as fallback and a shared pacing gate. `lg uiprof` optionally records long dispatcher operations by priority/duration without query text or delegate contents. These trials are independent of the default low-latency path.
+
+The standalone [DirectComposition probe](experiments/DirectCompositionProbe/README.md) implements a native two-buffer flip-model presentation test at 720 px/s. It does not replace the production WPF backend. CI builds the probe as a separate optional release asset and uses WARP to compare legacy copied-crop and direct-SRV output at blur radii 0, 3.5 and 12; this is a rendering regression check, not a hardware performance benchmark.
+
+The default renderer does not enable asynchronous command lists or compositor-clock pacing automatically. These are isolated opt-in trials to avoid introducing hardware-dependent regressions; compare one at a time. Capture and presentation timestamps are sampled on a common QPC clock. Copy GPU samples can include interleaved work on the protected immediate context and are not an end-to-end display latency measurement.

@@ -9,6 +9,9 @@ cbuffer BlurParams : register(b0)
     float2 u_Direction;      // (1, 0) for H, (0, 1) for V
     float  u_BlurRadiusPx;   // Desired Gaussian blur radius in physical pixels
     float3 _padBlur;
+    float4 u_BlurInputUv;
+    float2 u_BlurInputHalfTexel;
+    float2 _padBlurInput;
 };
 
 cbuffer LiquidGlassParams : register(b0)
@@ -31,6 +34,9 @@ cbuffer LiquidGlassParams : register(b0)
     float  u_SweepIntensity;  // Mirror beam brightness (0..0.6)
     float  u_SweepWidth;      // Mirror beam half-width (e.g. 0.22)
     float  u_SurfaceGloss;    // Studio diagonal surface glass sheen (0..0.4)
+    float4 u_GlassInputUv;
+    float2 u_GlassInputHalfTexel;
+    float2 _padGlassInput;
 };
 
 struct VSOut
@@ -52,23 +58,33 @@ VSOut FullscreenVS(uint vertexId : SV_VertexID)
 static const float g_Offsets[4] = { 0.0, 1.4404, 3.3636, 5.2932 };
 static const float g_Weights[4] = { 0.1586, 0.2738, 0.1235, 0.0234 };
 
+float2 MapCropUv(float2 uv, float4 map, float2 halfTexel)
+{
+    // Match clamping on a physically cropped texture, including bilinear edge taps.
+    #ifdef LG_LEGACY_SAMPLING_TEST
+    return saturate(uv);
+    #else
+    return map.xy + clamp(uv, halfTexel, 1.0 - halfTexel) * map.zw;
+    #endif
+}
+
 float4 SeparableBlurPS(VSOut input) : SV_TARGET
 {
     if (u_BlurRadiusPx <= 0.25)
     {
-        return float4(g_InputTex.SampleLevel(g_LinearClamp, input.UV, 0).rgb, 1.0);
+        return float4(g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(input.UV, u_BlurInputUv, u_BlurInputHalfTexel), 0).rgb, 1.0);
     }
 
     float scale = u_BlurRadiusPx / 6.0;
     float2 stepUv = u_Direction * u_TexelSize * scale;
 
-    float3 sum = g_InputTex.SampleLevel(g_LinearClamp, input.UV, 0).rgb * g_Weights[0];
+    float3 sum = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(input.UV, u_BlurInputUv, u_BlurInputHalfTexel), 0).rgb * g_Weights[0];
     [unroll]
     for (int i = 1; i < 4; i++)
     {
         float2 off = stepUv * g_Offsets[i];
-        sum += g_InputTex.SampleLevel(g_LinearClamp, saturate(input.UV + off), 0).rgb * g_Weights[i];
-        sum += g_InputTex.SampleLevel(g_LinearClamp, saturate(input.UV - off), 0).rgb * g_Weights[i];
+        sum += g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(input.UV + off, u_BlurInputUv, u_BlurInputHalfTexel), 0).rgb * g_Weights[i];
+        sum += g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(input.UV - off, u_BlurInputUv, u_BlurInputHalfTexel), 0).rgb * g_Weights[i];
     }
     return float4(sum, 1.0);
 }
@@ -165,9 +181,9 @@ float4 LiquidGlassPS(VSOut input) : SV_TARGET
     float2 uvB = (baseCapturePx + inwardDir * (displacementPx * bScale)) / u_CaptureSizePx;
 
     float3 refracted;
-    refracted.r = g_InputTex.SampleLevel(g_LinearClamp, saturate(uvR), 0).r;
-    refracted.g = g_InputTex.SampleLevel(g_LinearClamp, saturate(uvG), 0).g;
-    refracted.b = g_InputTex.SampleLevel(g_LinearClamp, saturate(uvB), 0).b;
+    refracted.r = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvR, u_GlassInputUv, u_GlassInputHalfTexel), 0).r;
+    refracted.g = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvG, u_GlassInputUv, u_GlassInputHalfTexel), 0).g;
+    refracted.b = g_InputTex.SampleLevel(g_LinearClamp, MapCropUv(uvB, u_GlassInputUv, u_GlassInputHalfTexel), 0).b;
 
     // 3. Saturation Boost + Adaptive Luminance Compression
     refracted = AdjustSaturation(refracted, u_Saturation);

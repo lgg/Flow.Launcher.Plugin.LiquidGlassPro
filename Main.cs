@@ -132,6 +132,40 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             });
 
         AddResult(results, term,
+            title: $"DXGI low-latency path: {(_settings.DdaLowLatency ? "ON" : "OFF")}",
+            subtitle: "Frame-aware capture, settled crop and direct GPU sampling; OFF restores the previous pipeline",
+            keywords: "ddafast latency capture",
+            score: 124,
+            action: () =>
+            {
+                _settings.DdaLowLatency = !_settings.DdaLowLatency;
+                ApplySettings(syncTheme: false);
+                _controller?.RefreshBackground();
+                return false;
+            });
+
+        AddResult(results, term,
+            title: $"Async optical GPU trial: {(_settings.ExperimentalAsyncOptical ? "ON" : "OFF")}",
+            subtitle: "Dedicated GPU command worker with bounded private frame slots; experimental",
+            keywords: "asyncgpu optical worker",
+            score: 125,
+            action: () => { _settings.ExperimentalAsyncOptical = !_settings.ExperimentalAsyncOptical; ApplySettings(syncTheme: false); return false; });
+
+        AddResult(results, term,
+            title: $"Compositor-aligned clock: {(_settings.ExperimentalCompositionPacing ? "ON" : "OFF")}",
+            subtitle: "Experimental WPF composition callback pacing with timer fallback",
+            keywords: "compclock compositor",
+            score: 125,
+            action: () => { _settings.ExperimentalCompositionPacing = !_settings.ExperimentalCompositionPacing; ApplySettings(syncTheme: false); return false; });
+
+        AddResult(results, term,
+            title: $"Dispatcher operation profiler: {(_settings.TraceDispatcherOperations ? "ON" : "OFF")}",
+            subtitle: "Record long UI operations by priority and duration; use for diagnostics",
+            keywords: "uiprof dispatcher profiling",
+            score: 125,
+            action: () => { _settings.TraceDispatcherOperations = !_settings.TraceDispatcherOperations; ApplySettings(syncTheme: false); return false; });
+
+        AddResult(results, term,
             title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
             subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
             keywords: "toggle enable disable on off",

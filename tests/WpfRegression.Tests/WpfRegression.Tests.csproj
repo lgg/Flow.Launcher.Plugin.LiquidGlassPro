@@ -15,5 +15,6 @@
     <Compile Include="../../Core/CaptureDeadlineWaiter.cs" Link="CaptureDeadlineWaiter.cs" />
     <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
     <Compile Include="../../Core/PresentationPulse.cs" Link="PresentationPulse.cs" />
+    <Compile Include="../../Core/FrameIntervalStats.cs" Link="FrameIntervalStats.cs" />
   </ItemGroup>
 </Project>
