@@ -108,7 +108,8 @@ Check(!RenderingPolicy.CanHoldTransition(true, false, 200), "No hold without a c
 Check(!RenderingPolicy.CanHoldTransition(true, true, 751), "Transition hold expires");
 Check(RenderingPolicy.BackgroundCaptureInterval(60, 0) < 17, "60 FPS capture schedule");
 Check(RenderingPolicy.PresentationWaitMs(0) == 0, "Presentation first attempts a nonblocking lock");
-Check(RenderingPolicy.PresentationWaitMs(3) == 0 && RenderingPolicy.PresentationWaitMs(100) == 0, "Repeated presentation contention never adds dispatcher wait");
+Check(RenderingPolicy.PresentationWaitMs(3) == 0 && RenderingPolicy.PresentationWaitMs(100) == 0 &&
+    RenderingPolicy.PresentationWaitMs(2, true) == 0 && RenderingPolicy.PresentationWaitMs(3, true) == 1, "Native stays nonblocking; DDA sustained contention permits only 1ms retry");
 Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 17, 1000.0/60) - 1000.0/30) < 0.001, "Capture deadlines preserve absolute phase despite late wakeup");
 Check(Math.Abs(RenderingPolicy.NextCaptureDeadline(0, 100, 20) - 120) < 0.001, "Capture skips missed deadlines rather than bursting");
 Check(RenderingPolicy.DeferWgc(true, false, 3000, 2000), "Never start visible capture while native window is hidden");
@@ -350,8 +351,9 @@ Check(intervals.Take().Count == 0, "Timing window resets");
 Check(RenderingPolicy.NextDdaPublication(1000, 999, 60000, 60) == 2000 &&
     RenderingPolicy.NextDdaPublication(1000, 3005, 60000, 60) == 4000, "Absolute publication phase tolerates jitter and skips missed slots");
 Check(RenderingPolicy.CompactDdaRegion(new PixelRegion(1200, 200, 1910, 680), adjacentA, 24, trialScope, physicalScope).Right > 1920, "Compact crop preserves optical padding across an eligible seam");
-Check(!RenderingPolicy.CompositionWatchdogDue(16, 16, 60) && RenderingPolicy.CompositionWatchdogDue(26, 16, 60) &&
-    !RenderingPolicy.CompositionTickDue(5, 20, 60) && RenderingPolicy.CompositionTickDue(16, 16, 60), "Composition owns healthy cadence; watchdog takes over only on missed callbacks");
+Check(!RenderingPolicy.CompositionAssistDue(16, 16, 60) && RenderingPolicy.CompositionAssistDue(24, 24, 60) &&
+    !RenderingPolicy.CompositionAssistDue(24, 5, 60) && !RenderingPolicy.TimerAfterAssistDue(5, 60) &&
+    RenderingPolicy.TimerAfterAssistDue(16, 60), "Timer owns cadence; only late compositor assistance suppresses a duplicate tick");
 int leaseReleaseCount = 0;
 var retained = new RetainedResource<object>(new object(), _ => leaseReleaseCount++);
 var reader1 = retained.Acquire()!; var reader2 = retained.Acquire()!;
@@ -427,6 +429,32 @@ Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == Perfor
 Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Cancel, "Erasing visible active query cancels");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, true, false) == PerformanceBenchmark.QueryAction.Wait &&
     PerformanceBenchmark.DecideQuery(true, false, false, true, true) == PerformanceBenchmark.QueryAction.Cancel, "Canonical query selection has bounded wait");
+Check(CommandRoute.Parse("settings").Scope == CommandScope.Settings && CommandRoute.Parse("settings ddadirect on").Term == "ddadirect on" &&
+    CommandRoute.Parse("settings ddadirect on").SettingCommand("ddadirect") == "settings ddadirect", "Grouped settings route");
+Check(CommandRoute.Parse(" test   benchmark full repeat ").Scope == CommandScope.Test &&
+    CommandRoute.Parse("test benchmark full repeat").Term == "benchmark full repeat" &&
+    CommandRoute.Parse("benchmark").Scope == CommandScope.Legacy && CommandRoute.Parse("").Scope == CommandScope.Root, "Test namespace and legacy compatibility");
+var repeatedBench = new PerformanceBenchmark(0, 2);
+Check(repeatedBench.TotalStages == 14 && repeatedBench.Remaining(0) == 350, "Two-cycle duration and stage count");
+for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
+{
+    double start = repeatedBench.StartedAt;
+    bool best = repeatedBench.Current.Name == "direct";
+    for (int second = 6; second <= 25; second++)
+        repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
+    repeatedBench.CompleteStage();
+    bool advanced = repeatedBench.Advance(start + 25000);
+    if (stage == 6) Check(repeatedBench.Current.Name == "async+crop+direct", "Second cycle reverses order");
+    Check(advanced == (stage < 13), "Repeated run advances exact stage count");
+}
+Check(repeatedBench.Recommendation().Contains("Recommended (not applied): direct"), "Complete repeated benchmark recommends best measured configuration");
+string historyRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lg-bench-" + Guid.NewGuid().ToString("N"));
+try
+{
+    Check(BenchmarkHistory.Save(historyRoot, "completed test") && BenchmarkHistory.Load(historyRoot) == "completed test", "Completed report persists independently");
+    Check(BenchmarkHistory.Save(historyRoot, "next complete") && BenchmarkHistory.Load(historyRoot) == "next complete", "Completed report replaced atomically");
+}
+finally { if (System.IO.Directory.Exists(historyRoot)) System.IO.Directory.Delete(historyRoot, true); }
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

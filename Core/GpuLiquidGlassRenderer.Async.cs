@@ -56,16 +56,16 @@ internal sealed partial class GpuLiquidGlassRenderer
 
             var image = _d3dImage ??= new D3DImage();
             var timer = Stopwatch.StartNew();
-            using var lease = PresentationLock.TryAcquire(image, 0);
+            using var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, true));
             LastPresentationWaitMs = timer.Elapsed.TotalMilliseconds;
             if (!lease.Acquired)
             {
-                PresentationDeferrals++; ConsecutivePresentationDeferrals++; RenderDeferred = true;
+                RecordPresentationDeferred(); RenderDeferred = true;
                 frame.Return();
                 result = _presentedSurface != IntPtr.Zero;
                 return true;
             }
-            ConsecutivePresentationDeferrals = 0;
+            RecordPresentationAcquired();
             // The worker has observed a completed event query for this private
             // texture. Copy/flush and all D3DImage access remain on the UI.
             long start = Stopwatch.GetTimestamp();
@@ -99,6 +99,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly byte[] _vsCode, _blurCode, _glassCode;
         private readonly DiagnosticJournal _journal;
         private readonly CaptureWorker _worker;
+        private readonly System.Threading.Timer _completionTimer;
         private readonly object _gate = new();
         private readonly List<Slot> _free = new(3);
         private readonly ResourceViewCache<ID3D11ShaderResourceView> _inputViews = new(4, 4_000_000);
@@ -128,7 +129,13 @@ internal sealed partial class GpuLiquidGlassRenderer
         {
             _device = device.QueryInterface<ID3D11Device>();
             _vsCode = vs; _blurCode = blur; _glassCode = glass; _journal = journal;
-            try { _worker = new CaptureWorker(); } catch { _device.Dispose(); throw; }
+            try
+            {
+                _worker = new CaptureWorker();
+                try { _completionTimer = new System.Threading.Timer(_ => PollOnWorker(), null, Timeout.Infinite, Timeout.Infinite); }
+                catch { _worker.Dispose(); throw; }
+            }
+            catch { _device.Dispose(); throw; }
         }
         internal bool Failed => Volatile.Read(ref _failure).Length != 0;
         internal bool CleanupComplete => Volatile.Read(ref _cleanupComplete) != 0;
@@ -285,6 +292,28 @@ internal sealed partial class GpuLiquidGlassRenderer
             });
         }
 
+        private void ScheduleCompletionPoll()
+        {
+            if (Volatile.Read(ref _closed) != 0 || Failed || Volatile.Read(ref _pendingGpu) == 0) return;
+            try { _completionTimer.Change(3, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void PollOnWorker()
+        {
+            if (Volatile.Read(ref _closed) != 0 || Failed || Volatile.Read(ref _pendingGpu) == 0) return;
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+            { ScheduleCompletionPoll(); return; }
+            Interlocked.Exchange(ref _started, Environment.TickCount64);
+            if (Volatile.Read(ref _closed) != 0) { Volatile.Write(ref _busy, 0); return; }
+            _ = _worker.Submit(() =>
+            {
+                try { if (Volatile.Read(ref _closed) == 0) PollPending(); return true; }
+                catch (Exception ex) { Volatile.Write(ref _failure, ex.Message); return false; }
+                finally { Volatile.Write(ref _busy, 0); }
+            });
+        }
+
         private void PollPending()
         {
             var pending = _pending;
@@ -292,13 +321,14 @@ internal sealed partial class GpuLiquidGlassRenderer
             const AsyncGetDataFlags noFlush = (AsyncGetDataFlags)1;
             if (!_immediate!.GetData(pending.Frame.Slot.Event, noFlush, out int ready) || ready == 0)
             {
-                // A late query is not a failed GPU. Retry at the next UI pulse.
-                // Only a sustained lack of progress retires the experiment.
+                // Retry a bounded no-flush query on the worker, independently
+                // of the UI refresh interval. No busy loop or dispatcher wait.
                 if (Stopwatch.GetElapsedTime(pending.SubmittedAt).TotalMilliseconds >= 500)
                 {
                     Interlocked.Increment(ref _timeouts);
                     Volatile.Write(ref _failure, "GPU completion query made no progress for 500 ms.");
                 }
+                else ScheduleCompletionPoll();
                 return;
             }
             _pending = null; Volatile.Write(ref _pendingGpu, 0);
@@ -373,6 +403,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            _completionTimer.Dispose();
             lock (_gate)
             {
                 if (_ready.Take() is { } ready) _free.Add(ready.Slot);

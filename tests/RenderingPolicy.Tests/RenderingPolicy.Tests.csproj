@@ -9,6 +9,8 @@
     <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
     <Compile Include="../../Core/PluginSettings.cs" Link="PluginSettings.cs" />
     <Compile Include="../../Core/PerformanceBenchmark.cs" Link="PerformanceBenchmark.cs" />
+    <Compile Include="../../Core/CommandRoute.cs" Link="CommandRoute.cs" />
+    <Compile Include="../../Core/BenchmarkHistory.cs" Link="BenchmarkHistory.cs" />
     <Compile Include="../../Core/ToggleCommand.cs" Link="ToggleCommand.cs" />
     <Compile Include="../../Core/ResourceViewCache.cs" Link="ResourceViewCache.cs" />
     <Compile Include="../../Core/FrameIntervalStats.cs" Link="FrameIntervalStats.cs" />
