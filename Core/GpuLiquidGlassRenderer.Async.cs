@@ -259,12 +259,14 @@ internal sealed partial class GpuLiquidGlassRenderer
                     bool transferred = false;
                     try
                     {
-                        using var access = _gpuAccess.EnterWorker();
                         if (Volatile.Read(ref _closed) != 0) return false;
-                        // Poll once, then submit the newest requested frame in
-                        // this same job if the previous event has completed.
-                        // Never impose an extra idle UI tick between jobs.
-                        if (_pending != null) PollPending();
+                        // Only the immediate context is shared. Recording uses
+                        // the worker's private deferred context and source lease.
+                        if (_pending != null)
+                        {
+                            using var pollAccess = _gpuAccess.EnterWorker();
+                            PollPending();
+                        }
                         if (_pending != null || Failed || source == null) return false;
                         Initialize();
                         int w = key.Window.Right - key.Window.Left, h = key.Window.Bottom - key.Window.Top;
@@ -277,6 +279,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                         Draw(snapshot, crop, blurPx, inputUv, glass, srv, slot);
                         _record!.End(slot.Event);
                         using var commands = _record.FinishCommandList(false);
+                        using var submitAccess = _gpuAccess.EnterWorker();
                         if (Volatile.Read(ref _closed) != 0) return false;
                         _immediate!.ExecuteCommandList(commands, true);
                         _immediate.Flush();

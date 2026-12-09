@@ -16,7 +16,8 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed class DdaDesktopCapture
 {
     private readonly DiagnosticJournal _journal;
-    internal DdaDesktopCapture(DiagnosticJournal journal) => _journal = journal;
+    private readonly GpuAccessGate _gpuAccess;
+    internal DdaDesktopCapture(DiagnosticJournal journal, GpuAccessGate gpuAccess) { _journal = journal; _gpuAccess = gpuAccess; }
     private sealed class OutputState : IDisposable
     {
         internal readonly PixelRegion Bounds;
@@ -167,6 +168,7 @@ internal sealed class DdaDesktopCapture
                     }
                     else
                     {
+                    using var access = _gpuAccess.EnterWorker();
                     StageIs("direct ROI copy");
                     long copyStart = Stopwatch.GetTimestamp();
                     using var frame = resource.QueryInterface<ID3D11Texture2D>();
@@ -451,6 +453,7 @@ internal sealed class DdaDesktopCapture
                 }
                 if (present > 0) output.LastPresentQpc = present;
             }
+            using var access = _gpuAccess.EnterWorker();
             StageIs("frame metadata and texture copy");
             long copyStarted = Stopwatch.GetTimestamp();
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
@@ -591,6 +594,7 @@ internal sealed class DdaDesktopCapture
                 detail = "DXGI publication paced; newest desktop revision retained.";
                 return null;
             }
+            using var compositionAccess = _gpuAccess.EnterWorker();
             StageIs("compose snapshot texture");
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
             long generation = _poolGeneration;

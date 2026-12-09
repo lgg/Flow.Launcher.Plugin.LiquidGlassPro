@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -27,6 +27,8 @@ internal sealed class BackgroundCaptureService : IDisposable
     private DdaStreamRequest? _streamRequest;
     private readonly LatestFrameMailbox<DdaStreamPacket> _streamMailbox = new();
     private static void ReleasePacket(DdaStreamPacket packet) => packet.Result.Snapshot?.ReleaseGpu();
+    private long _lastPresentationPulseQpc;
+    internal void NotePresentationPulse(long timestamp) => Interlocked.Exchange(ref _lastPresentationPulseQpc, timestamp);
     private long _streamSamples, _streamProduced, _streamDropped, _streamRejected, _recomposeRevision, _ddaCallStarted, _ddaRecoveries;
     internal long StreamRejected => Interlocked.Read(ref _streamRejected);
     internal long DdaRecoveries => Interlocked.Read(ref _ddaRecoveries);
@@ -97,7 +99,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
                 _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
-                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.Fps != request.Fps)
+                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.Fps != request.Fps)
                 return false;
             if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
@@ -138,7 +140,8 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long lastRecompose = Interlocked.Read(ref _recomposeRevision);
                 long stableSince = Environment.TickCount64, lastWarmup = stableSince - 75;
                 bool idlePolling = false;
-                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact, lastSinglePoll = request.SinglePoll;
+                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact, lastSinglePoll = request.SinglePoll, lastAligned = request.PresentationAligned;
+                double captureLead = 2;
                 int lastFps = request.Fps;
                 int recoveries = 0; bool hadFrame = false, warmupAllowed = true;
                 var clock = Stopwatch.StartNew();
@@ -173,9 +176,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
                         retryAt = double.PositiveInfinity;
                     }
-                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.SinglePoll != lastSinglePoll || current.Fps != lastFps)
+                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.SinglePoll != lastSinglePoll || current.PresentationAligned != lastAligned || current.Fps != lastFps)
                     {
-                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastSinglePoll = current.SinglePoll; lastFps = current.Fps;
+                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastSinglePoll = current.SinglePoll; lastAligned = current.PresentationAligned; lastFps = current.Fps;
                         nextPublication = 0; next = clock.Elapsed.TotalMilliseconds;
                         retryAt = double.PositiveInfinity; idlePolling = false;
                         stableSince = pendingSince = Environment.TickCount64;
@@ -198,7 +201,6 @@ internal sealed class BackgroundCaptureService : IDisposable
                     retryAt = double.PositiveInfinity;
                     long started;
                     DesktopSnapshot? snapshot; string detail; bool failed;
-                    using (var access = _gpuAccess.EnterWorker())
                     {
                         if (epoch != Volatile.Read(ref _epoch)) break;
                         started = Stopwatch.GetTimestamp();
@@ -211,6 +213,13 @@ internal sealed class BackgroundCaptureService : IDisposable
                     }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     if (frameWait > 0) next = RenderingPolicy.NextFrameDrivenDeadline(now, clock.Elapsed.TotalMilliseconds, current.Fps);
+                    if (current.PresentationAligned && regularPoll && !idlePolling)
+                    {
+                        captureLead = Math.Clamp(.85*captureLead + .15*(elapsed + .5), .5, 4);
+                        long pulse = Interlocked.Read(ref _lastPresentationPulseQpc);
+                        if (pulse > 0) next = RenderingPolicy.AlignCaptureDeadline(next, clock.Elapsed.TotalMilliseconds,
+                            Stopwatch.GetElapsedTime(pulse).TotalMilliseconds, interval, captureLead);
+                    }
                     Interlocked.Increment(ref _streamSamples);
                     if (epoch != Volatile.Read(ref _epoch)) { snapshot?.ReleaseGpu(); break; }
                     bool timedOut = ! _dda.LastCaptureUnchanged && snapshot == null && Environment.TickCount64 - pendingSince >= 750;
@@ -266,7 +275,6 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (warmupAllowed && hadFrame && wall - stableSince >= 50 && wall - lastWarmup >= 75 && epoch == Volatile.Read(ref _epoch))
                     {
                         lastWarmup = wall;
-                        using var access = _gpuAccess.EnterWorker();
                         BeginDdaCall();
                         long warmStart = Stopwatch.GetTimestamp();
                         try { _dda.PrepareNextOutput(device, current.Physical, current.Verified, current.Required); }
@@ -311,7 +319,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal BackgroundCaptureService(DiagnosticJournal journal, GpuAccessGate? gpuAccess = null)
     {
         _gpuAccess = gpuAccess ?? new GpuAccessGate();
-        _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal);
+        _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal, _gpuAccess);
     }
     private int _busy, _stopRequested = 1, _disposed;
     private long _epoch;

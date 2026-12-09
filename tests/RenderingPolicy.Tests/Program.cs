@@ -569,6 +569,9 @@ var uniqueBench = new PerformanceBenchmark(0);
 for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique);
 uniqueBench.CompleteStage();
 Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0].Optical == 60, "Repeated presentations cannot inflate distinct source rate");
+Check(Math.Abs(RenderingPolicy.AlignCaptureDeadline(20, 10, 2, 16, 2)-21.5)<.001,
+    "Phase alignment correction is bounded");
+Check(RenderingPolicy.AlignCaptureDeadline(20, 10, 100, 16, 2)==20, "Stale pulse cannot alter capture cadence");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

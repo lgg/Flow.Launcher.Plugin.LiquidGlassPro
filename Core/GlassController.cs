@@ -869,28 +869,12 @@ internal sealed class GlassController : IDisposable
         if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true) return;
         _pulseTicks++;
         _presentationPulse?.SetRate(PulseRate());
-        // Draining a packet can retire native textures as well as render.
-        // Keep both operations outside a stalled worker's device ownership.
-        if (!geometryCurrent && !RefreshPhysicalGeometry()) return;
-        using var access = _gpuAccess.TryEnterUi();
-        if (!access.Acquired)
-        {
-            _gpuGateSkips++;
-            _renderDeferredCount++;
-            _forceNextRender = true;
-            double age = _backgroundCapture.DdaCallAgeMs;
-            if (age >= RenderingPolicy.DdaStallWarningMs &&
-                (!_ddaStallHeld || _frameClock.Elapsed.TotalMilliseconds - _lastStallWarningMs >= 1000))
-            {
-                _ddaStallHeld = true; _lastStallWarningMs = _frameClock.Elapsed.TotalMilliseconds;
-                Trace("DDA-STALL", $"GPU gate busy; stage={_backgroundCapture.DdaStage}; age={age:F1}ms; presentation skipped");
-            }
-            UpdateFpsSample();
-            return;
-        }
+        _backgroundCapture.NotePresentationPulse(Stopwatch.GetTimestamp());
         long geometryStart = Stopwatch.GetTimestamp();
         if (!RefreshPhysicalGeometry()) return;
         long drainStart = Stopwatch.GetTimestamp();
+        // Mailbox transfer and resource-owner release are thread-safe. Native
+        // immediate-context calls are serialized separately in RenderFrameNow.
         DrainDdaStream();
         double geometryElapsed = Stopwatch.GetElapsedTime(geometryStart, drainStart).TotalMilliseconds;
         double drainElapsed = Stopwatch.GetElapsedTime(drainStart).TotalMilliseconds;
@@ -1049,14 +1033,7 @@ internal sealed class GlassController : IDisposable
             return;
         }
         if (_ddaStallHeld) { _ddaStallHeld = false; _forceNextRender = true; Trace("DDA-STALL", "Worker returned; resuming presentation."); }
-        using var access = _gpuAccess.TryEnterUi();
-        if (!access.Acquired)
-        {
-            _gpuGateSkips++;
-            _renderDeferredCount++;
-            _forceNextRender = true;
-            return;
-        }
+        if (!geometryCurrent && !RefreshPhysicalGeometry()) return;
         if (_gpuRenderer.ResetPending)
         {
             _gpuRenderer.Reset();
@@ -1157,6 +1134,13 @@ internal sealed class GlassController : IDisposable
             bool gpuOk = false;
             try
             {
+                using var access = _gpuAccess.TryEnterUi();
+                if (!access.Acquired)
+                {
+                    _gpuGateSkips++; _renderDeferredCount++;
+                    _forceNextRender = true;
+                    return;
+                }
                 gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, sweepPos, _settings, force, gdiOnly: !_excludeFromCaptureOk, snapshot: snapshot, physicalMonitor: monitor,
                     asyncAllowed: _frameClock.Elapsed.TotalMilliseconds - _lastMotionMs >= 300, settingsRevision: _opticalSettingsRevision);
             }
@@ -1364,7 +1348,7 @@ internal sealed class GlassController : IDisposable
             _ddaCompact = compact;
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
-                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll);
+                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll, _settings.ExperimentalCompositionPacing);
             if (_backgroundCapture.UpdateDdaStream(request))
             {
                 _snapshotRefreshPending = false;

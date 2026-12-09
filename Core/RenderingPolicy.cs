@@ -288,6 +288,19 @@ internal static class RenderingPolicy
     internal static double NextCaptureDeadline(double previous, double now, double interval) =>
         previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
 
+    // Adjust the next absolute deadline toward the next presentation pulse,
+    // with a bounded correction. Never create a burst to catch up missed ticks.
+    internal static double AlignCaptureDeadline(double nominal, double now, double sincePulseMs, double interval, double leadMs)
+    {
+        if (!double.IsFinite(sincePulseMs) || sincePulseMs < 0 || sincePulseMs > 2*interval ||
+            !double.IsFinite(interval) || interval <= 0 || !double.IsFinite(leadMs)) return nominal;
+        double lead = Math.Clamp(leadMs, .5, Math.Min(4, interval*.4));
+        double phase = now - sincePulseMs - lead;
+        double target = phase + Math.Round((nominal-phase)/interval)*interval;
+        double adjustment = Math.Clamp(target-nominal, -1.5, 1.5);
+        return Math.Max(now, nominal + adjustment);
+    }
+
     internal static bool DeferWgc(bool nativeHidden, bool ddaEligible, double now, double deadline) =>
         nativeHidden || (ddaEligible && now < deadline);
 
