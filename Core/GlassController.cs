@@ -334,6 +334,11 @@ internal sealed class GlassController : IDisposable
                 _forceNextRender = true;
                 _openSweepClock.Restart();
                 HookRenderingLoop();
+                // Flow may announce visibility while the HWND is still
+                // cloaked and before the native SHOWWINDOW hook arrives.
+                if (!_excludeFromCaptureOk && Win32Interop.IsWindowCaptureHidden(_hwnd) &&
+                    RefreshPhysicalGeometry())
+                    CaptureHiddenSnapshot(_lastMonitor, "host opening / native cloaked");
                 RenderFrameNow();
 
                 if (_settings.SmoothOpenAnimation)
@@ -623,8 +628,11 @@ internal sealed class GlassController : IDisposable
             _snapshotRefreshDueMs, _settings.LiveWindowBackgroundRefresh && !SystemParameters.HighContrast,
             _settings.RefreshFps, _lastSnapshotAttemptMs, now, _consecutiveCaptureFailures);
 
-    private int PulseRate() => Math.Max(15,
-        RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance));
+    private int PulseRate()
+    {
+        int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
+        return fps == 0 ? 15 : fps;
+    }
 
     private void HookRenderingLoop()
     {
@@ -689,7 +697,9 @@ internal sealed class GlassController : IDisposable
         if (!CanCapture && !_snapshotActive && !requested)
         { _compositionIdle++; UpdateFpsSample(); return; }
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
-        if (!RenderingPolicy.ShouldRender(fps, requested && fps == 0, now - _lastRenderMs))
+        // The clock already enforces the rate. A second elapsed-time gate
+        // would lose whole refresh opportunities to dispatcher jitter.
+        if (fps == 0 && !requested)
         { _compositionPaced++; UpdateFpsSample(); return; }
         _compositionRendered++;
         long started = Stopwatch.GetTimestamp();
@@ -853,8 +863,8 @@ internal sealed class GlassController : IDisposable
         }
         _holdingTransition = false;
         if (!CanCapture && snapshot == null && !SystemParameters.HighContrast &&
-            RenderingPolicy.CanHoldTransition(_lastOpticalMonitor == monitor || (_ddaVerified && DdaCovers(windowRegion)), _gpuRenderer.HasPresentedSurface && _glassImage.Source != null,
-                _lastRenderMs - _lastOpticalMs))
+            RenderingPolicy.CanHoldMovingTransition(_lastOpticalMonitor == monitor || (_ddaVerified && DdaCovers(windowRegion)),
+                _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _lastOpticalMs))
         {
             // WPF keeps presenting the last completed surface while the next
             // composition warms up. No tint swap or GPU reset on a source change.
@@ -907,8 +917,11 @@ internal sealed class GlassController : IDisposable
                 ReassertTransparentSurface();
                 _glassImage.Opacity = 1;
                 SetBackend("Direct3D 11 Liquid Glass", _gpuRenderer.CaptureBackend);
-                _lastOpticalMonitor = monitor; _lastOpticalMs = _lastRenderMs;
-                if (_gpuRenderer.PresentedFrames == _lastPresentedFrames) _renderNoChange++;
+                if (_gpuRenderer.PresentedFrames != _lastPresentedFrames)
+                {
+                    _lastOpticalMonitor = monitor; _lastOpticalMs = _lastRenderMs;
+                }
+                else _renderNoChange++;
                 RecordGpuFrame();
                 if (_glassImage.Effect != null)
                     _glassImage.Effect = null;
@@ -983,7 +996,8 @@ internal sealed class GlassController : IDisposable
         if (monitor == IntPtr.Zero && Win32Interop.GetWindowRect(_hwnd, out var rect))
             monitor = Win32Interop.MonitorAt(rect.Left + (rect.Right - rect.Left) / 2, rect.Top + (rect.Bottom - rect.Top) / 2);
         // SHOWWINDOW and WINDOWPOSCHANGING can both describe the same opening.
-        if (_preShowCapture && _desktopSnapshot is { } recent && recent.AgeSeconds < 0.1 &&
+        if ((_preShowCapture || ReferenceEquals(_desktopSnapshot, _openingSnapshot)) &&
+            _desktopSnapshot is { IsLive: false } recent && recent.AgeSeconds < 0.2 &&
             Win32Interop.TryGetMonitorInfo(monitor, out var info) &&
             recent.Bounds == new PixelRegion(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right, info.Monitor.Bottom)) return;
         // Native pre-show hooks must capture before returning to Windows; all
@@ -1558,7 +1572,7 @@ internal sealed class GlassController : IDisposable
             $"Display modes: {_displayRates}",
             $"DWM timing: {_dwmRate}",
             $"DXGI native acquisitions: desktop={_backgroundCapture.DdaDesktopFrames}; accumulated={_backgroundCapture.DdaAccumulatedFrames}; timeouts={_backgroundCapture.DdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly}; relevant={_backgroundCapture.DdaRelevantFrames}",
-            $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
+            $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; surface allocations: {_gpuRenderer.SurfaceAllocations}; surface cache hits: {_gpuRenderer.SurfaceCacheHits}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
             $"GPU error: {(_gpuError.Length > 0 ? _gpuError : _gpuRenderer.LastFailure)}",
             $"WPF shader error: {_fallbackShaderError}",
             $"Native fallback: {_nativeFallback.Mode}; {_nativeFallback.Detail}",

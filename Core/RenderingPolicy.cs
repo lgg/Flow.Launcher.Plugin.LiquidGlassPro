@@ -249,6 +249,9 @@ internal static class RenderingPolicy
     internal static bool DeferWgc(bool nativeHidden, bool ddaEligible, double now, double deadline) =>
         nativeHidden || (ddaEligible && now < deadline);
 
+    internal static bool CanHoldMovingTransition(bool sameMonitor, bool hasImage, double ageMs) =>
+        hasImage && ageMs >= 0 && ageMs <= (sameMonitor ? TransitionHoldMs : 150);
+
     internal static bool CanHoldTransition(bool sameMonitor, bool hasImage, double ageMs) =>
         sameMonitor && hasImage && ageMs >= 0 && ageMs <= TransitionHoldMs;
 

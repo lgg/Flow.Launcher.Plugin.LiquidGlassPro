@@ -135,6 +135,30 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private ID3D11RenderTargetView? _outputRtv11;
     private ID3D11Texture2D? _opticalTex;
     private ID3D11RenderTargetView? _opticalRtv;
+    private sealed record CachedSurface(ID3D11Texture2D Shared, ID3D11RenderTargetView SharedView,
+        ID3D11Texture2D Optical, ID3D11RenderTargetView OpticalView, IDirect3DTexture9 Texture9, IDirect3DSurface9 Surface9) : IDisposable
+    {
+        public void Dispose()
+        {
+            Surface9.Dispose(); Texture9.Dispose(); OpticalView.Dispose(); Optical.Dispose();
+            SharedView.Dispose(); Shared.Dispose();
+        }
+    }
+
+    private readonly SizedResourceCache<CachedSurface> _surfaceCache = new(3, 3_000_000);
+    internal int SurfaceAllocations { get; private set; }
+    internal int SurfaceCacheHits { get; private set; }
+
+    private void CacheCurrentSurface()
+    {
+        if (_outputTex11 != null && _outputRtv11 != null && _opticalTex != null && _opticalRtv != null &&
+            _sharedTex9 != null && _sharedSurf9 != null && _usingDefaultAdapter)
+        {
+            _surfaceCache.Store(_outW, _outH, new(_outputTex11, _outputRtv11, _opticalTex, _opticalRtv, _sharedTex9, _sharedSurf9));
+            _outputTex11 = null; _outputRtv11 = null; _opticalTex = null; _opticalRtv = null;
+            _sharedTex9 = null; _sharedSurf9 = null;
+        }
+    }
     private ID3D11Texture2D? _stagingLumaTex;
     private IDirect3DTexture9? _sharedTex9;
     private IDirect3DSurface9? _sharedSurf9;
@@ -932,6 +956,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         // that same lease, never publish an intermediate empty back buffer.
         var d3dImg = _d3dImage ??= new D3DImage();
         d3dImg.SetBackBuffer(D3DResourceType.IDirect3DSurface9, IntPtr.Zero);
+        CacheCurrentSurface();
 
         _sharedSurf9?.Dispose(); _sharedSurf9 = null;
         _sharedTex9?.Dispose(); _sharedTex9 = null;
@@ -944,6 +969,16 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _outW = winW;
         _outH = winH;
         _outputValid = false;
+
+        if (_surfaceCache.Take(winW, winH) is { } cached)
+        {
+            _outputTex11 = cached.Shared; _outputRtv11 = cached.SharedView;
+            _opticalTex = cached.Optical; _opticalRtv = cached.OpticalView;
+            _sharedTex9 = cached.Texture9; _sharedSurf9 = cached.Surface9;
+            SurfaceCacheHits++;
+            _journal.Write("GPU", $"Reused shared surface {winW}x{winH}; cached={_surfaceCache.Count}");
+            return;
+        }
 
         _outputTex11 = _dev11!.CreateTexture2D(new Texture2DDescription
         {
@@ -974,6 +1009,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _sharedTex9 = _dev9!.CreateTexture((uint)winW, (uint)winH, 1, Vortice.Direct3D9.Usage.RenderTarget,
                 Vortice.Direct3D9.Format.A8R8G8B8, Pool.Default, ref sharedHandle);
             _sharedSurf9 = _sharedTex9.GetSurfaceLevel(0);
+            SurfaceAllocations++;
         }
         catch (Exception ex) when (!_usingDefaultAdapter)
         {
@@ -984,6 +1020,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _dxgiSupported = false;
             _duplication?.Dispose(); _duplication = null;
             _usingDefaultAdapter = true;
+            _surfaceCache.Dispose();
             _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false; _lumaDirty = true; _blurValid = false;
             _sharedSurf9?.Dispose(); _sharedSurf9 = null;
             _sharedTex9?.Dispose(); _sharedTex9 = null;
@@ -1067,6 +1104,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private void CleanupResources()
     {
         _presentedSurface = IntPtr.Zero;
+        _surfaceCache.Dispose();
         _windowCaptureProtection = false; RenderDeferred = false;
         ConsecutivePresentationDeferrals = 0;
         ReleaseGdiBuffers();

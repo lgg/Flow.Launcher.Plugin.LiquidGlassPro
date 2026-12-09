@@ -10,5 +10,6 @@
     <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
     <Compile Include="../../Core/CaptureWorker.cs" Link="CaptureWorker.cs" />
     <Compile Include="../../Core/LatestFrameMailbox.cs" Link="LatestFrameMailbox.cs" />
+    <Compile Include="../../Core/SizedResourceCache.cs" Link="SizedResourceCache.cs" />
   </ItemGroup>
 </Project>

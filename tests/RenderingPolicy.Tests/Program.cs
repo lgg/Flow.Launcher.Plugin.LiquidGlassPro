@@ -203,6 +203,23 @@ mailbox.Clear(released.Add);
 Check(mailbox.Take() == null && released.SequenceEqual(new[] { "frame-1", "frame-3" }), "Stop releases queued frame");
 pacer.Reset();
 Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60 - (i % 2 == 0 ? 0 : 1), 60, false)) == 60, "Small compositor timestamp jitter does not halve FPS");
+Check(RenderingPolicy.CanHoldMovingTransition(false, true, 100), "Brief cross-monitor transition can retain current opening's surface");
+Check(!RenderingPolicy.CanHoldMovingTransition(false, true, 151), "Cross-monitor hold is strictly bounded");
+Check(!RenderingPolicy.CanHoldMovingTransition(false, false, 100), "Opening without a valid image cannot retain old content");
+using (var surfaces = new SizedResourceCache<MemoryStream>(2, 400))
+{
+    var first = new MemoryStream();
+    surfaces.Store(10, 10, first);
+    Check(ReferenceEquals(surfaces.Take(10, 10), first) && surfaces.Count == 0, "Surface cache transfers exact-size ownership");
+    surfaces.Store(10, 10, first);
+    var second = new MemoryStream(); surfaces.Store(10, 10, second);
+    var third = new MemoryStream(); surfaces.Store(15, 15, third);
+    Check(!first.CanRead && surfaces.Count == 2, "Surface cache disposes oldest resource when full");
+    var oversized = new MemoryStream(); surfaces.Store(30, 30, oversized);
+    Check(!oversized.CanRead, "Oversized surfaces are not retained");
+    surfaces.Dispose();
+    Check(!second.CanRead && !third.CanRead && surfaces.Count == 0, "Device reset disposes all retained surfaces");
+}
 var journalRoot = Path.Combine(Path.GetTempPath(), "LiquidGlassPro-journal-test-" + Guid.NewGuid().ToString("N"));
 try
 {
