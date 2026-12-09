@@ -331,4 +331,35 @@ Check(!RenderingPolicy.CanRetainDdaAllocations(false, new IntPtr(1), new IntPtr(
     !RenderingPolicy.CanRetainDdaAllocations(true, IntPtr.Zero, IntPtr.Zero), "Invalidation and device change cannot retain allocations");
 Check(!RenderingPolicy.CanReusePrivateOptical(true, true, false, false, false, false, 0.1f, 0.1f) &&
     !RenderingPolicy.CanReusePrivateOptical(true, false, false, true, false, false, 0.1f, 0.1f), "Resize and settings invalidate deferred work");
+var compact = RenderingPolicy.CompactDdaRegion(new PixelRegion(100, 100, 800, 579), adjacentA, 24, trialScope, physicalScope);
+Check(compact == new PixelRegion(76, 76, 824, 603), "Settled capture includes only shader padding");
+Check(adjacentA.Contains(RenderingPolicy.CompactDdaRegion(edgeWindow, adjacentA, 24, trialScope, physicalScope)), "Settled single-display capture avoids adjacent output");
+Check(RenderingPolicy.CompactDdaRegion(firstCrossing, adjacentA, 24, trialScope, physicalScope).Contains(firstCrossing), "Compact cross-display crop retains coverage");
+Check(RenderingPolicy.PrimaryDdaOutput(firstCrossing, new[] { adjacentA, adjacentB }) == 1, "Wait on majority output only");
+Check(RenderingPolicy.DdaFrameWaitMs(true, 60, 100, false) == 6 && RenderingPolicy.DdaFrameWaitMs(true, 30, 100, false) == 0 &&
+    RenderingPolicy.DdaFrameWaitMs(true, 60, 0, false) == 0 && RenderingPolicy.DdaFrameWaitMs(true, 60, 100, true) == 0, "Bounded waits only during stable active capture");
+Check(Math.Abs(RenderingPolicy.NextFrameDrivenDeadline(100, 101, 60) - (100 + 1000.0 / 120)) < .001 &&
+    RenderingPolicy.NextFrameDrivenDeadline(100, 115, 60) == 115, "Frame-driven scheduler bounds attempt rate and skips missed deadlines");
+var uv = RenderingPolicy.CropUv(new PixelRegion(100, 100, 300, 200), new PixelRegion(0, 0, 400, 400));
+Check(uv == (.25f, .25f, .5f, .25f), "Direct shader crop maps to correct source coordinates");
+var intervals = new FrameIntervalStats();
+foreach (var ms in new[] { 10d, 16, 20, 40, 100 }) intervals.Add(ms);
+var sample = intervals.Take();
+Check(sample.Count == 5 && sample.P50 == 20 && sample.P95 == 100 && sample.P99 == 100 && sample.Over33 == 2 && sample.Over50 == 1, "Frame interval percentiles and missed frame budgets");
+Check(intervals.Take().Count == 0, "Timing window resets");
+Check(RenderingPolicy.NextDdaPublication(1000, 999, 60000, 60) == 2000 &&
+    RenderingPolicy.NextDdaPublication(1000, 3005, 60000, 60) == 4000, "Absolute publication phase tolerates jitter and skips missed slots");
+Check(RenderingPolicy.CompactDdaRegion(new PixelRegion(1200, 200, 1910, 680), adjacentA, 24, trialScope, physicalScope).Right > 1920, "Compact crop preserves optical padding across an eligible seam");
+Check(RenderingPolicy.ShouldHybridPresent(16, 60) && !RenderingPolicy.ShouldHybridPresent(5, 60), "Hybrid timer and compositor cannot both submit the same refresh interval");
+int leaseReleaseCount = 0;
+var retained = new RetainedResource<object>(new object(), _ => leaseReleaseCount++);
+var reader1 = retained.Acquire()!; var reader2 = retained.Acquire()!;
+retained.ReleaseOwner(); retained.ReleaseOwner();
+Check(leaseReleaseCount == 0 && retained.OwnerValue == null && retained.Acquire() == null, "Owner retirement prevents new readers without recycling active leases");
+reader1.Dispose(); reader1.Dispose(); Check(leaseReleaseCount == 0, "One remaining reader prevents recycling");
+reader2.Dispose(); Check(leaseReleaseCount == 1, "Last reader releases exactly once");
+var rolling = new FrameIntervalStats();
+for (int i = 0; i < 256; i++) rolling.Add(100);
+rolling.Add(10); var roll = rolling.Take();
+Check(roll.Count == 256 && roll.Over50 == 255, "Rolling latency sample counts only retained values");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

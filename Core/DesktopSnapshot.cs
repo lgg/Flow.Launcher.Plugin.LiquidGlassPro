@@ -12,19 +12,16 @@ internal sealed class DesktopSnapshot
 {
     internal PixelRegion Bounds { get; }
     internal byte[] Pixels { get; }
-    private ID3D11Texture2D? _gpuTexture;
-    private readonly Action<ID3D11Texture2D>? _recycle;
-    internal ID3D11Texture2D? GpuTexture => Volatile.Read(ref _gpuTexture);
+    private readonly RetainedResource<ID3D11Texture2D>? _gpu;
+    internal ID3D11Texture2D? GpuTexture => _gpu?.OwnerValue;
+    internal RetainedResource<ID3D11Texture2D>.Lease? AcquireGpuLease() => _gpu?.Acquire();
     internal IntPtr GpuDevice { get; }
     internal long GpuRevision { get; }
     internal bool IsGpu => GpuDevice != IntPtr.Zero;
-    internal void ReleaseGpu()
-    {
-        var texture = Interlocked.Exchange(ref _gpuTexture, null);
-        if (texture != null) { if (_recycle != null) _recycle(texture); else texture.Dispose(); }
-    }
+    internal void ReleaseGpu() => _gpu?.ReleaseOwner();
     internal int Stride => (Bounds.Right - Bounds.Left) * 4;
     internal long CapturedAt { get; } = Stopwatch.GetTimestamp();
+    internal long SourcePresentAt { get; }
     internal double AgeSeconds => Stopwatch.GetElapsedTime(CapturedAt).TotalSeconds;
     internal string Trigger { get; }
     internal IntPtr SourceWindow { get; }
@@ -35,11 +32,12 @@ internal sealed class DesktopSnapshot
     internal string Backend => IsDda ? "DXGI Desktop Duplication (experimental WCA; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
         $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false, long sourcePresentAt = 0)
     {
-        Bounds = bounds; Pixels = pixels; Trigger = trigger; SourceWindow = sourceWindow;
+        Bounds = bounds; Pixels = pixels; Trigger = trigger; SourcePresentAt = sourcePresentAt; SourceWindow = sourceWindow;
         IsDda = isDda; SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
-        _gpuTexture = gpuTexture; GpuDevice = gpuDevice; GpuRevision = gpuRevision; _recycle = recycle;
+        if (gpuTexture != null) _gpu = new(gpuTexture, recycle ?? (texture => texture.Dispose()));
+        GpuDevice = gpuDevice; GpuRevision = gpuRevision;
     }
 
     internal static DesktopSnapshot? TryCapture(IntPtr hwnd, IntPtr monitor, string trigger, out string detail, PixelRegion? requested = null)

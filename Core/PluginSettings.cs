@@ -54,6 +54,10 @@ public sealed class PluginSettings
     public bool LiveWindowBackgroundRefresh { get; set; } = true;
     public bool ExperimentalDdaExclusion { get; set; } = true;
     public bool DdaAdapterWideTrial { get; set; } = true;
+    public bool DdaLowLatency { get; set; } = true;
+    public bool ExperimentalAsyncOptical { get; set; } = false;
+    public bool ExperimentalCompositionPacing { get; set; } = false;
+    public bool TraceDispatcherOperations { get; set; } = false;
     public bool AutoSyncTheme { get; set; } = true;
 
     public string DarkTintHex { get; set; } = "#222226";

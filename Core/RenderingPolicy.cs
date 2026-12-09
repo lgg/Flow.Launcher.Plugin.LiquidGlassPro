@@ -324,6 +324,55 @@ internal static class RenderingPolicy
 
     // Shift padding into the available snapshot instead of changing texture
     // dimensions at every edge. The window itself must remain fully covered.
+    internal static PixelRegion CompactDdaRegion(PixelRegion required, PixelRegion display, int padding,
+        IReadOnlyList<PixelRegion> eligible, IReadOnlyList<PixelRegion> physical)
+    {
+        var envelope = eligible.Aggregate(required, Union);
+        var crop = FitSnapshotCrop(required, padding, envelope);
+        if (CoversDdaRegion(crop, eligible, physical, out _)) return crop;
+        if (display.Contains(required))
+        {
+            var local = FitSnapshotCrop(required, padding, display);
+            if (CoversDdaRegion(local, eligible, physical, out _)) return local;
+        }
+        return required;
+    }
+
+    internal static int PrimaryDdaOutput(PixelRegion required, IReadOnlyList<PixelRegion> selected)
+    {
+        int primary = -1; long largest = 0;
+        for (int i = 0; i < selected.Count; i++)
+        {
+            var part = Intersect(required, selected[i]);
+            long area = part.IsEmpty ? 0 : (long)(part.Right - part.Left) * (part.Bottom - part.Top);
+            if (area > largest) { primary = i; largest = area; }
+        }
+        return primary;
+    }
+
+    internal static int DdaFrameWaitMs(bool enabled, int fps, double stableMs, bool idle) =>
+        enabled && fps >= 55 && stableMs >= 100 && !idle ? 6 : 0;
+
+    internal static long NextDdaPublication(long previous, long now, long frequency, int fps)
+    {
+        long period = Math.Max(1, frequency / Math.Clamp(fps, 1, 60));
+        return previous <= 0 ? now + period : previous + period * Math.Max(1, (now - previous) / period + 1);
+    }
+
+    internal static bool ShouldHybridPresent(double elapsedMs, int fps) =>
+        elapsedMs >= 1000.0 / Math.Clamp(fps, 1, 60) * 0.9;
+
+    internal static double NextFrameDrivenDeadline(double started, double finished, int fps) =>
+        Math.Max(finished, started + 1000.0 / (2 * Math.Clamp(fps, 1, 60)));
+
+    internal static (float X, float Y, float W, float H) CropUv(PixelRegion crop, PixelRegion source)
+    {
+        if (!source.Contains(crop)) throw new ArgumentOutOfRangeException(nameof(crop));
+        float w = source.Right - source.Left, h = source.Bottom - source.Top;
+        return ((crop.Left - source.Left) / w, (crop.Top - source.Top) / h,
+            (crop.Right - crop.Left) / w, (crop.Bottom - crop.Top) / h);
+    }
+
     internal static PixelRegion FitSnapshotCrop(PixelRegion window, int padding, PixelRegion snapshot)
     {
         if (window.IsEmpty || !snapshot.Contains(window)) return default;

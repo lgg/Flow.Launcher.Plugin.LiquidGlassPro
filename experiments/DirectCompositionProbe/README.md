@@ -1,0 +1,22 @@
+# DirectComposition standalone prototype
+
+This is an isolated native Windows 10+ experiment, **not** a plugin backend.
+It creates its own ordinary test window only when explicitly launched, draws a
+720 px/s moving premultiplied-alpha pattern through a D3D11 two-buffer flip-sequential
+composition swap chain, and presents it through DirectComposition to DWM.
+The title reports successful Present calls per second, not physical scanout FPS.
+
+Build from a Visual Studio Developer Command Prompt at the repository root:
+
+```bat
+cl /nologo /EHsc /std:c++17 experiments\DirectCompositionProbe\main.cpp /Fe:DirectCompositionProbe.exe d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib
+DirectCompositionProbe.exe
+```
+
+The CI compiles this source but does not open a window. The executable is published as a separate optional release asset and is not included in the plugin ZIP. Run manually on the
+target adapter. Compare with the plugin's WPF presentation using ETW/GPUView.
+The prototype deliberately does not attach a DirectComposition visual to Flow
+Launcher, move or create a probe window inside the plugin, manipulate focus,
+or alter WCA exclusion. Integration into an existing layered WPF HWND remains
+a separate compatibility investigation. No production DirectComposition backend
+or performance claim is implied by a successful build.

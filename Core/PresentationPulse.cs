@@ -16,11 +16,12 @@ internal sealed class PresentationPulse : IDisposable
     private long _requests, _coalesced;
     private double _queueSum, _queueMax, _callbackSum, _callbackMax;
     private int _queueCount, _callbackCount;
+    private readonly FrameIntervalStats _queueLatency = new(), _callbackLatency = new();
 
     // Called on the dispatcher, just like the timing accumulators.
     internal string TakeTimingSample()
     {
-        string result = $"queue avg={(_queueCount == 0 ? 0 : _queueSum / _queueCount):F2}ms; queue max={_queueMax:F2}ms; full tick avg={(_callbackCount == 0 ? 0 : _callbackSum / _callbackCount):F2}ms; full tick max={_callbackMax:F2}ms";
+        string result = $"queue avg={(_queueCount == 0 ? 0 : _queueSum / _queueCount):F2}ms; queue max={_queueMax:F2}ms; full tick avg={(_callbackCount == 0 ? 0 : _callbackSum / _callbackCount):F2}ms; full tick max={_callbackMax:F2}ms; queue latency {_queueLatency.Describe()}; callback latency {_callbackLatency.Describe()}";
         _queueSum = _queueMax = _callbackSum = _callbackMax = 0;
         _queueCount = _callbackCount = 0;
         return result;
@@ -64,6 +65,7 @@ internal sealed class PresentationPulse : IDisposable
                     {
                         long started = Stopwatch.GetTimestamp();
                         double delay = Stopwatch.GetElapsedTime(queuedAt, started).TotalMilliseconds;
+                        _queueLatency.Add(delay);
                         _queueCount++; _queueSum += delay; _queueMax = Math.Max(_queueMax, delay);
                         try { if (Volatile.Read(ref _stopped) == 0) _tick(); }
                         catch (Exception ex)
@@ -78,6 +80,7 @@ internal sealed class PresentationPulse : IDisposable
                         finally
                         {
                             double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                            _callbackLatency.Add(elapsed);
                             _callbackCount++; _callbackSum += elapsed; _callbackMax = Math.Max(_callbackMax, elapsed);
                             long wall = Environment.TickCount64;
                             if ((delay >= 50 || elapsed >= 33) && (_lastSlowTick == long.MinValue || wall - _lastSlowTick >= 500))

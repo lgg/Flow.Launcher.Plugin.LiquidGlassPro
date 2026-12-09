@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = true);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -38,6 +38,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal double DdaCallAgeMs { get { long started = Interlocked.Read(ref _ddaCallStarted); return started == 0 ? 0 : Math.Max(0, Environment.TickCount64 - started); } }
     private void BeginDdaCall() => Interlocked.Exchange(ref _ddaCallStarted, Math.Max(1, Environment.TickCount64));
     private void EndDdaCall() => Interlocked.Exchange(ref _ddaCallStarted, 0);
+    internal string DdaInputSample => _dda.InputSample;
     internal long DdaDesktopFrames => _dda.DesktopFrames;
     internal long DdaAccumulatedFrames => _dda.AccumulatedFrames;
     internal long DdaTimeouts => _dda.Timeouts;
@@ -131,6 +132,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long lastRefreshRevision = request.RefreshRevision;
                 PixelRegion lastRequired = request.Required, lastRegion = request.Region;
                 double next = 0, retryAt = double.PositiveInfinity, lastProducedMs = double.NegativeInfinity;
+                long nextPublication = 0;
                 long lastRecompose = Interlocked.Read(ref _recomposeRevision);
                 long stableSince = Environment.TickCount64, lastWarmup = stableSince - 75;
                 bool idlePolling = false;
@@ -144,6 +146,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (current.Generation != generation)
                     {
                         generation = current.Generation;
+                        nextPublication = 0;
                         _dda.InvalidateComposition();
                         pendingSince = stableSince = Environment.TickCount64;
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
@@ -152,6 +155,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (current.RefreshRevision != lastRefreshRevision)
                     {
                         lastRefreshRevision = current.RefreshRevision;
+                        nextPublication = 0;
                         _dda.InvalidateComposition();
                         pendingSince = stableSince = Environment.TickCount64;
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
@@ -160,6 +164,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (current.Required != lastRequired || current.Region != lastRegion)
                     {
                         lastRequired = current.Required; lastRegion = current.Region;
+                        nextPublication = 0;
                         pendingSince = stableSince = Environment.TickCount64;
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
                         retryAt = double.PositiveInfinity;
@@ -176,6 +181,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     double interval = RenderingPolicy.AdaptiveDdaInterval(current.Fps, now - lastProducedMs,
                         Environment.TickCount64 - stableSince, !hadFrame || !_dda.LastCaptureUnchanged);
                     idlePolling = interval > RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0);
+                    int frameWait = RenderingPolicy.DdaFrameWaitMs(current.FrameWait, current.Fps, Environment.TickCount64 - stableSince, idlePolling);
                     bool regularPoll = now >= next;
                     if (regularPoll) next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
                     retryAt = double.PositiveInfinity;
@@ -183,9 +189,11 @@ internal sealed class BackgroundCaptureService : IDisposable
                     DesktopSnapshot? snapshot; string detail; bool failed;
                     BeginDdaCall();
                     try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
-                        current.Physical, null, out detail, out failed, skipUnchanged: true); }
+                        current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
+                        publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000); }
                     finally { EndDdaCall(); }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    if (frameWait > 0) next = RenderingPolicy.NextFrameDrivenDeadline(now, clock.Elapsed.TotalMilliseconds, current.Fps);
                     Interlocked.Increment(ref _streamSamples);
                     if (epoch != Volatile.Read(ref _epoch)) { snapshot?.ReleaseGpu(); break; }
                     bool timedOut = ! _dda.LastCaptureUnchanged && snapshot == null && Environment.TickCount64 - pendingSince >= 750;
@@ -198,7 +206,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         BeginDdaCall();
                         try { _dda.Close(preservePrepared: true); }
                         finally { EndDdaCall(); }
-                        pendingSince = Environment.TickCount64; next = clock.Elapsed.TotalMilliseconds; retryAt = double.PositiveInfinity;
+                        pendingSince = Environment.TickCount64; next = clock.Elapsed.TotalMilliseconds; retryAt = double.PositiveInfinity; nextPublication = 0;
                         continue;
                     }
                     if (elapsed >= RenderingPolicy.DdaRecoveryMs && recoveries > 0)
@@ -211,6 +219,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     {
                         pendingSince = Environment.TickCount64;
                         lastProducedMs = clock.Elapsed.TotalMilliseconds;
+                        nextPublication = RenderingPolicy.NextDdaPublication(nextPublication, Stopwatch.GetTimestamp(), Stopwatch.Frequency, current.Fps);
                         if (idlePolling) { next = Math.Min(next, lastProducedMs + RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0)); idlePolling = false; }
                         Interlocked.Increment(ref _streamProduced);
                         hadFrame = true;
@@ -222,7 +231,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         pendingSince = Environment.TickCount64;
                         double after = clock.Elapsed.TotalMilliseconds;
                         retryAt = RenderingPolicy.DdaRetryDeadline(next, after, interval, after - lastProducedMs,
-                            regularPoll && Environment.TickCount64 - stableSince >= 100);
+                            frameWait == 0 && regularPoll && Environment.TickCount64 - stableSince >= 100);
                     }
                     else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {

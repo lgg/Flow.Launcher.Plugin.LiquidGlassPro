@@ -24,6 +24,10 @@ internal sealed class DdaDesktopCapture
         internal ID3D11Texture2D? Texture;
         internal long Revision;
         internal long LastUsedMs;
+        internal long LastPresentQpc;
+        internal int SampleFrames, SampleTimeouts, SampleRelevant;
+        internal long SampleAccumulated, SampleCoalesced;
+        internal readonly FrameIntervalStats Intervals = new();
         internal RawRect[] Dirty = new RawRect[64];
         internal OutduplMoveRect[] Moves = new OutduplMoveRect[64];
         internal OutputState(PixelRegion bounds, IDXGIOutputDuplication duplication)
@@ -61,6 +65,23 @@ internal sealed class DdaDesktopCapture
     private ID3D11DeviceContext? _context;
     private long _revision, _outputRevision;
     private long _desktopFrames, _accumulatedFrames, _timeouts, _pointerOnly, _relevantFrames;
+    private long _inputSampleAt = Stopwatch.GetTimestamp();
+    private string _inputSample = "awaiting per-output sample";
+    internal string InputSample => Volatile.Read(ref _inputSample);
+    private readonly FrameIntervalStats _acquireTimes = new(), _copyTimes = new();
+    private void SampleInputs()
+    {
+        double seconds = Stopwatch.GetElapsedTime(_inputSampleAt).TotalSeconds;
+        if (seconds < 1) return;
+        _inputSampleAt = Stopwatch.GetTimestamp();
+        var rows = new List<string>(_outputs.Count);
+        foreach (var o in _outputs.Values)
+        {
+            rows.Add($"{o.Bounds.Left},{o.Bounds.Top}: desktop={o.SampleFrames / seconds:F1}/s; relevant={o.SampleRelevant / seconds:F1}/s; accumulated={o.SampleAccumulated}; coalesced={o.SampleCoalesced}; timeout={o.SampleTimeouts}; source intervals {o.Intervals.Describe()}");
+            o.SampleFrames = o.SampleTimeouts = o.SampleRelevant = 0; o.SampleAccumulated = o.SampleCoalesced = 0;
+        }
+        Volatile.Write(ref _inputSample, string.Join(" | ", rows) + $" | acquire CPU {_acquireTimes.Describe()}; copy submit CPU {_copyTimes.Describe()}");
+    }
     internal long DesktopFrames => Interlocked.Read(ref _desktopFrames);
     internal long AccumulatedFrames => Interlocked.Read(ref _accumulatedFrames);
     internal long Timeouts => Interlocked.Read(ref _timeouts);
@@ -223,13 +244,15 @@ internal sealed class DdaDesktopCapture
         return true;
     }
 
-    private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated)
+    private bool UpdateOutput(OutputState output, PixelRegion interest, out uint accumulated, int waitMs = 0)
     {
         accumulated = 0;
         StageIs("AcquireNextFrame");
-        var res = output.Duplication.AcquireNextFrame(0, out var info, out var resource);
+        long acquiredAt = Stopwatch.GetTimestamp();
+        var res = output.Duplication.AcquireNextFrame((uint)waitMs, out var info, out var resource);
+        _acquireTimes.Add(Stopwatch.GetElapsedTime(acquiredAt).TotalMilliseconds);
         if (res == Vortice.DXGI.ResultCode.WaitTimeout)
-        { Interlocked.Increment(ref _timeouts); resource?.Dispose(); return output.Texture != null; }
+        { Interlocked.Increment(ref _timeouts); output.SampleTimeouts++; resource?.Dispose(); return output.Texture != null; }
         if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
         try
         {
@@ -243,8 +266,15 @@ internal sealed class DdaDesktopCapture
             {
                 Interlocked.Increment(ref _desktopFrames);
                 Interlocked.Add(ref _accumulatedFrames, info.AccumulatedFrames);
+                output.SampleFrames++; output.SampleAccumulated += info.AccumulatedFrames;
+                output.SampleCoalesced += Math.Max(0L, (long)info.AccumulatedFrames - 1);
+                long present = (long)info.LastPresentTime;
+                if (output.LastPresentQpc > 0 && present > output.LastPresentQpc)
+                    output.Intervals.Add(Stopwatch.GetElapsedTime(output.LastPresentQpc, present).TotalMilliseconds);
+                if (present > 0) output.LastPresentQpc = present;
             }
             StageIs("frame metadata and texture copy");
+            long copyStarted = Stopwatch.GetTimestamp();
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
             int width = output.Bounds.Right - output.Bounds.Left, height = output.Bounds.Bottom - output.Bounds.Top;
             if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
@@ -261,8 +291,9 @@ internal sealed class DdaDesktopCapture
             if (relevant)
             {
                 output.Revision = ++_outputRevision;
-                Interlocked.Increment(ref _relevantFrames);
+                Interlocked.Increment(ref _relevantFrames); output.SampleRelevant++;
             }
+            _copyTimes.Add(Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
             accumulated = info.AccumulatedFrames;
             return true;
         }
@@ -271,7 +302,7 @@ internal sealed class DdaDesktopCapture
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
         PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
-        bool skipUnchanged = false)
+        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0)
     {
         failed = false;
         LastCaptureUnchanged = false;
@@ -312,8 +343,13 @@ internal sealed class DdaDesktopCapture
             }
             bool ready = true;
             uint accumulated = 0;
-            foreach (var region in selected)
+            int primaryIndex = RenderingPolicy.PrimaryDdaOutput(required, selected);
+            // Wait only on the output covering most of the window. Neighbours are
+            // polled without waiting, so several timeouts never accumulate.
+            for (int step = 0; step < selected.Length; step++)
             {
+                int index = primaryIndex < 0 ? step : step == 0 ? primaryIndex : step <= primaryIndex ? step - 1 : step;
+                var region = selected[index];
                 if (!_outputs.TryGetValue(region, out var output))
                 {
                     StageIs("DuplicateOutput");
@@ -323,7 +359,8 @@ internal sealed class DdaDesktopCapture
                     _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
                 }
                 output.LastUsedMs = now;
-                ready &= UpdateOutput(output, bounds, out uint frames);
+                ready &= UpdateOutput(output, bounds, out uint frames,
+                    primaryIndex >= 0 && region == selected[primaryIndex] ? primaryWaitMs : 0);
                 accumulated += frames;
             }
             if (!ready) return null;
@@ -335,6 +372,14 @@ internal sealed class DdaDesktopCapture
                 detail = $"DXGI experimental GPU-direct unchanged; {selected.Length} output(s).";
                 LastCaptureUnchanged = true;
                 return skipUnchanged ? null : previous;
+            }
+            if (publishNotBefore > Stopwatch.GetTimestamp() && _lastBounds == bounds && _lastComposedOutputRevision >= 0)
+            {
+                // Keep the new output revision pending; the next allowed poll can
+                // compose it even if no additional desktop update arrives.
+                LastCaptureUnchanged = true;
+                detail = "DXGI publication paced; newest desktop revision retained.";
+                return null;
             }
             StageIs("compose snapshot texture");
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
@@ -358,7 +403,8 @@ internal sealed class DdaDesktopCapture
                 _revision++; _lastBounds = bounds; _lastComposedOutputRevision = selectedRevision;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
-                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true);
+                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true,
+                    sourcePresentAt: primaryIndex >= 0 ? _outputs[selected[primaryIndex]].LastPresentQpc : 0);
                 published = true;
                 return snapshot;
             }
@@ -372,7 +418,7 @@ internal sealed class DdaDesktopCapture
             Close();
             return null;
         }
-        finally { StageIs("idle"); }
+        finally { StageIs("idle"); SampleInputs(); }
     }
 
     internal void InvalidateComposition() => _lastComposedOutputRevision = -1;
@@ -410,6 +456,9 @@ internal sealed class DdaDesktopCapture
     internal void Close(bool preservePrepared = false)
     {
         StageIs("close duplication");
+        _inputSampleAt = Stopwatch.GetTimestamp();
+        _acquireTimes.Take(); _copyTimes.Take();
+        Volatile.Write(ref _inputSample, "awaiting per-output sample");
         // Preserve allocations, not captured-frame validity. The next session
         // has no OutputState.Texture until a fresh frame has been copied.
         if (RenderingPolicy.CanRetainDdaAllocations(preservePrepared, _device?.NativePointer ?? IntPtr.Zero, _preparedDevice))
