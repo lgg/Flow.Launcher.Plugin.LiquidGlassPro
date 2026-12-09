@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
             optimized?"optimized":"original",copy?"private target + copy":"direct back buffer",latency?"waitable":"regular");
         ShowWindow(hwnd,SW_SHOW);
         using clock=std::chrono::steady_clock; auto start=clock::now(), sample=start; unsigned frames=0;
-        MSG msg{}; bool running=true; std::vector<double> intervals; intervals.reserve(256); auto lastPresent=clock::time_point{}; std::vector<double> measured; measured.reserve(1400); unsigned measuredFrames=0; auto measuredAt=clock::time_point{};
+        MSG msg{}; bool running=true; std::vector<double> intervals; intervals.reserve(256); auto lastPresent=clock::time_point{}; std::vector<double> measured; measured.reserve(1400); unsigned measuredFrames=0; bool completed=false; auto measuredAt=clock::time_point{};
         while(running) {
             while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) { if(msg.message==WM_QUIT){running=false;break;} TranslateMessage(&msg);DispatchMessageW(&msg); }
             if(!running)break;
@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
                         auto percentile=[&](size_t p){return measured.empty()?0.0:measured[(measured.size()*p+99)/100-1];};
                         auto longCount=std::count_if(measured.begin(),measured.end(),[](double x){return x>1000.0/30;});
                         printf("BENCHMARK %ux%u %s: %.1f Present/s; p95 %.2fms; p99 %.2fms; >33ms %lld/%zu\n",width,height,latency?"waitable":"regular",measuredFrames/duration,percentile(95),percentile(99),static_cast<long long>(longCount),measured.size());
-                        break;
+                        completed=true;break;
                     }
                 }
             }
@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
             if(seconds>=1){std::sort(intervals.begin(),intervals.end());double p95=intervals.empty()?0:intervals[(intervals.size()*95+99)/100-1];wchar_t title[160];swprintf_s(title,L"DComp | %.1f Present/s | p95 %.1f ms | %ls | 720 px/s",frames/seconds,p95,latency?L"waitable":L"regular");SetWindowTextW(hwnd,title);printf("Present/s %.1f, p95 %.2f ms\n",frames/seconds,p95);frames=0;sample=now;intervals.clear();}
         }
         // All rendering stops before releasing the composition target.
-        if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return timed&&measuredFrames==0?1:0;
+        if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return timed&&!completed?1:0;
     } catch(const std::exception& e){fprintf(stderr,"Probe failed: %s\n",e.what());if(hwnd&&IsWindow(hwnd))DestroyWindow(hwnd);return 1;}
 }
 

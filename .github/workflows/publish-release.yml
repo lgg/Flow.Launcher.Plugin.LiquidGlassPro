@@ -98,6 +98,7 @@ jobs:
             Flow.Launcher.Plugin.LiquidGlassPro.zip
             ${{ runner.temp }}/liquidglass-native/DirectCompositionProbe.exe
             ${{ runner.temp }}/liquidglass-native/DirectCompositionWpfHost.zip
+          body_path: docs/release-v2.1.33.md
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
