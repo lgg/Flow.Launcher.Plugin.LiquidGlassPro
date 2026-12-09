@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class Program
 {
@@ -33,7 +34,7 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
     protected override HandleRef BuildWindowCore(HandleRef parent)
     {
         // No HWND is injected into Flow; this child occupies an isolated layout region.
-        _hwnd = CreateWindowExW(0x00200000, "static", "", 0x56000000, 0, 0, 1, 1, parent.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        _hwnd = CreateWindowExW(0x00200000, "static", "", 0x5E000000, 0, 0, 1, 1, parent.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (_hwnd == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
         _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(16) };
         _timer.Tick += Tick; _timer.Start();
@@ -44,6 +45,9 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
         if (!IsVisible || !IsWindowVisible(_hwnd) || !GetClientRect(_hwnd, out var rect) || rect.Right < 16 || rect.Bottom < 16) return;
         try
         {
+            var reason = DirectCompositionHostPolicy.UnsupportedReason(Window.GetWindow(this)?.AllowsTransparency != false,
+                isolated: true, overlapping: false, axisAligned: true, width: rect.Right, height: rect.Bottom);
+            if (reason != null) { Fail(reason); return; }
             if (_probe == IntPtr.Zero || _width != rect.Right || _height != rect.Bottom)
             {
                 ReleaseProbe(); _width = rect.Right; _height = rect.Bottom;
@@ -70,7 +74,7 @@ internal sealed class ProbeHost(Action<string> report) : HwndHost
         ReleaseProbe(); DestroyWindow(hwnd.Handle); _hwnd = IntPtr.Zero;
     }
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateWindowExW(int ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr module, IntPtr param);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] private static extern IntPtr CreateWindowExW(int ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr module, IntPtr param);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);

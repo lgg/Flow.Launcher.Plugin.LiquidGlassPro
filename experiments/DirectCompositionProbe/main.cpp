@@ -153,7 +153,8 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
 extern "C" __declspec(dllexport) void* __cdecl LGProbeCreate(HWND hwnd, int width,int height,int optimized){
     DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);
     if(!IsWindow(hwnd)||pid!=GetCurrentProcessId()||!(GetWindowLongPtrW(hwnd,GWL_STYLE)&WS_CHILD)||
-        (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED)||width<16||height<16||width>4096||height>4096)return nullptr;
+        (GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED)||
+        (GetWindowLongPtrW(GetAncestor(hwnd,GA_ROOT),GWL_EXSTYLE)&WS_EX_LAYERED)||width<16||height<16||width>4096||height>4096)return nullptr;
     try{return new OpticalPresenter(hwnd,static_cast<UINT>(width),static_cast<UINT>(height),false,false,optimized!=0);}
     catch(...){return nullptr;}
 }
