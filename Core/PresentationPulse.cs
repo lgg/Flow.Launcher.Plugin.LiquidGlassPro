@@ -1,0 +1,75 @@
+using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Windows.Threading;
+
+namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
+
+// A high-resolution clock posts at most one outstanding dispatcher request.
+// Rendering and all D3DImage operations remain on the owning WPF thread.
+internal sealed class PresentationPulse : IDisposable
+{
+    private readonly Dispatcher _dispatcher;
+    private readonly Action _tick;
+    private readonly DiagnosticJournal _journal;
+    private int _rate, _stopped, _queued;
+    private long _requests, _coalesced;
+    private long _lastTickError = long.MinValue;
+    internal long Requests => Interlocked.Read(ref _requests);
+    internal long Coalesced => Interlocked.Read(ref _coalesced);
+
+    internal PresentationPulse(Dispatcher dispatcher, Action tick, int rate, DiagnosticJournal journal)
+    {
+        _dispatcher = dispatcher; _tick = tick; _journal = journal;
+        SetRate(rate);
+        new Thread(Run) { IsBackground = true, Name = "LiquidGlassPro presentation clock" }.Start();
+    }
+
+    internal void SetRate(int rate) => Volatile.Write(ref _rate, Math.Clamp(rate, 1, 120));
+
+    private void Run()
+    {
+        try
+        {
+            using var waiter = new CaptureDeadlineWaiter();
+            _journal.Write("PULSE", $"Started; high-resolution timer={waiter.HighResolution}");
+            var clock = Stopwatch.StartNew();
+            double next = 0;
+            int lastRate = 0;
+            while (Volatile.Read(ref _stopped) == 0 && !_dispatcher.HasShutdownStarted)
+            {
+                double now = clock.Elapsed.TotalMilliseconds;
+                int rate = Volatile.Read(ref _rate);
+                if (rate != lastRate) { next = now; lastRate = rate; }
+                if (now < next) { waiter.Wait(next - now); continue; }
+                next = RenderingPolicy.NextCaptureDeadline(next, now, 1000.0 / rate);
+                Interlocked.Increment(ref _requests);
+                if (Interlocked.CompareExchange(ref _queued, 1, 0) != 0)
+                { Interlocked.Increment(ref _coalesced); continue; }
+                try
+                {
+                    _dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+                    {
+                        try { if (Volatile.Read(ref _stopped) == 0) _tick(); }
+                        catch (Exception ex)
+                        {
+                            long now = Environment.TickCount64;
+                            if (_lastTickError == long.MinValue || now - _lastTickError >= 1000)
+                            {
+                                _lastTickError = now;
+                                _journal.Write("PULSE", $"UI update failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+                            }
+                        }
+                        finally { Volatile.Write(ref _queued, 0); }
+                    }));
+                }
+                catch (InvalidOperationException) { Volatile.Write(ref _queued, 0); break; }
+            }
+        }
+        catch (Exception ex) { _journal.Write("PULSE", $"Clock failed: {ex.GetType().Name} 0x{ex.HResult:X8}"); }
+        finally { Volatile.Write(ref _stopped, 1); _journal.Write("PULSE", "Stopped."); }
+    }
+
+    internal bool IsStopped => Volatile.Read(ref _stopped) != 0;
+    public void Dispose() => Volatile.Write(ref _stopped, 1);
+}

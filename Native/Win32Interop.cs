@@ -154,6 +154,62 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
 
+    // DEVMODEW is a fixed-size 220-byte Windows SDK structure; only the
+    // display fields needed for reporting are exposed here.
+    [StructLayout(LayoutKind.Explicit, Size = 220)]
+    private struct DisplayMode
+    {
+        [FieldOffset(68)] public ushort Size;
+        [FieldOffset(172)] public uint Width;
+        [FieldOffset(176)] public uint Height;
+        [FieldOffset(184)] public uint Frequency;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplaySettings(string device, int mode, ref DisplayMode data);
+
+    // DWM_TIMING_INFO is packed to one byte (292 bytes in the Windows SDK).
+    // Only the documented rate and cumulative counters are read.
+    [StructLayout(LayoutKind.Explicit, Size = 292)]
+    internal struct DwmTimingSample
+    {
+        [FieldOffset(0)] public uint Size;
+        [FieldOffset(4)] public uint RefreshNumerator;
+        [FieldOffset(8)] public uint RefreshDenominator;
+        [FieldOffset(20)] public uint ComposeNumerator;
+        [FieldOffset(24)] public uint ComposeDenominator;
+        [FieldOffset(36)] public ulong Refresh;
+        [FieldOffset(56)] public ulong Frame;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetCompositionTimingInfo(IntPtr hwnd, ref DwmTimingSample timing);
+
+    internal static bool TryGetDwmTiming(out DwmTimingSample timing)
+    {
+        timing = new DwmTimingSample { Size = (uint)Marshal.SizeOf<DwmTimingSample>() };
+        return DwmGetCompositionTimingInfo(IntPtr.Zero, ref timing) >= 0;
+    }
+
+    internal static string DescribeDisplayModes()
+    {
+        var modes = new List<string>();
+        bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero,
+            (IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data) =>
+            {
+                if (TryGetMonitorInfo(monitor, out var info))
+                {
+                    var mode = new DisplayMode { Size = (ushort)Marshal.SizeOf<DisplayMode>() };
+                    bool read = EnumDisplaySettings(info.Device, -1, ref mode);
+                    var rate = read && mode.Frequency > 1 ? $"{mode.Frequency}Hz" : "unknown/default Hz";
+                    modes.Add($"{info.Device}: {info.Monitor.Right - info.Monitor.Left}x{info.Monitor.Bottom - info.Monitor.Top} @ {rate}");
+                }
+                return true;
+            }, IntPtr.Zero);
+        return ok && modes.Count > 0 ? string.Join("; ", modes) : "Display modes unavailable";
+    }
+
     private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, ref RECT rect, IntPtr data);
 
     [DllImport("user32.dll")]
