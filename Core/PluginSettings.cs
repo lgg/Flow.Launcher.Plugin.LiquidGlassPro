@@ -25,6 +25,13 @@ public enum MirrorSweepMode
     Continuous = 2
 }
 
+public enum BackgroundSourceMode
+{
+    Auto = 0,
+    WindowGraphicsCapture = 1,
+    MonitorGraphicsCapture = 2
+}
+
 public sealed class PluginSettings
 {
     public bool Enabled { get; set; } = true;
@@ -52,6 +59,7 @@ public sealed class PluginSettings
     public bool SmoothOpenAnimation { get; set; } = true;
     public int RefreshFps { get; set; } = 60;
     public bool LiveWindowBackgroundRefresh { get; set; } = true;
+    public BackgroundSourceMode BackgroundSource { get; set; } = BackgroundSourceMode.Auto;
     public bool ExperimentalDdaExclusion { get; set; } = true;
     public bool DdaAdapterWideTrial { get; set; } = true;
     public bool DdaLowLatency { get; set; } = true;

@@ -336,7 +336,7 @@ Check(compact == new PixelRegion(76, 76, 824, 603), "Settled capture includes on
 Check(adjacentA.Contains(RenderingPolicy.CompactDdaRegion(edgeWindow, adjacentA, 24, trialScope, physicalScope)), "Settled single-display capture avoids adjacent output");
 Check(RenderingPolicy.CompactDdaRegion(firstCrossing, adjacentA, 24, trialScope, physicalScope).Contains(firstCrossing), "Compact cross-display crop retains coverage");
 Check(RenderingPolicy.PrimaryDdaOutput(firstCrossing, new[] { adjacentA, adjacentB }) == 1, "Wait on majority output only");
-Check(RenderingPolicy.DdaFrameWaitMs(true, 60, 100, false) == 6 && RenderingPolicy.DdaFrameWaitMs(true, 30, 100, false) == 0 &&
+Check(RenderingPolicy.DdaFrameWaitMs(true, 60, 100, false) == 12 && RenderingPolicy.DdaFrameWaitMs(true, 30, 100, false) == 0 &&
     RenderingPolicy.DdaFrameWaitMs(true, 60, 0, false) == 0 && RenderingPolicy.DdaFrameWaitMs(true, 60, 100, true) == 0, "Bounded waits only during stable active capture");
 Check(Math.Abs(RenderingPolicy.NextFrameDrivenDeadline(100, 101, 60) - (100 + 1000.0 / 120)) < .001 &&
     RenderingPolicy.NextFrameDrivenDeadline(100, 115, 60) == 115, "Frame-driven scheduler bounds attempt rate and skips missed deadlines");
@@ -362,4 +362,34 @@ var rolling = new FrameIntervalStats();
 for (int i = 0; i < 256; i++) rolling.Add(100);
 rolling.Add(10); var roll = rolling.Take();
 Check(roll.Count == 256 && roll.Over50 == 255, "Rolling latency sample counts only retained values");
+Check(ToggleCommand.TryParse("asyncgpu", "asyncgpu", out var toggleTarget) && toggleTarget == null &&
+    ToggleCommand.Resolve(false, toggleTarget), "Bare command toggles current value");
+Check(ToggleCommand.TryParse("asyncgpu on", "asyncgpu", out var onTarget) && onTarget == true &&
+    ToggleCommand.Resolve(true, onTarget), "Explicit ON is idempotent");
+Check(ToggleCommand.TryParse("uiprof off", "uiprof", out var offTarget) && offTarget == false &&
+    !ToggleCommand.Resolve(true, offTarget), "Explicit OFF is idempotent");
+Check(!ToggleCommand.TryParse("asyncgpu maybe", "asyncgpu", out _) &&
+    !ToggleCommand.TryParse("ddafast", "dda", out _), "Invalid and prefix commands never mutate a different setting");
+Check(RenderingPolicy.AdaptivePrimaryWait(12, 12, 16.7, false) == 6 &&
+    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, false) == 12 &&
+    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, true) == 3 &&
+    RenderingPolicy.AdaptivePrimaryWait(0, 3, 33, false) == 0, "Primary wait follows measured cadence and caps seam waits");
+Check(!RenderingPolicy.SecondaryPollDue(adjacentB, edgeWindow, edgeWindow, edgeWindow, edgeWindow, true, 10, 60) &&
+    RenderingPolicy.SecondaryPollDue(adjacentB, edgeWindow, edgeWindow, edgeWindow, edgeWindow, true, 34, 60), "Padding-only neighbor uses bounded reduced cadence");
+Check(RenderingPolicy.SecondaryPollDue(adjacentB, firstCrossing, edgeWindow, firstCrossing, edgeWindow, true, 1, 60) &&
+    RenderingPolicy.SecondaryPollDue(adjacentB, edgeWindow, edgeWindow, edgeWindow, edgeWindow, false, 1, 60), "Crossing, geometry change and missing first frame bypass reduced cadence");
+Check(RenderingPolicy.PreferMergedCopy(100, 120, 2) && !RenderingPolicy.PreferMergedCopy(100, 300, 2), "Coalesce nearby GPU copies only");
+Check(RenderingPolicy.CanUseMonitorWgc(true, true, true, true) && !RenderingPolicy.CanUseMonitorWgc(true, false, true, true) &&
+    !RenderingPolicy.CanUseMonitorWgc(true, true, false, true), "Monitor WGC requires confirmed affinity and one display");
+using (var views = new ResourceViewCache<ViewCacheTestProbe>(2, 100))
+{
+    var firstView = views.Get(new IntPtr(1), 40, () => new ViewCacheTestProbe());
+    var reusedView = views.Get(new IntPtr(1), 40, () => throw new Exception("SRV recreated"));
+    Check(ReferenceEquals(firstView, reusedView) && views.Hits == 1, "Native identity reuses view");
+    var secondView = views.Get(new IntPtr(2), 40, () => new ViewCacheTestProbe());
+    views.Get(new IntPtr(3), 40, () => new ViewCacheTestProbe());
+    Check(firstView.Disposed && !secondView.Disposed, "Bounded view cache evicts least recent resource");
+}
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
+
+sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

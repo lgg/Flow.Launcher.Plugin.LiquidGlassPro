@@ -100,6 +100,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly CaptureWorker _worker;
         private readonly object _gate = new();
         private readonly List<Slot> _free = new(3);
+        private readonly ResourceViewCache<ID3D11ShaderResourceView> _inputViews = new(4, 4_000_000);
         private readonly LatestFrameMailbox<Completed> _ready = new();
         private int _slots, _busy, _closed, _cleanupComplete;
         private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks;
@@ -242,7 +243,9 @@ internal sealed partial class GpuLiquidGlassRenderer
                         int w = key.Window.Right - key.Window.Left, h = key.Window.Bottom - key.Window.Top;
                         slot = RentSlot(w, h);
                         if (slot == null) { Volatile.Write(ref _failure, "Private slot budget exhausted."); return false; }
-                        using var srv = _device.CreateShaderResourceView(source.Value);
+                        var texture = source.Value;
+                        var srv = _inputViews.Get(texture.NativePointer, (long)texture.Description.Width * texture.Description.Height,
+                            () => _device.CreateShaderResourceView(texture));
                         long start = Stopwatch.GetTimestamp();
                         Draw(snapshot, crop, blurPx, inputUv, glass, srv, slot);
                         using var commands = _record!.FinishCommandList(false);
@@ -367,7 +370,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                     Slot[] free;
                     lock (_gate) { free = _free.ToArray(); _free.Clear(); _slots = 0; }
                     foreach (var slot in free) slot.Dispose();
-                    ReleaseBlur(); _glassConstants?.Dispose(); _blurConstants?.Dispose(); _sampler?.Dispose();
+                    _inputViews.Dispose(); ReleaseBlur(); _glassConstants?.Dispose(); _blurConstants?.Dispose(); _sampler?.Dispose();
                     _glass?.Dispose(); _blur?.Dispose(); _vs?.Dispose(); _record?.Dispose(); _immediate?.Dispose(); _device.Dispose();
                     return true;
                 }

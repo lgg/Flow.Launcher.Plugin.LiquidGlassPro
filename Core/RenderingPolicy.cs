@@ -351,7 +351,29 @@ internal static class RenderingPolicy
     }
 
     internal static int DdaFrameWaitMs(bool enabled, int fps, double stableMs, bool idle) =>
-        enabled && fps >= 55 && stableMs >= 100 && !idle ? 6 : 0;
+        enabled && fps >= 55 && stableMs >= 100 && !idle ? 12 : 0;
+
+    internal static int AdaptivePrimaryWait(int limitMs, double lastFrameAgeMs, double sourceIntervalMs, bool sharedWindow)
+    {
+        if (limitMs <= 0) return 0;
+        int cap = sharedWindow ? Math.Min(3, limitMs) : Math.Min(12, limitMs);
+        if (!double.IsFinite(lastFrameAgeMs) || sourceIntervalMs <= 0 || lastFrameAgeMs < 0) return Math.Min(6, cap);
+        double remaining = sourceIntervalMs - lastFrameAgeMs;
+        return Math.Clamp((int)Math.Ceiling(remaining > 0 ? remaining + 1 : cap), 1, cap);
+    }
+
+    internal static bool SecondaryPollDue(PixelRegion output, PixelRegion required, PixelRegion previousRequired,
+        PixelRegion bounds, PixelRegion previousBounds, bool hasFrame, long sincePollMs, int fps)
+    {
+        if (!hasFrame || required != previousRequired || bounds != previousBounds || output.Intersects(required)) return true;
+        return sincePollMs >= 1000.0 / Math.Clamp(fps, 1, 30) - 1;
+    }
+
+    internal static bool PreferMergedCopy(long coveredPixels, long boundingPixels, int count) =>
+        count > 1 && coveredPixels > 0 && boundingPixels > 0 && boundingPixels <= coveredPixels * 1.25;
+
+    internal static bool CanUseMonitorWgc(bool supported, bool affinityConfirmed, bool sameDisplay, bool gpuAvailable) =>
+        supported && affinityConfirmed && sameDisplay && gpuAvailable;
 
     internal static long NextDdaPublication(long previous, long now, long frequency, int fps)
     {

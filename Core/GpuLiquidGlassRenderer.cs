@@ -90,22 +90,23 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     internal int DeviceInitializations { get; private set; }
     internal int DeviceReuses { get; private set; }
     private bool _gdiOnly;
-    private DesktopSnapshot? _uploadedSnapshot, _directSnapshot;
-    private ID3D11ShaderResourceView? _directSrv;
+    private DesktopSnapshot? _uploadedSnapshot;
+    private readonly ResourceViewCache<ID3D11ShaderResourceView> _directViews = new(6, 8_000_000);
+    internal string DirectViewDiagnostics => $"SRV cache hits={_directViews.Hits}; misses={_directViews.Misses}";
     private bool _lastDirectSampling, _directSamplingFailed;
     internal long DirectSamples { get; private set; }
     private static readonly Vector4 IdentityUv = new(0, 0, 1, 1);
     private void ClearDirectView()
     {
-        _directSrv?.Dispose(); _directSrv = null; _directSnapshot = null;
+        _directViews.Dispose();
     }
     private ID3D11ShaderResourceView? DirectView(DesktopSnapshot? snapshot, bool enabled)
     {
-        if (!enabled || _directSamplingFailed || snapshot is not { IsDda: true, GpuTexture: not null } || snapshot.GpuDevice != _dev11!.NativePointer)
+        var texture = snapshot?.GpuTexture;
+        if (!enabled || _directSamplingFailed || snapshot?.IsLive != true || texture == null || snapshot.GpuDevice != _dev11!.NativePointer)
         { ClearDirectView(); return null; }
-        if (ReferenceEquals(_directSnapshot, snapshot) && _directSrv != null) return _directSrv;
-        ClearDirectView();
-        try { _directSrv = _dev11.CreateShaderResourceView(snapshot.GpuTexture); _directSnapshot = snapshot; return _directSrv; }
+        try { return _directViews.Get(texture.NativePointer, (long)texture.Description.Width * texture.Description.Height,
+            () => _dev11.CreateShaderResourceView(texture)); }
         catch (Exception ex) { _directSamplingFailed = true; _journal.Write("GPU-WARN", $"Direct snapshot SRV unavailable; using copied crop: {ex.Message}"); return null; }
     }
     private long _presentedFrames;
@@ -639,7 +640,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
         else _lumaDirty = false;
 
-        if (settings.ExperimentalAsyncOptical && asyncAllowed && direct && _windowCaptureProtection && !resizeOutput &&
+        if (settings.ExperimentalAsyncOptical && asyncAllowed && direct && snapshot?.IsDda == true && _windowCaptureProtection && !resizeOutput &&
             _presentedSurface != IntPtr.Zero && _d3dImage?.IsFrontBufferAvailable == true && settings.RefreshFps > 0)
         {
             var key = new AsyncFrameKey(new PixelRegion(winScreenX, winScreenY, winScreenX + winPxW, winScreenY + winPxH), settingsRevision);

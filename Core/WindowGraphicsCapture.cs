@@ -44,9 +44,9 @@ internal sealed class WindowGraphicsCapture
         internal bool SoftwareReadback;
         internal string ReadbackFailure = "";
         internal DesktopSnapshot? Cached;
-        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device)
+        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device, bool monitor = false)
         {
-            Hwnd = hwnd; ProcessId = processId; Item = CreateItem(hwnd); Size = Item.Size;
+            Hwnd = hwnd; ProcessId = processId; Item = CreateItem(hwnd, monitor); Size = Item.Size;
             if (!RenderingPolicy.IsFrameSizeValid(Size.Width, Size.Height))
                 throw new InvalidOperationException("Window capture exceeds memory budget.");
             Pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, Size);
@@ -83,6 +83,14 @@ internal sealed class WindowGraphicsCapture
     }
 
     private readonly Dictionary<IntPtr, Source> _sources = new();
+    private Source? _monitorSource;
+    private long _monitorPublishedVersion = -1;
+    private PixelRegion _monitorPublishedCrop;
+    private long _monitorRetryAfter;
+    private bool MonitorFailure(string reason, out string detail)
+    {
+        CloseMonitor(); _monitorRetryAfter = Environment.TickCount64 + 1500; detail = reason; return false;
+    }
     private ID3D11Device? _native;
     private ID3D11DeviceContext? _context;
     private IDirect3DDevice? _device;
@@ -131,9 +139,93 @@ internal sealed class WindowGraphicsCapture
         return result;
     }
 
+    private void CloseMonitor()
+    {
+        _monitorSource?.Dispose(); _monitorSource = null;
+        _monitorPublishedVersion = -1; _monitorPublishedCrop = default;
+    }
+
+    private static bool HasConfirmedMonitorExclusion(IntPtr launcher) =>
+        Win32Interop.GetWindowDisplayAffinity(launcher, out uint affinity) && affinity == Win32Interop.WDA_EXCLUDEFROMCAPTURE;
+
+    // Returns true for an active/pending monitor session; false requests the
+    // existing safe window-composition path. WCA_EXCLUDED_FROM_DDA is NOT enough.
+    internal bool TryCaptureMonitor(IntPtr launcher, IntPtr monitor, PixelRegion required, PixelRegion wanted, string reason,
+        DesktopSnapshot? previous, ID3D11Device? renderDevice, Func<bool> isCanceled, out DesktopSnapshot? snapshot, out string detail)
+    {
+        snapshot = null;
+        bool supported = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) && GraphicsCaptureSession.IsSupported();
+        bool hasDisplay = Win32Interop.TryGetMonitorInfo(monitor, out var info);
+        var bounds = hasDisplay ? Region(info.Monitor) : default;
+        bool confirmed = supported && HasConfirmedMonitorExclusion(launcher);
+        if (isCanceled() || !RenderingPolicy.CanUseMonitorWgc(supported, confirmed, bounds.Contains(required), renderDevice != null))
+        { CloseMonitor(); detail = "WGC monitor unavailable: needs confirmed WDA_EXCLUDEFROMCAPTURE, one display and a shared GPU device."; return false; }
+        if (Environment.TickCount64 < _monitorRetryAfter)
+        { detail = "WGC monitor retry cooldown."; return false; }
+        try
+        {
+            EnsureDevice(renderDevice);
+            if (!_directDevice) return MonitorFailure("WGC monitor shared GPU unavailable.", out detail);
+            foreach (var hwnd in _sources.Keys.ToArray()) RemoveSource(hwnd);
+            if (_monitorSource == null || _monitorSource.Hwnd != monitor || _monitorSource.IsClosed)
+            {
+                CloseMonitor(); _monitorSource = new Source(monitor, 0, _device!, monitor: true);
+                _journal.Write("WGC-MONITOR", $"Session started; display={bounds}; WDA confirmed; capture border may be visible");
+            }
+            var source = _monitorSource;
+            int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
+            if (source.Size.Width != width || source.Size.Height != height)
+            return MonitorFailure("WGC monitor size changed; falling back to windows.", out detail);
+            for (int i = 0; i < 3; i++)
+            {
+                var next = source.Pool.TryGetNextFrame();
+                if (next == null) break;
+                if (next.ContentSize.Width != width || next.ContentSize.Height != height)
+                { next.Dispose(); return MonitorFailure("WGC monitor geometry changed.", out detail); }
+                source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++;
+            }
+            if (source.Frame == null)
+            {
+                if (Environment.TickCount64 - source.CreatedMs > 750)
+                return MonitorFailure("WGC monitor first frame timed out.", out detail);
+                detail = "WGC monitor first frame pending."; return true;
+            }
+            var crop = RenderingPolicy.Intersect(bounds, wanted);
+            if (!crop.Contains(required)) { CloseMonitor(); detail = "WGC monitor crop no longer covers the window."; return false; }
+            if (isCanceled() || !HasConfirmedMonitorExclusion(launcher))
+            { CloseMonitor(); detail = "WGC monitor canceled or exclusion lost."; return false; }
+            if (previous is { IsMonitorWgc: true, GpuTexture: not null } && previous.GpuDevice == _native!.NativePointer &&
+                _monitorPublishedVersion == source.FrameVersion && _monitorPublishedCrop == crop)
+            { snapshot = previous; detail = "WGC monitor frame unchanged."; return true; }
+            using var input = GetTexture(source.Frame.Surface);
+            if (input.Description.Width < (uint)width || input.Description.Height < (uint)height || input.Description.Format != Format.B8G8R8A8_UNorm)
+            return MonitorFailure("Unexpected WGC monitor surface.", out detail);
+            int x = crop.Left - bounds.Left, y = crop.Top - bounds.Top;
+            int cw = crop.Right - crop.Left, ch = crop.Bottom - crop.Top;
+            long poolGeneration = _poolGeneration;
+            var output = RentCompositionTexture(cw, ch);
+            bool published = false;
+            try
+            {
+                _context!.CopySubresourceRegion(output, 0, 0, 0, 0, input, 0, new Box(x, y, 0, x + cw, y + ch, 1));
+                if (isCanceled() || !HasConfirmedMonitorExclusion(launcher))
+                { detail = "WGC monitor canceled or exclusion lost before publication."; CloseMonitor(); return false; }
+                snapshot = new DesktopSnapshot(crop, Array.Empty<byte>(), reason, gpuTexture: output,
+                    gpuDevice: _native!.NativePointer, gpuRevision: ++_revision, recycle: tex => RecycleCompositionTexture(tex, poolGeneration), isMonitorWgc: true);
+                published = true; _monitorPublishedVersion = source.FrameVersion; _monitorPublishedCrop = crop;
+                detail = $"WGC monitor GPU-direct; {cw}x{ch}; frame={source.FrameVersion}; WDA confirmed.";
+                return true;
+            }
+            finally { if (!published) RecycleCompositionTexture(output, poolGeneration); }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        { return MonitorFailure($"WGC monitor failed: {ex.Message}", out detail); }
+    }
+
     internal DesktopSnapshot? TryCapture(IntPtr launcher, PixelRegion required, PixelRegion wanted,
         string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, ID3D11Device? renderDevice, Func<bool> isCanceled, out string detail)
     {
+        CloseMonitor();
         detail = "Windows Graphics Capture is unavailable.";
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362) || !GraphicsCaptureSession.IsSupported())
         { Close(); return null; }
@@ -370,9 +462,8 @@ internal sealed class WindowGraphicsCapture
             for (int i = _recycled.Count - 1; i >= 0; i--)
             {
                 var texture = _recycled[i];
-                _recycled.RemoveAt(i);
-                if (texture.Description.Width == (uint)width && texture.Description.Height == (uint)height) return texture;
-                texture.Dispose();
+                if (texture.Description.Width != (uint)width || texture.Description.Height != (uint)height) continue;
+                _recycled.RemoveAt(i); return texture;
             }
         }
         return _native!.CreateTexture2D(new Texture2DDescription
@@ -389,7 +480,16 @@ internal sealed class WindowGraphicsCapture
     {
         lock (_poolGate)
         {
-            if (generation == _poolGeneration && _recycled.Count < 2) { _recycled.Add(texture); return; }
+            if (generation == _poolGeneration)
+            {
+                long pixels = (long)texture.Description.Width * texture.Description.Height;
+                if (pixels <= 4_000_000)
+                {
+                    while (_recycled.Count > 0 && (_recycled.Count >= 4 || pixels + _recycled.Sum(x => (long)x.Description.Width * x.Description.Height) > 4_000_000))
+                    { var old = _recycled[0]; _recycled.RemoveAt(0); old.Dispose(); }
+                    _recycled.Add(texture); return;
+                }
+            }
         }
         texture.Dispose();
     }
@@ -611,6 +711,7 @@ internal sealed class WindowGraphicsCapture
 
     internal void Close()
     {
+        CloseMonitor();
         lock (_poolGate)
         {
             _poolGeneration++;
@@ -630,7 +731,7 @@ internal sealed class WindowGraphicsCapture
 
     // IGraphicsCaptureItemInterop is IUnknown-based, not a projected WinRT
     // interface in the 19041 SDK. Use its documented ABI and release each ref.
-    private static unsafe GraphicsCaptureItem CreateItem(IntPtr hwnd)
+    private static unsafe GraphicsCaptureItem CreateItem(IntPtr hwnd, bool monitor = false)
     {
         const string name = "Windows.Graphics.Capture.GraphicsCaptureItem";
         Guid factoryId = new("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356");
@@ -641,7 +742,7 @@ internal sealed class WindowGraphicsCapture
         {
             Marshal.ThrowExceptionForHR(RoGetActivationFactory(hstring, ref factoryId, out factory));
             var vtable = *(IntPtr**)factory;
-            var create = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[3];
+            var create = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[monitor ? 4 : 3];
             Marshal.ThrowExceptionForHR(create(factory, hwnd, &itemId, &item));
             return MarshalInspectable<GraphicsCaptureItem>.FromAbi(item);
         }

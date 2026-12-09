@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Core/RenderingPolicy.cs" Link="RenderingPolicy.cs" />
+    <Compile Include="../../Core/ToggleCommand.cs" Link="ToggleCommand.cs" />
+    <Compile Include="../../Core/ResourceViewCache.cs" Link="ResourceViewCache.cs" />
     <Compile Include="../../Core/FrameIntervalStats.cs" Link="FrameIntervalStats.cs" />
     <Compile Include="../../Core/RetainedResource.cs" Link="RetainedResource.cs" />
     <Compile Include="../../Core/DiagnosticJournal.cs" Link="DiagnosticJournal.cs" />
