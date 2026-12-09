@@ -50,7 +50,7 @@ jobs:
           $cmd = 'call "' + $vcvars + '" && cl /nologo /EHsc /std:c++17 /W4 tests\native\ShaderCropTest.cpp /Fo:"' + $dir + '\ShaderCropTest.obj" /Fe:"' + $dir + '\ShaderCropTest.exe" d3d11.lib d3dcompiler.lib && cl /nologo /EHsc /std:c++17 /W4 /I"' + $dir + '" experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionProbe.obj" /Fe:"' + $dir + '\DirectCompositionProbe.exe" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib'
           & cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
-          & (Join-Path $dir 'ShaderCropTest.exe')
+          & (Join-Path $dir 'ShaderCropTest.exe') --emit-bytecode 'Shaders/Compiled'
           if ($LASTEXITCODE -ne 0) { throw 'WARP shader equivalence failed' }
 
       - name: Restore dependencies

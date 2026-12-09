@@ -29,6 +29,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Shaders\LiquidGlass.hlsl" />
     <EmbeddedResource Include="Shaders\LiquidGlassGpu.hlsl" />
+    <EmbeddedResource Include="Shaders\Compiled\*.cso" />
   </ItemGroup>
 
   <ItemGroup>
