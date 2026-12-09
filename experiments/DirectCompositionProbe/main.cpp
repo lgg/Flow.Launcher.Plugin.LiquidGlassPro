@@ -3,6 +3,11 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
+#include <presentation.h>
+#include <memory>
+#include <array>
+#include <fstream>
+#include <psapi.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -35,11 +40,11 @@ struct Target {
     ComPtr<ID3D11ShaderResourceView> srv;
     UINT width{}, height{};
 };
-static Target makeTarget(ID3D11Device* d, UINT w, UINT h) {
+static Target makeTarget(ID3D11Device* d, UINT w, UINT h, UINT misc=0) {
     Target t{}; t.width=w; t.height=h;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width=w;desc.Height=h;desc.MipLevels=1;desc.ArraySize=1;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    desc.SampleDesc.Count=1;desc.MiscFlags=misc;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
     check(d->CreateTexture2D(&desc,nullptr,&t.texture));
     check(d->CreateRenderTargetView(t.texture.Get(),nullptr,&t.rtv));
     check(d->CreateShaderResourceView(t.texture.Get(),nullptr,&t.srv));
@@ -57,6 +62,7 @@ static void draw(ID3D11DeviceContext* c, Target& t, ID3D11PixelShader* ps, ID3D1
     c->PSSetConstantBuffers(0,1,&cb);c->PSSetShaderResources(0,1,&input);c->Draw(3,0);
     ID3D11ShaderResourceView* empty=nullptr;c->PSSetShaderResources(0,1,&empty);c->OMSetRenderTargets(0,nullptr,nullptr);
 }
+#include "CompositionSwapchainBackend.h"
 struct OpticalPresenter {
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGISwapChain1> chain; ComPtr<IDCompositionDevice> comp;
@@ -67,11 +73,20 @@ struct OpticalPresenter {
     Target scene{},horizontal{},vertical{},intermediate{},back{};
     BlurCB h{},v{}; GlassCB g{};
     HANDLE latency=nullptr; bool copy;
-    OpticalPresenter(HWND hwnd,UINT width,UINT height,bool requestWaitable,bool useCopy,bool optimized):copy(useCopy){
+    std::unique_ptr<CompositionSwapchainBackend> modern;
+    double lastRenderMs=0, lastPresentMs=0;
+    UINT64 lastPresentId=0;
+    OpticalPresenter(HWND hwnd,UINT width,UINT height,bool requestWaitable,bool useCopy,bool optimized,bool compositionApi=false):copy(useCopy){
         try {
         
-        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx));
+        UINT deviceFlags=D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if(compositionApi)deviceFlags|=D3D11_CREATE_DEVICE_SINGLETHREADED|D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx));
         ComPtr<IDXGIDevice> dxgi; check(device.As(&dxgi));
+        check(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp)));
+        check(comp->CreateTargetForHwnd(hwnd, TRUE, &target)); check(comp->CreateVisual(&visual));
+        if(compositionApi) modern=std::make_unique<CompositionSwapchainBackend>(device.Get(),comp.Get(),visual.Get(),width,height);
+        else {
         ComPtr<IDXGIAdapter> adapter; check(dxgi->GetAdapter(&adapter));
         ComPtr<IDXGIFactory2> factory; check(adapter->GetParent(IID_PPV_ARGS(&factory)));
         DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width=width; desc.Height=height; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -90,15 +105,14 @@ struct OpticalPresenter {
             if (SUCCEEDED(chain.As(&paced)) && SUCCEEDED(paced->SetMaximumFrameLatency(1)))
                 latency = paced->GetFrameLatencyWaitableObject();
         }
-         check(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp)));
-        
-        check(comp->CreateTargetForHwnd(hwnd, TRUE, &target)); check(comp->CreateVisual(&visual));
-        check(visual->SetContent(chain.Get())); check(target->SetRoot(visual.Get())); check(comp->Commit());
+        check(visual->SetContent(chain.Get()));
         back.width=width;back.height=height;
         check(chain->GetBuffer(0,IID_PPV_ARGS(&back.texture)));
         check(device->CreateRenderTargetView(back.texture.Get(),nullptr,&back.rtv));
+        }
+        check(target->SetRoot(visual.Get())); check(comp->Commit());
         constexpr UINT padding=32;const UINT sw=width+padding*2,sh=height+padding*2;
-        scene=makeTarget(device.Get(),sw,sh);horizontal=makeTarget(device.Get(),sw/2,sh/2);vertical=makeTarget(device.Get(),sw/2,sh/2);
+        scene=makeTarget(device.Get(),sw,sh);horizontal=makeTarget(device.Get(),(sw+1)/2,(sh+1)/2);vertical=makeTarget(device.Get(),(sw+1)/2,(sh+1)/2);
         if(copy)intermediate=makeTarget(device.Get(),width,height);
         const char* sceneShader=R"(
 cbuffer T:register(b0){float t;float3 pad;}
@@ -123,7 +137,7 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);
         ctx->PSSetSamplers(0,1,sampler.GetAddressOf());
         h.texel[0]=1.f/sw;h.texel[1]=1.f/sh;h.dir[0]=1;h.radius=12;h.map[2]=h.map[3]=1;h.half[0]=.5f/sw;h.half[1]=.5f/sh;
-        v=h;v.texel[0]=1.f/horizontal.width;v.texel[1]=1.f/horizontal.height;v.dir[0]=0;v.dir[1]=1;v.radius=6;
+        v=h;v.dir[0]=0;v.dir[1]=1;
         v.half[0]=.5f/horizontal.width;v.half[1]=.5f/horizontal.height;
         g.size[0]=float(width);g.size[1]=float(height);g.padding[0]=g.padding[1]=float(padding);g.capture[0]=float(sw);g.capture[1]=float(sh);
         g.corner=18;g.bezel=12;g.slab=7;g.index=1.5168f;g.disp=6.16f;g.saturation=1.3f;g.slope=.58f;g.intercept=.1333f;g.rim=1.19f;
@@ -133,17 +147,27 @@ float4 ps(float4 p:SV_POSITION):SV_TARGET{
         } catch(...) { if(latency)CloseHandle(latency);latency=nullptr;throw; }
     }
     HRESULT render(float seconds,UINT sync,UINT flags){
+            int slot=-1;
+            if(modern){HRESULT acquired=modern->acquire(slot);if(acquired!=S_OK)return acquired;}
+            auto& destination=modern?modern->slots[slot].target:back;
+            auto started=std::chrono::steady_clock::now();
             float time[4]={seconds,0,0,0};
             draw(ctx.Get(),scene,scenePs.Get(),timeBuffer.Get(),time);
             draw(ctx.Get(),horizontal,blurPs.Get(),blurBuffer.Get(),&h,scene.srv.Get());
             draw(ctx.Get(),vertical,blurPs.Get(),blurBuffer.Get(),&v,horizontal.srv.Get());
-            draw(ctx.Get(),copy?intermediate:back,glassPs.Get(),glassBuffer.Get(),&g,vertical.srv.Get());
-            if(copy)ctx->CopyResource(back.texture.Get(),intermediate.texture.Get());
-            return chain->Present(sync,flags);
+            draw(ctx.Get(),copy?intermediate:destination,glassPs.Get(),glassBuffer.Get(),&g,vertical.srv.Get());
+            if(copy)ctx->CopyResource(destination.texture.Get(),intermediate.texture.Get());
+            auto submitted=std::chrono::steady_clock::now();
+            HRESULT hr=modern?modern->present(slot,lastPresentId):chain->Present(sync,flags);
+            lastRenderMs=std::chrono::duration<double,std::milli>(submitted-started).count();
+            lastPresentMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitted).count();
+            return hr;
     }
     ~OpticalPresenter(){
         if(ctx){ctx->ClearState();ctx->Flush();}
         if(target&&comp){target->SetRoot(nullptr);comp->Commit();}
+        if(visual)visual->SetContent(nullptr);
+        modern.reset();
         if(latency)CloseHandle(latency);
     }
     OpticalPresenter(const OpticalPresenter&)=delete;
@@ -160,7 +184,9 @@ extern "C" __declspec(dllexport) void* __cdecl LGProbeCreate(HWND hwnd, int widt
 }
 extern "C" __declspec(dllexport) int __cdecl LGProbeRender(void* ptr,float seconds){
     if(!ptr)return -1;
-    HRESULT hr=static_cast<OpticalPresenter*>(ptr)->render(seconds,0,DXGI_PRESENT_DO_NOT_WAIT);
+    HRESULT hr;
+    try { hr=static_cast<OpticalPresenter*>(ptr)->render(seconds,0,DXGI_PRESENT_DO_NOT_WAIT); }
+    catch(...) { return -1; }
     if(hr==DXGI_ERROR_WAS_STILL_DRAWING||hr==DXGI_STATUS_OCCLUDED)return 1;
     return FAILED(hr)?-1:0;
 }
