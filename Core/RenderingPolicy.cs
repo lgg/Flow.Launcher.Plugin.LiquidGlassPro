@@ -363,7 +363,8 @@ internal static class RenderingPolicy
     }
 
     internal static bool AsyncFrameFresh(double ageMs, double sourceLagMs) => ageMs <= 50 && sourceLagMs <= 34;
-    internal static bool PreflightPresentation(bool resize, bool hasSurface, int deferrals) => !resize && hasSurface && deferrals >= 2;
+    internal static bool YieldToCompositor(int deferrals) => deferrals >= 2;
+    internal static bool PreflightPresentation(bool resize, bool hasSurface, int deferrals) => !resize && hasSurface && YieldToCompositor(deferrals);
 
     internal static bool PreferAutomaticCrop(PixelRegion stable, PixelRegion compact, double motionAgeMs)
     {

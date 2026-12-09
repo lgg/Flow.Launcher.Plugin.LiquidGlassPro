@@ -4,7 +4,7 @@ Hardware screening (v2.1.36, Windows 10, UHD 620, 1068×197 physical pixels, 150
 
 - Reduce shared GPU gate hold time by validating DDA metadata and WGC input surfaces before immediate-context operations. Avoid unnecessary topology allocations and repeated DDA cleanup in WGC mode.
 - Move mailbox texture release outside its stream state lock.
-- Avoid redundant private optical submissions when a steady WPF surface repeatedly refuses a presentation lease. Keep the existing frame and bounded lock policy.
+- Avoid redundant private optical submissions when a steady WPF surface repeatedly refuses a presentation lease. Keep the existing frame and bounded lock policy. Yield the pulse to WPF rendering priority after repeated lease refusals; restore normal priority after recovery.
 - Improve direct ROI eligibility at a desktop gap while preserving real adjacent-display pixels. Prime the ROI before trusting unchanged metadata.
 - Recover a transient async stall once after a cooldown; stale frames are not presented, and synchronous rendering remains the fallback.
 - Explicit balanced profile and two combined quick candidates. 23 stages, 5m22s nominal, unchanged 350s uninterrupted deadline. Original/optimized shader comparison remains separate; no automatic profile selection.

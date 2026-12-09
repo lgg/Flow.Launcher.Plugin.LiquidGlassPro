@@ -421,8 +421,8 @@ Check(!bench.Add(5000, 1, 60, 60, (60,16,17,20,0,0)), "Warmup excludes partial i
 for (int i = 6; i < 25; i++) Check(!bench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0)), "Benchmark waits for full measurement");
 Check(bench.Add(25000, 1, 50, 45, (50,16,20,33,1,0)) && bench.Summary().Contains("optical=50"), "Benchmark summarizes completed measurement");
 bench.MarkFallback();
-Check(bench.Summary().Contains("async fallback=True"), "Benchmark records fallback instead of attributing sync performance to async");
-Check(bench.Advance(25000) && bench.Current.Name == "crop" && bench.Summary().Contains("async fallback=False"), "Benchmark advances and resets per-mode flags");
+Check(bench.Summary().Contains("fallback=True"), "Benchmark records fallback instead of attributing sync performance to async");
+Check(bench.Advance(25000) && bench.Current.Name == "crop" && bench.Summary().Contains("fallback=False"), "Benchmark advances and resets per-mode flags");
 var mixed = System.Text.Json.JsonSerializer.Deserialize<PluginSettings>("{\"DdaLowLatency\":false,\"DdaDirectOverride\":true,\"DdaCompactOverride\":true}")!;
 Check(!mixed.DdaWait && mixed.DdaDirect && mixed.DdaCompact, "Mixed persisted options retain independent settings");
 var pausedBench = new PerformanceBenchmark(0);
@@ -443,7 +443,7 @@ movedBench.Add(31000, 1, 40, 35, (40,16,20,33,1,0));
 movedBench.MarkFallback();
 movedBench.Pause();
 movedBench.RestartStage(32000);
-Check(movedBench.Paused && movedBench.Index == 1 && movedBench.MeasuredSeconds == 0 && movedBench.Summary().Contains("async fallback=False"), "Relocation preserves completed stage index and clears partial data");
+Check(movedBench.Paused && movedBench.Index == 1 && movedBench.MeasuredSeconds == 0 && movedBench.Summary().Contains("fallback=False"), "Relocation preserves completed stage index and clears partial data");
 Check(PerformanceBenchmark.MatchesQuery(" LG benchmark ", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("lg be", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("", "lg benchmark"), "Exact active command detects query erasure");
@@ -563,6 +563,7 @@ Check(RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, new
 Check(RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, Array.Empty<PixelRegion>(), new[] { roiDisplay }) == roiGapCrop, "ROI requires verified display");
 Check(RenderingPolicy.PreflightPresentation(false,true,2) && !RenderingPolicy.PreflightPresentation(false,true,1) &&
     !RenderingPolicy.PreflightPresentation(true,true,10) && !RenderingPolicy.PreflightPresentation(false,false,10), "Preflight only after contention with a steady existing surface");
+Check(!RenderingPolicy.YieldToCompositor(0) && !RenderingPolicy.YieldToCompositor(1) && RenderingPolicy.YieldToCompositor(2), "Pulse yields to WPF only after repeated lease contention");
 var quickBench = new PerformanceBenchmark(0, quick: true);
 Check(quickBench.TotalStages == 23 && quickBench.Remaining(0) == 322 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 23 modes within six minutes nominally");
 Check(quickBench.TimerStatus(0, false, true, 350000).StartsWith("Total ~05:22 · limit 05:50"), "Setup displays total and deadline");

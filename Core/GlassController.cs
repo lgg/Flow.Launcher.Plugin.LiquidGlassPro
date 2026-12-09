@@ -843,7 +843,7 @@ internal sealed class GlassController : IDisposable
         _compositionTicks++;
         if (compositionMs == _lastCompositionTime) { _compositionDuplicates++; return; }
         _lastCompositionTime = compositionMs;
-        if (CompositionClockActive)
+        if (CompositionClockActive && !RenderingPolicy.YieldToCompositor(_gpuRenderer.ConsecutivePresentationDeferrals))
         {
             double wall = _frameClock.Elapsed.TotalMilliseconds;
             if (RenderingPolicy.CompositionAssistDue(wall - _lastTimerTick, wall - _lastHybridTick, PulseRate()))
@@ -883,6 +883,7 @@ internal sealed class GlassController : IDisposable
         if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true) return;
         _pulseTicks++;
         _presentationPulse?.SetRate(PulseRate());
+        _presentationPulse?.SetYieldToCompositor(RenderingPolicy.YieldToCompositor(_gpuRenderer.ConsecutivePresentationDeferrals));
         _backgroundCapture.NotePresentationPulse(Stopwatch.GetTimestamp());
         long geometryStart = Stopwatch.GetTimestamp();
         if (!RefreshPhysicalGeometry()) return;
