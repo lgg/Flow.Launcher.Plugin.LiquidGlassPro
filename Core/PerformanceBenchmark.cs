@@ -77,7 +77,8 @@ internal sealed class PerformanceBenchmark
         long MailboxDrops, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes,
         double? ProcessCpuMs, long? ProcessWorkingSetBytes, long? ProcessPrivateBytes,
         double? GpuPassMs, double? QueueP95Ms, double? CallbackP95Ms, string Presentation, string Optics, long CaptureCopies = 0, long CaptureBytes = 0,
-        long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0, long? ProcessGpuLocalBytes = null, long? ProcessGpuNonLocalBytes = null)
+        long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0, long? ProcessGpuLocalBytes = null, long? ProcessGpuNonLocalBytes = null,
+        double? QueueMaxMs = null, double? CallbackMaxMs = null)
     {
         internal bool Valid => UniqueSources >= 0 && RepeatedSources >= 0 && OpticalSubmissions >= 0 &&
             MailboxDrops >= 0 && WgcArrivals >= 0 && WgcFrames >= 0 && WgcCopies >= 0 && WgcBytes >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
@@ -88,6 +89,8 @@ internal sealed class PerformanceBenchmark
             (GpuPassMs == null || double.IsFinite(GpuPassMs.Value) && GpuPassMs >= 0) &&
             (QueueP95Ms == null || double.IsFinite(QueueP95Ms.Value) && QueueP95Ms >= 0) &&
             (CallbackP95Ms == null || double.IsFinite(CallbackP95Ms.Value) && CallbackP95Ms >= 0) &&
+            (QueueMaxMs == null || double.IsFinite(QueueMaxMs.Value) && QueueMaxMs >= 0) &&
+            (CallbackMaxMs == null || double.IsFinite(CallbackMaxMs.Value) && CallbackMaxMs >= 0) &&
             Presentation != null && Presentation.Length <= 256 && Optics != null && Optics.Length <= 256;
     }
     private readonly List<WindowMetrics> _metrics = new();
@@ -135,7 +138,21 @@ internal sealed class PerformanceBenchmark
     internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, MeasurementSeconds - _seconds));
     internal int TotalStages => _schedule.Length;
     internal int CompletedStages => _measurements.Count;
-    internal int Remaining(double now) => (TotalStages - Index - 1) * (WarmupSeconds + MeasurementSeconds) + MeasurementRemaining + WarmupRemaining(now);
+    internal int Remaining(double now, bool stageApplied = true) => CompletedStages == TotalStages ? 0 :
+        (TotalStages - Index - 1) * (WarmupSeconds + MeasurementSeconds) + MeasurementRemaining +
+        (Paused || !stageApplied ? WarmupSeconds : WarmupRemaining(now));
+
+    internal static string FormatDuration(int seconds) => $"{Math.Max(0, seconds) / 60:00}:{Math.Max(0, seconds) % 60:00}";
+
+    internal string TimerStatus(double now, bool stageApplied, bool awaitingQuery, double? deadline)
+    {
+        if (CompletedStages == TotalStages) return "Total 00:00";
+        string total = $"Total ~{FormatDuration(Remaining(now, stageApplied))}";
+        if (Paused && !awaitingQuery) return total + " (paused)";
+        if (Quick && deadline is double limit)
+            total += $" · limit {FormatDuration((int)Math.Ceiling(Math.Max(0, limit - now) / 1000))}";
+        return total;
+    }
     internal enum QueryAction { Wait, Pause, Resume, Continue, Cancel }
     internal static QueryAction DecideQuery(bool visible, bool matches, bool paused, bool awaiting, bool expired)
     {
@@ -189,7 +206,31 @@ internal sealed class PerformanceBenchmark
         if (values.Count == 0) return 0;
         values.Sort(); int n = values.Count; return (values[(n - 1) / 2] + values[n / 2]) / 2;
     }
-    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; distinct source={_metrics.Sum(x => (double)x.UniqueSources) / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; {(HasStageIntervals ? "stage p50/p95/p99=" + Percentile(_stageIntervals, .5).ToString("F2") + "/" : "median-window p95/p99=")}{StageP95:F2}/{(HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99)):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(StageAgeP95 is double age ? age.ToString("F2") + "ms" : "n/a")} ({(HasStageAges ? "stage" : "median-window")}); DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends.OrderBy(x => x))}";
+    internal string Summary() => $"{Current.Name}: seconds={_seconds:F1}; optical={_optical / Math.Max(.001, _seconds):F1}/s; distinct source={_metrics.Sum(x => (double)x.UniqueSources) / Math.Max(.001, _seconds):F1}/s; accepted={_accepted / Math.Max(.001, _seconds):F1}/s; {(HasStageIntervals ? "stage p50/p95/p99=" + Percentile(_stageIntervals, .5).ToString("F2") + "/" : "median-window p95/p99=")}{StageP95:F2}/{(HasStageIntervals ? Percentile(_stageIntervals, .99) : Median(_p99)):F2}ms; intervals={_intervals}; >33ms={_over33}; >50ms={_over50}; async fallback={_fallback}; age P95={(StageAgeP95 is double age ? age.ToString("F2") + "ms" : "n/a")} ({(HasStageAges ? "stage" : "median-window")}); DDA acquired={_sourceFrames / Math.Max(.001, _seconds):F1}/s; DDA produced={_producedFrames / Math.Max(.001, _seconds):F1}/s; GPU gate skips={_gateSkips}; actual={string.Join(" | ", _backends.OrderBy(x => x))}" + ResourceSummary();
+    private string ResourceSummary()
+    {
+        if (_metrics.Count == 0) return "";
+        static string Peak(IEnumerable<double?> values) =>
+            values.Max() is double peak ? peak.ToString("F2") : "n/a";
+        static string Mid(IEnumerable<double?> values)
+        {
+            var samples = values.OfType<double>().ToList();
+            return samples.Count == 0 ? "n/a" : Median(samples).ToString("F2");
+        }
+        double seconds = Math.Max(.001, _seconds);
+        string cpu = _metrics.All(x => x.ProcessCpuMs.HasValue)
+            ? (_metrics.Sum(x => x.ProcessCpuMs!.Value) / (1000 * seconds)).ToString("F2") : "n/a";
+        string ram = _metrics.Max(x => x.ProcessWorkingSetBytes) is long bytes
+            ? (bytes / 1048576d).ToString("F1") : "n/a";
+        string Rate(Func<WindowMetrics, long> bytesOf) =>
+            (_metrics.Sum(x => (double)bytesOf(x)) / (seconds * 1048576)).ToString("F1");
+        return $"; CPU avg logical cores={cpu}; peak process RAM MiB={ram}; GPU pass sample median/max ms={Mid(_metrics.Select(x => x.GpuPassMs))}/{Peak(_metrics.Select(x => x.GpuPassMs))}; " +
+            $"UI queue max-window P95/max ms={Peak(_metrics.Select(x => x.QueueP95Ms))}/{Peak(_metrics.Select(x => x.QueueMaxMs))}; " +
+            $"UI callback max-window P95/max ms={Peak(_metrics.Select(x => x.CallbackP95Ms))}/{Peak(_metrics.Select(x => x.CallbackMaxMs))}; " +
+            $"copy MiB/s DDA/crop/shared/WGC={Rate(x => x.CaptureBytes)}/{Rate(x => x.CropBytes)}/{Rate(x => x.SharedBytes)}/{Rate(x => x.WgcBytes)}; " +
+            $"mailbox drops={_metrics.Sum(x => (long)x.MailboxDrops)}";
+    }
+
     internal string CompleteStage()
     {
         _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),

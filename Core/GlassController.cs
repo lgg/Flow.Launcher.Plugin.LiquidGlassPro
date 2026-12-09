@@ -2030,7 +2030,7 @@ internal sealed class GlassController : IDisposable
         }
         if (!ReferenceEquals(_benchmark, benchmark)) return;
         _benchmarkStatus = $"Paused · {benchmark.Index + 1}/{benchmark.TotalStages} · {benchmark.MeasurementRemaining}s left";
-        _benchmarkReport = $"Paused ({reason})" + Environment.NewLine + _benchmarkResults;
+        _benchmarkReport = benchmark.TimerStatus(_frameClock.Elapsed.TotalMilliseconds, false, false, null) + $" · Paused ({reason})" + Environment.NewLine + _benchmarkResults;
         if (_benchmarkLayer != null) _benchmarkLayer.Visibility = Visibility.Collapsed;
         SaveBenchmarkCheckpoint();
         Trace("BENCHMARK", $"Paused ({reason}): stage {benchmark.Index + 1}; measured={benchmark.MeasuredSeconds:F1}s; original settings restored.");
@@ -2094,7 +2094,8 @@ internal sealed class GlassController : IDisposable
                     _benchmarkMonitorBounds = _sampledMonitorBounds; _benchmarkDpi = _dpiScale;
                     compatible = true;
                     if (!ApplyBenchmarkMode()) return;
-                    benchmark.Resume(_frameClock.Elapsed.TotalMilliseconds);
+                    now = _frameClock.Elapsed.TotalMilliseconds;
+                    benchmark.Resume(now);
                     _benchmarkModeApplied = true;
                     _benchmarkAwaitingQuery = false;
                 }
@@ -2103,15 +2104,21 @@ internal sealed class GlassController : IDisposable
                 else if (!validGeometry) _benchmarkStatus = $"{step} · waiting for valid window geometry";
                 else if (!_benchmarkModeApplied) _benchmarkStatus = $"{step} · waiting for capture / stable window";
                 else if (benchmark.WarmupRemaining(now) > 0) _benchmarkStatus = $"{step} · warmup {benchmark.WarmupRemaining(now)}s";
-                else _benchmarkStatus = $"{step} · {benchmark.MeasurementRemaining}s left · total ~{benchmark.Remaining(now)}s";
-                _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
+                else _benchmarkStatus = $"{step} · {benchmark.MeasurementRemaining}s stage left";
             }
             // A matching measurement query is not permission to resume. Only
             // the explicit resume action arms the next warmup.
         }
-        bool show = visible && matches && _benchmarkStatus.Length > 0;
+        string status = _benchmarkStatus;
+        if (_benchmark is { } activeRun)
+        {
+            // Total comes first so narrow windows cannot truncate it. Recompute for every phase, including pause and setup.
+            status = activeRun.TimerStatus(now, _benchmarkModeApplied, _benchmarkAwaitingQuery, _quickDeadline) + " · " + status;
+            _benchmarkReport = status + Environment.NewLine + _benchmarkResults;
+        }
+        bool show = visible && matches && status.Length > 0;
         _benchmarkLayer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        if (show && _benchmarkLabel.Text != _benchmarkStatus) _benchmarkLabel.Text = _benchmarkStatus;
+        if (show && _benchmarkLabel.Text != status) _benchmarkLabel.Text = status;
     }
 
     private bool ApplyBenchmarkMode()
@@ -2179,7 +2186,7 @@ internal sealed class GlassController : IDisposable
         _savedBenchmark = null; ClearBenchmarkCheckpoint();
         _benchmarkModeApplied = _benchmarkAwaitingQuery = false;
         _settings = original; ResetCompositionClock();
-        _benchmarkStatus = reason == "complete" ? $"Complete {total}/{total} · {(choiceAvailableForCompletion ? "apply or view report" : "lg test last")}" : exportResults ? $"Time limit · {completed}/{total} · lg test last" : $"Stopped · {reason}";
+        _benchmarkStatus = reason == "complete" ? $"Total 00:00 · Complete {total}/{total} · {(choiceAvailableForCompletion ? "apply or view report" : "lg test last")}" : exportResults ? $"Time limit · {completed}/{total} · lg test last" : $"Stopped · {reason}";
         _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
         Trace("BENCHMARK", $"Finished: {reason}; original settings restored.");
         if (apply) UpdateSettings(original);
@@ -2306,7 +2313,8 @@ internal sealed class GlassController : IDisposable
             _presentationPulse?.LastQueueP95Ms, _presentationPulse?.LastCallbackP95Ms,
             _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes),
             Delta(_backgroundCapture.WgcArrivals, _previousWgcArrivals), Delta(_backgroundCapture.WgcFrames, _previousWgcFrames),
-            Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes), gpuLocal, gpuNonLocal);
+            Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes), gpuLocal, gpuNonLocal,
+            _presentationPulse?.LastQueueMaxMs, _presentationPulse?.LastCallbackMaxMs);
     }
 
     private void UpdateFpsSample()

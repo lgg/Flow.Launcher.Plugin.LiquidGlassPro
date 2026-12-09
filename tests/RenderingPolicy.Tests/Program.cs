@@ -549,6 +549,9 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var quickBench = new PerformanceBenchmark(0, quick: true);
 Check(quickBench.TotalStages == 21 && quickBench.Remaining(0) == 294 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 21 modes within five minutes nominally");
+Check(quickBench.TimerStatus(0, false, true, 350000).StartsWith("Total ~04:54 · limit 05:50"), "Setup displays total and deadline");
+Check(quickBench.TimerStatus(2000, true, false, 350000).StartsWith("Total ~04:52 · limit 05:48"), "Warmup counts down total");
+Check(quickBench.TimerStatus(2000, false, false, 350000).StartsWith("Total ~04:54"), "Unapplied stage retains full warmup estimate");
 var quickNames = new List<string>();
 for (int stage = 0; stage < quickBench.TotalStages; stage++)
 {
@@ -564,6 +567,7 @@ for (int stage = 0; stage < quickBench.TotalStages; stage++)
     quickBench.CompleteStage();
     if (stage < 20) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
 }
+Check(quickBench.Remaining(294000) == 0 && quickBench.TimerStatus(294000, true, false, 350000) == "Total 00:00", "Completed quick timer reaches zero");
 Check(quickNames.Distinct().Count() == 21 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
 Check(PerformanceBenchmark.GeometryInvalid(false, true, true, 5000, 1) &&
     PerformanceBenchmark.GeometryInvalid(true, false, true, 5000, 1) &&
@@ -584,6 +588,8 @@ quickPartial.Add(6000, 1, 50, 45, (50,16,20,33,1,0));
 Check(quickPartial.Recommendation().StartsWith("Incomplete quick screening"), "Incomplete quick results are explicitly identified");
 var quickRestored = PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint(), 100000);
 Check(quickRestored is { Quick: true, Paused: true, MeasurementSeconds: 9 } && quickRestored.MeasuredSeconds == 1, "Quick checkpoint restores timing and progress");
+Check(quickRestored!.TimerStatus(150000, false, false, null) == "Total ~04:53 (paused)", "Paused ETA retains remaining work and rewarm across elapsed wall time");
+Check(quickRestored.TimerStatus(200000, false, true, 550000).StartsWith("Total ~04:53 · limit 05:50"), "Resume preparation displays total and new deadline");
 Check(PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint() with { Cycles = 2 }, 0) == null, "Reject multi-cycle quick checkpoints");
 Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalOptimizedOptics = true }, false, quick: true) != BenchmarkHistory.ContextKey(new PluginSettings(), false, quick: true), "Quick resume requires original settings");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
@@ -614,9 +620,11 @@ Check(distributionBench.Summary().Contains("async fallback=True"), "Mixed actual
 distributionBench.RestartStage(38000);
 Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
 var measuredUnique = new PerformanceBenchmark.WindowMetrics(12, 48, 65, 2, 4, 1024, 60, 4096, 100, 1000, 2000, 1, 2, 3, "WPF", "Original");
+Check(!(measuredUnique with { QueueMaxMs = double.NaN }).Valid && !(measuredUnique with { CallbackMaxMs = -1 }).Valid, "Reject invalid UI maximum timings");
 Check(measuredUnique.Valid && !(measuredUnique with { CropBytes = -1 }).Valid, "Window telemetry rejects invalid counters");
 var uniqueBench = new PerformanceBenchmark(0);
-for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique);
+for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique with { QueueMaxMs = 250, CallbackMaxMs = 14 });
+Check(uniqueBench.Summary().Contains("UI queue max-window P95/max ms=") && uniqueBench.Summary().Contains("CPU avg logical cores=") && uniqueBench.Summary().Contains("copy MiB/s DDA/crop/shared/WGC="), "Text report includes resource and UI stall attribution");
 uniqueBench.CompleteStage();
 Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0].Optical == 60, "Repeated presentations cannot inflate distinct source rate");
 Check(Math.Abs(RenderingPolicy.AlignCaptureDeadline(20, 10, 2, 16, 2)-21.5)<.001,
