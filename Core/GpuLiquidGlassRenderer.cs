@@ -397,7 +397,17 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             chosenAdapter?.Dispose();
         }
 
-        _d3d9 = Direct3DCreate9Ex();
+        CreateMatchingD3D9Device();
+        return _dev11 != null && _ctx11 != null && _dev9 != null;
+    }
+
+    private void CreateMatchingD3D9Device()
+    {
+        _dev9?.Dispose(); _dev9 = null;
+        _d3d9?.Dispose(); _d3d9 = Direct3DCreate9Ex();
+        using var dxgiDevice = _dev11!.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgiDevice.GetAdapter();
+        uint ordinal = AdapterIdentity.FindD3D9Ordinal(adapter.NativePointer, _d3d9.NativePointer);
         var pp = new Vortice.Direct3D9.PresentParameters
         {
             Windowed = true,
@@ -407,10 +417,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             BackBufferWidth = 1,
             BackBufferHeight = 1
         };
-        _dev9 = _d3d9.CreateDeviceEx(0, DeviceType.Hardware, IntPtr.Zero,
+        _dev9 = _d3d9.CreateDeviceEx(ordinal, DeviceType.Hardware, IntPtr.Zero,
             CreateFlags.HardwareVertexProcessing | CreateFlags.Multithreaded | CreateFlags.FpuPreserve, pp);
-
-        return _dev11 != null && _ctx11 != null && _dev9 != null;
+        _journal.Write("GPU", $"D3D9Ex adapter ordinal={ordinal}; matched DXGI LUID.");
     }
 
     private void UpdateAdapterName()
@@ -1249,8 +1258,8 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         }
         catch (Exception ex) when (!_usingDefaultAdapter)
         {
-            // On hybrid-GPU laptops where the display adapter != D3D9 adapter 0, fall back to default D3D11 device + BitBlt GPU upload.
-            LastFailure = $"Shared handle across adapters failed ({ex.Message}); switching D3D11 to primary adapter.";
+            // Even a LUID-matched adapter can reject shared handles. Retry with a matched default adapter pair.
+            LastFailure = $"Shared handle failed on matched display adapter ({ex.Message}); switching to default matched adapter pair.";
             _journal.Write("GPU-WARN", LastFailure);
             _api.LogWarn(nameof(GpuLiquidGlassRenderer), LastFailure);
             _dxgiSupported = false;
@@ -1286,6 +1295,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             _ctx11 = _dev11!.ImmediateContext;
             _windowCaptureProtection = false;
             UpdateAdapterName();
+            CreateMatchingD3D9Device();
             if (!CompileShaders()) throw new InvalidOperationException("GPU fallback shader compilation failed.");
             _linearClamp = _dev11.CreateSamplerState(SamplerDescription.LinearClamp);
             _blurCB = _dev11.CreateBuffer((uint)Marshal.SizeOf<BlurParamsCB>(), BindFlags.ConstantBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
