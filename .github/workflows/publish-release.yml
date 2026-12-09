@@ -44,7 +44,10 @@ jobs:
           $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
           $dir = Join-Path $env:RUNNER_TEMP 'liquidglass-native'
           New-Item -ItemType Directory -Force $dir | Out-Null
-          $cmd = 'call "' + $vcvars + '" && cl /nologo /EHsc /std:c++17 /W4 tests\native\ShaderCropTest.cpp /Fo:"' + $dir + '\ShaderCropTest.obj" /Fe:"' + $dir + '\ShaderCropTest.exe" d3d11.lib d3dcompiler.lib && cl /nologo /EHsc /std:c++17 /W4 experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionProbe.obj" /Fe:"' + $dir + '\DirectCompositionProbe.exe" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib'
+          $hlsl = Get-Content Shaders/LiquidGlassGpu.hlsl -Raw
+          if ($hlsl.Contains(')LGHLSL"')) { throw 'Embedded shader delimiter collision' }
+          Set-Content -Path (Join-Path $dir 'EmbeddedOptics.h') -Value ('static const char kOpticalSource[] = R"LGHLSL(' + $hlsl + ')LGHLSL";') -Encoding utf8
+          $cmd = 'call "' + $vcvars + '" && cl /nologo /EHsc /std:c++17 /W4 tests\native\ShaderCropTest.cpp /Fo:"' + $dir + '\ShaderCropTest.obj" /Fe:"' + $dir + '\ShaderCropTest.exe" d3d11.lib d3dcompiler.lib && cl /nologo /EHsc /std:c++17 /W4 /I"' + $dir + '" experiments\DirectCompositionProbe\main.cpp /Fo:"' + $dir + '\DirectCompositionProbe.obj" /Fe:"' + $dir + '\DirectCompositionProbe.exe" d3d11.lib dxgi.lib dcomp.lib d3dcompiler.lib user32.lib'
           & cmd.exe /d /c $cmd
           if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
           & (Join-Path $dir 'ShaderCropTest.exe')
