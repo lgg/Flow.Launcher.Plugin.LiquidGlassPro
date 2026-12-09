@@ -156,18 +156,24 @@ internal static class RenderingPolicy
         var envelope = verified.Aggregate(display, Union);
         PixelRegion Crop(int pad, PixelRegion limit) => ClipCapture(required.Left, required.Top,
             required.Right - required.Left, required.Bottom - required.Top, pad, limit);
+        bool FitsBudget(PixelRegion region)
+        {
+            var selected = verified.Distinct().Where(output => output.Intersects(region)).ToArray();
+            return selected.Length <= 4 && selected.Sum(output => (long)(output.Right - output.Left) * (output.Bottom - output.Top)) <= 16_000_000 &&
+                IsFrameSizeValid(region.Right - region.Left, region.Bottom - region.Top);
+        }
         var expandedGuard = Crop(guard, envelope);
-        var inner = CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, display);
+        var inner = FitsBudget(expandedGuard) && CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, display);
         if (previous.Contains(inner) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
         var expanded = Crop(padding, envelope);
-        bool crossOutput = IsFrameSizeValid(expanded.Right - expanded.Left, expanded.Bottom - expanded.Top) &&
+        bool crossOutput = FitsBudget(expanded) &&
             CoversDdaRegion(expanded, verified, physical, out _);
         var limit = crossOutput ? envelope : display;
         var padded = crossOutput ? expanded : Crop(padding, display);
         int Down(int x) => (int)Math.Floor(x / (double)tile) * tile;
         int Up(int x) => (int)Math.Ceiling(x / (double)tile) * tile;
         var aligned = Intersect(limit, new PixelRegion(Down(padded.Left), Down(padded.Top), Up(padded.Right), Up(padded.Bottom)));
-        if (aligned.Contains(required) && IsFrameSizeValid(aligned.Right - aligned.Left, aligned.Bottom - aligned.Top) &&
+        if (aligned.Contains(required) && FitsBudget(aligned) &&
             CoversDdaRegion(aligned, verified, physical, out _)) return aligned;
         if (CoversDdaRegion(padded, verified, physical, out _)) return padded;
         return required;

@@ -59,8 +59,8 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         lock (_streamGate)
         {
-            if (epoch != Volatile.Read(ref _epoch) || _streamRequest?.Generation != packet.Generation ||
-                (packet.Result.Snapshot is { } snapshot && !snapshot.Bounds.Contains(_streamRequest.Required)))
+            if (epoch != Volatile.Read(ref _epoch) || _streamRequest is not { } latest || latest.Generation != packet.Generation ||
+                (packet.Result.Snapshot is { } snapshot && !snapshot.Bounds.Contains(latest.Required)))
             { packet.Result.Snapshot?.ReleaseGpu(); return; }
             if (_streamMailbox.Publish(packet, ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
