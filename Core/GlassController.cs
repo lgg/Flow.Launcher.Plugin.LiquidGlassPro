@@ -53,11 +53,16 @@ internal sealed class GlassController : IDisposable
     private IntPtr _lastOpticalMonitor;
     private bool _holdingTransition;
     private double _lastWorkerMs;
-    private readonly CompositionFramePacer _compositionPacer = new();
+    private PresentationPulse? _presentationPulse;
+    private long _lastPulseRequests, _lastPulseCoalesced;
+    private int _pulseTicks;
+    private string _displayRates = "Not sampled", _dwmRate = "Not sampled";
+    private ulong? _lastDwmFrame, _lastDwmRefresh;
+    private long _lastDdaDesktopFrames, _lastDdaAccumulated, _lastDdaTimeouts, _lastDdaPointerOnly, _lastDdaRelevant;
     private readonly Queue<double> _backgroundUpdates = new();
     private readonly Queue<double> _backgroundChanges = new();
     private long _captureGeneration, _snapshotChanges;
-    private DispatcherTimer? _backgroundTimer;
+    private DispatcherTimer? _backgroundTimer; // low-frequency watchdog only
     private DateTimeOffset? _lastSnapshotChangedUtc;
     private string _snapshotDetail = "Not captured yet.";
     private bool _snapshotActive;
@@ -203,6 +208,7 @@ internal sealed class GlassController : IDisposable
             _snapshotOpenPending = _logicalVisible;
             _hwnd = new WindowInteropHelper(win).Handle;
             _physicalOutputs = Win32Interop.GetDisplayRegions();
+            RefreshDisplayRates();
             Trace("ATTACH", $"WPF visible={win.IsVisible}; logical={_logicalVisible}; layered={Win32Interop.IsLayered(_hwnd)}; transparency={win.AllowsTransparency}; renderTier={RenderCapability.Tier >> 16}");
 
             if (win.Content is not Border rootBorder)
@@ -535,6 +541,7 @@ internal sealed class GlassController : IDisposable
             _lastMonitor = IntPtr.Zero;
             ClearDdaCache("display topology/device changed");
             _physicalOutputs = Win32Interop.GetDisplayRegions();
+            RefreshDisplayRates();
             InvalidateProbe("display topology/device changed");
             _nativeFallback.Clear();
             RefreshCaptureAffinity();
@@ -616,22 +623,27 @@ internal sealed class GlassController : IDisposable
             _snapshotRefreshDueMs, _settings.LiveWindowBackgroundRefresh && !SystemParameters.HighContrast,
             _settings.RefreshFps, _lastSnapshotAttemptMs, now, _consecutiveCaptureFailures);
 
+    private int PulseRate() => Math.Max(15,
+        RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance));
+
     private void HookRenderingLoop()
     {
         if (_renderingHooked) return;
         _backgroundTimer ??= new DispatcherTimer(DispatcherPriority.Background, _window!.Dispatcher)
-        { Interval = TimeSpan.FromMilliseconds(8) };
+        { Interval = TimeSpan.FromMilliseconds(250) };
         _backgroundTimer.Tick -= OnBackgroundTimer;
         _backgroundTimer.Tick += OnBackgroundTimer;
         _backgroundTimer.Start();
-        _compositionPacer.Reset();
         _lastCompositionTime = double.NaN;
+        _presentationPulse = new PresentationPulse(_window!.Dispatcher, OnPresentationPulse, PulseRate(), _journal);
+        _lastPulseRequests = _lastPulseCoalesced = 0;
         CompositionTarget.Rendering += OnCompositionRendering;
         _renderingHooked = true;
     }
 
     private void UnhookRenderingLoop()
     {
+        _presentationPulse?.Dispose(); _presentationPulse = null;
         if (_backgroundTimer != null) { _backgroundTimer.Stop(); _backgroundTimer.Tick -= OnBackgroundTimer; }
         if (!_renderingHooked) return;
         CompositionTarget.Rendering -= OnCompositionRendering;
@@ -641,50 +653,47 @@ internal sealed class GlassController : IDisposable
     private void OnBackgroundTimer(object? sender, EventArgs e)
     {
         if (_disposed || !_logicalVisible || _window?.IsVisible != true) return;
-        DrainDdaStream();
-        // Keep reporting zero FPS and pending worker age even when no frame is presented.
-        UpdateFpsSample();
-        // The timer schedules capture independently, not another WPF present.
-        // CompositionTarget.Rendering is the sole periodic optical presenter.
-        if (!CanCapture && !_snapshotOpenPending && SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds) &&
-            _pixelWidth > 1 && _pixelHeight > 1 && _lastMonitor != IntPtr.Zero)
+        // A failed native timer must not permanently stop presentation.
+        if (_presentationPulse?.IsStopped != false)
         {
-            var region = new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight);
-            string reason = _snapshotRefreshPending ? _snapshotRefreshReason : "live auto-refresh";
-            _snapshotRefreshPending = false;
-            BeginSnapshotCapture(_lastMonitor, region, reason);
+            _presentationPulse?.Dispose();
+            _presentationPulse = new PresentationPulse(_window.Dispatcher, OnPresentationPulse, PulseRate(), _journal);
+            _lastPulseRequests = _lastPulseCoalesced = 0;
         }
+        UpdateFpsSample();
     }
 
     private void OnCompositionRendering(object? sender, EventArgs e)
     {
-        if (_disposed || !_attached || !_logicalVisible || _window is null || !_window.IsVisible)
-        {
-            UnhookRenderingLoop();
-            return;
-        }
-
+        if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true) return;
         double compositionMs = e is RenderingEventArgs rendering ? rendering.RenderingTime.TotalMilliseconds : _frameClock.Elapsed.TotalMilliseconds;
         _compositionTicks++;
-        if (compositionMs == _lastCompositionTime) { _compositionDuplicates++; return; }
-        _lastCompositionTime = compositionMs;
+        if (compositionMs == _lastCompositionTime) _compositionDuplicates++;
+        else _lastCompositionTime = compositionMs;
+    }
+
+    private void OnPresentationPulse()
+    {
+        if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true) return;
+        _pulseTicks++;
+        _presentationPulse?.SetRate(PulseRate());
+        if (!RefreshPhysicalGeometry()) return;
         DrainDdaStream();
-        bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(_frameClock.Elapsed.TotalMilliseconds);
+        double now = _frameClock.Elapsed.TotalMilliseconds;
+        bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(now);
         bool ddaDue = !_ddaAttempted && _ddaProbe == null && !_ddaVerified && _settings.ExperimentalDdaExclusion &&
             _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 && _insideVerifiedMonitor &&
             _usingGpuPath && _allowDirectCapture && _captureProbe == null && !CanCapture && !SystemParameters.HighContrast &&
-            _ddaRetry.Ready(_frameClock.Elapsed.TotalMilliseconds);
-        if (!CanCapture && !_snapshotActive && !_forceNextRender && !_geometryDirty && !refreshDue && !ddaDue)
-        { _compositionIdle++; return; }
-
-        // Optical FPS is independent of the slower background refresh schedule.
+            _ddaRetry.Ready(now);
+        bool requested = refreshDue || _forceNextRender || _geometryDirty || ddaDue;
+        if (!CanCapture && !_snapshotActive && !requested)
+        { _compositionIdle++; UpdateFpsSample(); return; }
         int fps = RenderingPolicy.EffectiveFps(_settings.RefreshFps, _usingGpuPath, _gpuRenderer.HasPendingLuminance);
-        if (!_compositionPacer.ShouldPresent(compositionMs, fps,
-            refreshDue || _forceNextRender || _geometryDirty || ddaDue))
-        { _compositionPaced++; return; }
+        if (!RenderingPolicy.ShouldRender(fps, requested && fps == 0, now - _lastRenderMs))
+        { _compositionPaced++; UpdateFpsSample(); return; }
         _compositionRendered++;
         long started = Stopwatch.GetTimestamp();
-        try { RenderFrameNow(); }
+        try { RenderFrameNow(geometryCurrent: true); }
         finally
         {
             double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -1433,9 +1442,35 @@ internal sealed class GlassController : IDisposable
         }
     }
 
+    private void RefreshDisplayRates()
+    {
+        _displayRates = Win32Interop.DescribeDisplayModes();
+        _lastDwmFrame = _lastDwmRefresh = null;
+        Trace("DISPLAY-RATE", _displayRates);
+    }
+
+    private void SampleDwm(double seconds)
+    {
+        if (!Win32Interop.TryGetDwmTiming(out var sample))
+        { _dwmRate = "DWM timing unavailable"; _lastDwmFrame = _lastDwmRefresh = null; return; }
+        double composeHz = sample.ComposeDenominator == 0 ? 0 : (double)sample.ComposeNumerator / sample.ComposeDenominator;
+        double refreshHz = sample.RefreshDenominator == 0 ? 0 : (double)sample.RefreshNumerator / sample.RefreshDenominator;
+        string frameRate = _lastDwmFrame is ulong frame && sample.Frame >= frame ? ((sample.Frame - frame) / seconds).ToString("F1") : "n/a";
+        string refreshRate = _lastDwmRefresh is ulong refresh && sample.Refresh >= refresh ? ((sample.Refresh - refresh) / seconds).ToString("F1") : "n/a";
+        _lastDwmFrame = sample.Frame; _lastDwmRefresh = sample.Refresh;
+        _dwmRate = $"system compose nominal={composeHz:F1}Hz; refresh nominal={refreshHz:F1}Hz; frame counter/s={frameRate}; refresh counter/s={refreshRate}";
+    }
+
     private void ResetPacingCounters()
     {
-        _compositionTicks = _compositionDuplicates = _compositionIdle = _compositionPaced = _compositionRendered = 0;
+        _compositionTicks = _compositionDuplicates = _compositionIdle = _compositionPaced = _compositionRendered = _pulseTicks = 0;
+        _lastPulseRequests = _presentationPulse?.Requests ?? 0;
+        _lastPulseCoalesced = _presentationPulse?.Coalesced ?? 0;
+        _lastDdaDesktopFrames = _backgroundCapture.DdaDesktopFrames;
+        _lastDdaAccumulated = _backgroundCapture.DdaAccumulatedFrames;
+        _lastDdaTimeouts = _backgroundCapture.DdaTimeouts;
+        _lastDdaPointerOnly = _backgroundCapture.DdaPointerOnly;
+        _lastDdaRelevant = _backgroundCapture.DdaRelevantFrames;
         _renderNoChange = _renderDeferredCount = _renderHoldCount = 0;
         _renderWallSum = _renderWallMax = 0;
         _lastStreamPolls = _backgroundCapture.StreamSamples;
@@ -1449,8 +1484,11 @@ internal sealed class GlassController : IDisposable
         if (now - _fpsStart < 1000) return;
         double seconds = (now - _fpsStart) / 1000;
         _presentedFps = _fpsFrames / seconds;
-        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}";
+        SampleDwm(seconds);
+        _lastPacingSample = $"callbacks={_compositionTicks / seconds:F1}/s; unique={(_compositionTicks - _compositionDuplicates) / seconds:F1}/s; duplicate={_compositionDuplicates}; pulse requests={((_presentationPulse?.Requests ?? 0) - _lastPulseRequests) / seconds:F1}/s; pulse UI={_pulseTicks / seconds:F1}/s; coalesced={(_presentationPulse?.Coalesced ?? 0) - _lastPulseCoalesced}; idle={_compositionIdle}; paced={_compositionPaced}; render={_compositionRendered}; noChange={_renderNoChange}; deferred={_renderDeferredCount}; hold={_renderHoldCount}; UI render avg={(_compositionRendered == 0 ? 0 : _renderWallSum / _compositionRendered):F2}ms; max={_renderWallMax:F2}ms; DDA polls={(_backgroundCapture.StreamSamples - _lastStreamPolls) / seconds:F1}/s; produced={(_backgroundCapture.StreamProduced - _lastStreamProduced) / seconds:F1}/s; mailbox drops={_backgroundCapture.StreamDropped - _lastStreamDropped}";
         Trace("PACING", _lastPacingSample);
+        Trace("DWM", _dwmRate);
+        Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
         ResetPacingCounters();
         _fpsFrames = 0;
         _fpsStart = now;
@@ -1517,6 +1555,9 @@ internal sealed class GlassController : IDisposable
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",
+            $"Display modes: {_displayRates}",
+            $"DWM timing: {_dwmRate}",
+            $"DXGI native acquisitions: desktop={_backgroundCapture.DdaDesktopFrames}; accumulated={_backgroundCapture.DdaAccumulatedFrames}; timeouts={_backgroundCapture.DdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly}; relevant={_backgroundCapture.DdaRelevantFrames}",
             $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
             $"GPU error: {(_gpuError.Length > 0 ? _gpuError : _gpuRenderer.LastFailure)}",
             $"WPF shader error: {_fallbackShaderError}",

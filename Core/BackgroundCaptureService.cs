@@ -27,6 +27,11 @@ internal sealed class BackgroundCaptureService : IDisposable
     private readonly LatestFrameMailbox<DdaStreamPacket> _streamMailbox = new();
     private static void ReleasePacket(DdaStreamPacket packet) => packet.Result.Snapshot?.ReleaseGpu();
     private long _streamSamples, _streamProduced, _streamDropped;
+    internal long DdaDesktopFrames => _dda.DesktopFrames;
+    internal long DdaAccumulatedFrames => _dda.AccumulatedFrames;
+    internal long DdaTimeouts => _dda.Timeouts;
+    internal long DdaPointerOnly => _dda.PointerOnly;
+    internal long DdaRelevantFrames => _dda.RelevantFrames;
     internal long StreamSamples => Interlocked.Read(ref _streamSamples);
     internal long StreamProduced => Interlocked.Read(ref _streamProduced);
     internal long StreamDropped => Interlocked.Read(ref _streamDropped);

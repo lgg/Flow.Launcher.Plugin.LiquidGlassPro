@@ -35,6 +35,12 @@ internal sealed class DdaDesktopCapture
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private long _revision, _outputRevision;
+    private long _desktopFrames, _accumulatedFrames, _timeouts, _pointerOnly, _relevantFrames;
+    internal long DesktopFrames => Interlocked.Read(ref _desktopFrames);
+    internal long AccumulatedFrames => Interlocked.Read(ref _accumulatedFrames);
+    internal long Timeouts => Interlocked.Read(ref _timeouts);
+    internal long PointerOnly => Interlocked.Read(ref _pointerOnly);
+    internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
     private string _lastKey = "";
     private readonly object _poolGate = new();
     private readonly List<ID3D11Texture2D> _pool = new();
@@ -112,12 +118,22 @@ internal sealed class DdaDesktopCapture
     {
         accumulated = 0;
         var res = output.Duplication.AcquireNextFrame(0, out var info, out var resource);
-        if (res == Vortice.DXGI.ResultCode.WaitTimeout) { resource?.Dispose(); return output.Texture != null; }
+        if (res == Vortice.DXGI.ResultCode.WaitTimeout)
+        { Interlocked.Increment(ref _timeouts); resource?.Dispose(); return output.Texture != null; }
         if (!res.Success) { resource?.Dispose(); throw new InvalidOperationException($"DXGI AcquireNextFrame failed: {res}"); }
         try
         {
             if (resource == null) throw new InvalidOperationException("DXGI returned no desktop resource.");
-            if (output.Texture != null && info.LastPresentTime == 0) return true;
+            if (info.LastPresentTime == 0)
+            {
+                Interlocked.Increment(ref _pointerOnly);
+                if (output.Texture != null) return true;
+            }
+            else
+            {
+                Interlocked.Increment(ref _desktopFrames);
+                Interlocked.Add(ref _accumulatedFrames, info.AccumulatedFrames);
+            }
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
             int width = output.Bounds.Right - output.Bounds.Left, height = output.Bounds.Bottom - output.Bounds.Top;
             if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
@@ -131,7 +147,11 @@ internal sealed class DdaDesktopCapture
                 _context!.CopySubresourceRegion(output.Texture, 0, 0, 0, 0, frame, 0, new Box(0, 0, 0, width, height, 1));
                 relevant = true;
             }
-            if (relevant) output.Revision = ++_outputRevision;
+            if (relevant)
+            {
+                output.Revision = ++_outputRevision;
+                Interlocked.Increment(ref _relevantFrames);
+            }
             accumulated = info.AccumulatedFrames;
             return true;
         }
