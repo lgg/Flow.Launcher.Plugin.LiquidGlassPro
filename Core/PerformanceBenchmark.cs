@@ -19,12 +19,28 @@ internal sealed class PerformanceBenchmark
     private bool _fallback;
     internal void MarkFallback() => _fallback = true;
     internal int Index { get; private set; }
+    internal bool Paused { get; private set; }
+    internal double MeasuredSeconds => _seconds;
+    internal void Pause() => Paused = true;
+    internal void Resume(double now) { Paused = false; StartedAt = now; }
+    internal int WarmupRemaining(double now) => (int)Math.Ceiling(Math.Clamp((5000 - (now - StartedAt)) / 1000, 0, 5));
+    internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, 20 - _seconds));
+    internal int Remaining(double now) => (Modes.Length - Index - 1) * 25 + MeasurementRemaining + WarmupRemaining(now);
+    internal enum QueryAction { Wait, Pause, Resume, Continue, Cancel }
+    internal static QueryAction DecideQuery(bool visible, bool matches, bool paused, bool awaiting, bool expired)
+    {
+        if (!visible) return QueryAction.Pause;
+        if (matches) return paused ? QueryAction.Resume : QueryAction.Continue;
+        if (awaiting) return expired ? QueryAction.Cancel : QueryAction.Wait;
+        return paused ? QueryAction.Wait : QueryAction.Cancel;
+    }
+    internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
     internal Mode Current => Modes[Index];
     internal PerformanceBenchmark(double now) => StartedAt = now;
     internal bool Add(double now, double seconds, int optical, int accepted, (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals)
     {
-        if (now - StartedAt - seconds * 1000 < 5000) return false;
+        if (Paused || seconds <= 0 || !double.IsFinite(seconds) || now - StartedAt - seconds * 1000 < 5000) return false;
         _seconds += seconds; _optical += optical; _accepted += accepted;
         if (intervals.Count > 0)
         {

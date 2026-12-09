@@ -46,6 +46,20 @@ internal static class Program
         host.Arrange(new Rect(0, 0, 700, 479));
         Check(image.ActualHeight == 479 && host.DesiredSize.Height == 479, "Source replacement does not change layout");
 
+        var countdown = new TextBlock { Text = "1/7 · baseline · warmup 5s" };
+        var overlay = new ZeroLayoutBackdropLayer
+        {
+            Child = new Border { Child = countdown, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom },
+            IsHitTestVisible = false
+        };
+        Panel.SetZIndex(overlay, 10);
+        host.Children.Add(overlay);
+        host.Measure(new Size(700, double.PositiveInfinity)); host.Arrange(new Rect(0, 0, 700, 479));
+        Check(host.DesiredSize.Height == 479 && !overlay.IsHitTestVisible, "Benchmark overlay does not resize or intercept input");
+        countdown.Text = new string('x', 500);
+        host.InvalidateMeasure(); host.Measure(new Size(700, double.PositiveInfinity));
+        Check(host.DesiredSize.Height == 479 && host.DesiredSize.Width == 700, "Countdown text cannot change benchmark geometry");
+        host.Children.Remove(overlay);
         const int busy = unchecked((int)0x800401D0);
         int attempts = 0, waits = 0;
         Task Wait(int _, CancellationToken token) { waits++; token.ThrowIfCancellationRequested(); return Task.CompletedTask; }

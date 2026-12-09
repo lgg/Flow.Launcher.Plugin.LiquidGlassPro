@@ -78,12 +78,23 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 150,
             action: () => { ShowDiagnostics(); return false; });
 
+        string benchmarkQuery = $"{(string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword)} benchmark";
         AddResult(results, term,
-            title: "Run / stop performance benchmark",
-            subtitle: "Seven automatic DXGI configurations; 5s warmup + 20s each; leave launcher open and stationary",
+            title: "Performance benchmark",
+            subtitle: "Enter: start / stop · Esc: pause · keep window stationary",
             keywords: "benchmark bench",
             score: 160,
-            action: () => { _controller?.StartBenchmark(); return false; });
+            action: () => { _controller?.StartBenchmark(benchmarkQuery); return false; });
+        if (term is "benchmark" or "bench")
+            return results.Where(result => result.Title == "Performance benchmark").ToList();
+        if (term == "benchmark stop")
+        {
+            return new List<Result> { new Result
+            {
+                Title = "Stop performance benchmark", SubTitle = "Restore original settings", IcoPath = IconPath, Score = 160,
+                Action = _ => { _controller?.StopBenchmark(); return false; }
+            }};
+        }
 
         AddResult(results, term,
             title: "Retry renderer",
