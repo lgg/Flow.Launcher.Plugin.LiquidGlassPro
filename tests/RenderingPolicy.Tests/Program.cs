@@ -420,13 +420,24 @@ pausedBench.Resume(100000);
 Check(pausedBench.Index == 0 && pausedBench.MeasurementRemaining == 19 && pausedBench.WarmupRemaining(100000) == 5, "Resume keeps stage progress and rewarms");
 Check(!pausedBench.Add(104000, 1, 999, 999, (1,1,1,1,0,0)) && pausedBench.MeasuredSeconds == 1, "Resume warmup excluded");
 Check(!pausedBench.Add(106000, 1, 50, 40, (50,16,20,33,1,0)) && pausedBench.MeasuredSeconds == 2, "Resume continues measured time");
+pausedBench.RestartStage(110000);
+Check(pausedBench.Index == 0 && pausedBench.MeasuredSeconds == 0 && pausedBench.MeasurementRemaining == 20 && pausedBench.WarmupRemaining(110000) == 5, "Relocation restarts only incomplete stage");
+var movedBench = new PerformanceBenchmark(0);
+for (int i = 6; i <= 25; i++) movedBench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0));
+movedBench.CompleteStage();
+movedBench.Advance(25000);
+movedBench.Add(31000, 1, 40, 35, (40,16,20,33,1,0));
+movedBench.MarkFallback();
+movedBench.Pause();
+movedBench.RestartStage(32000);
+Check(movedBench.Paused && movedBench.Index == 1 && movedBench.MeasuredSeconds == 0 && movedBench.Summary().Contains("async fallback=False"), "Relocation preserves completed stage index and clears partial data");
 Check(PerformanceBenchmark.MatchesQuery(" LG benchmark ", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("lg be", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("", "lg benchmark"), "Exact active command detects query erasure");
 Check(PerformanceBenchmark.DecideQuery(false, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Hidden query clearing pauses instead of cancelling");
 Check(PerformanceBenchmark.DecideQuery(true, false, true, false, false) == PerformanceBenchmark.QueryAction.Wait, "Reopen with cleared query remains paused");
 Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen on same query resumes");
-Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Cancel, "Erasing visible active query cancels");
+Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Erasing visible active query pauses");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, true, false) == PerformanceBenchmark.QueryAction.Wait &&
     PerformanceBenchmark.DecideQuery(true, false, false, true, true) == PerformanceBenchmark.QueryAction.Cancel, "Canonical query selection has bounded wait");
 Check(CommandRoute.Parse("settings").Scope == CommandScope.Settings && CommandRoute.Parse("settings ddadirect on").Term == "ddadirect on" &&
@@ -435,7 +446,7 @@ Check(CommandRoute.Parse(" test   benchmark full repeat ").Scope == CommandScope
     CommandRoute.Parse("test benchmark full repeat").Term == "benchmark full repeat" &&
     CommandRoute.Parse("benchmark").Scope == CommandScope.Legacy && CommandRoute.Parse("").Scope == CommandScope.Root, "Test namespace and legacy compatibility");
 var repeatedBench = new PerformanceBenchmark(0, 2);
-Check(repeatedBench.TotalStages == 14 && repeatedBench.Remaining(0) == 350, "Two-cycle duration and stage count");
+Check(repeatedBench.TotalStages == 16 && repeatedBench.Remaining(0) == 400, "Two-cycle duration and stage count");
 for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
 {
     double start = repeatedBench.StartedAt;
@@ -444,10 +455,18 @@ for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
         repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
     repeatedBench.CompleteStage();
     bool advanced = repeatedBench.Advance(start + 25000);
-    if (stage == 6) Check(repeatedBench.Current.Name == "async+crop+direct", "Second cycle reverses order");
-    Check(advanced == (stage < 13), "Repeated run advances exact stage count");
+    if (stage == 7) Check(repeatedBench.Current.Name == "crop+direct+singlepoll", "Second cycle reverses order");
+    Check(advanced == (stage < 15), "Repeated run advances exact stage count");
 }
 Check(repeatedBench.Recommendation().Contains("Recommended (not applied): direct"), "Complete repeated benchmark recommends best measured configuration");
+var winningChoice = repeatedBench.BestChoice();
+Check(winningChoice != null && winningChoice.Mode.Name == "direct", "Structured choice matches benchmark ranking");
+var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll = true };
+winningChoice!.Mode.ApplyTo(recommendedSettings, winningChoice.Sources);
+Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll, "Apply exact measured flags without automatic crop");
+Check(new PerformanceBenchmark(0).BestChoice() == null, "Incomplete benchmark has no applicable choice");
+Check(double.IsPositiveInfinity(RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, true)) &&
+    RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, false) == 8, "Single poll disables only intermediate retries");
 string historyRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lg-bench-" + Guid.NewGuid().ToString("N"));
 try
 {

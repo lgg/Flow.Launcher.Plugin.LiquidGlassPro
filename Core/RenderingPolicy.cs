@@ -191,8 +191,8 @@ internal static class RenderingPolicy
         return outputs.Length <= 4 && outputs.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) <= 16_000_000;
     }
 
-    internal static double DdaRetryDeadline(double nominal, double now, double interval, double sinceProducedMs, bool regularPoll) =>
-        regularPoll ? NextEmptyDdaPoll(nominal, now, interval, sinceProducedMs) : double.PositiveInfinity;
+    internal static double DdaRetryDeadline(double nominal, double now, double interval, double sinceProducedMs, bool regularPoll, bool singlePoll = false) =>
+        regularPoll && !singlePoll ? NextEmptyDdaPoll(nominal, now, interval, sinceProducedMs) : double.PositiveInfinity;
 
     internal static int BlurTargetSize(int size, float radius) =>
         radius >= 8f ? Math.Max(1, (size + 1) / 2) : size;

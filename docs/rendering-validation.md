@@ -107,3 +107,9 @@ Manual hardware results are required before claiming DisplayLink compatibility.
 
 - Run at 60 FPS over the moving test page; compare `PACING` pulse requests, pulse UI, unique WPF callbacks and submitted optical frames. `DWM` reports system-wide timing, `DISPLAY-RATE` reports display modes, `DDA-INPUT` counts actual native acquisitions, accumulated frames, timeouts, pointer-only and relevant frames. Do not equate any of these with physically displayed plugin frames.
 - Move quickly across already verified outputs, including one-pixel edge strips in the physical desktop gap. Verify the padded region stays stable during small movements; old geometry is discarded and refreshed. Confirm no previous-opening image is shown. Compare surface allocations and cache hits after resizing and reopening. Cross-display transition hold is capped at 150 ms for nonmatching monitors. Verify high contrast and disabled mode still stop the live path.
+
+## Resumable benchmark and measured recommendation
+
+- Pause during warmup or measurement; reopen or retype the original command. Verify completed stages and measured seconds are retained, and warmup restarts. Move the window and verify only the incomplete stage is repeated; relocation prevents automatic ranking. A different display or size must wait for compatible geometry.
+- Complete a comparable run; verify the Apply recommended configuration and View benchmark report results appear without changing the query manually. Select Apply and restart Flow; verify exactly the measured capture flags persist, with optical appearance unchanged. Incomplete, relocated or all-fallback runs must not offer Apply.
+- Compare crop+direct against crop+direct+singlepoll using the same moving background. Check optical/accepted rates, source age, long intervals and gate skips; single poll must not change shader output or fallback requirements.

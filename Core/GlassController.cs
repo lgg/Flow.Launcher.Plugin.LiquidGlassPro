@@ -119,11 +119,24 @@ internal sealed class GlassController : IDisposable
     private string _benchmarkQuery = "", _benchmarkStatus = "";
     private bool _benchmarkAwaitingQuery;
     private double _benchmarkQueryDeadline;
-    private PixelRegion _benchmarkWindow;
+    private PixelRegion _benchmarkWindow, _benchmarkStageWindow, _benchmarkMonitorBounds;
+    private double _benchmarkDpi;
+    private bool _benchmarkRelocated;
     private long _liveAcceptedTotal, _lastLiveAcceptedTotal;
     private string _benchmarkReport = "Not run";
     private string _lastCompletedBenchmark = "No completed benchmark.";
     internal string LastCompletedBenchmark => _lastCompletedBenchmark;
+    private PerformanceBenchmark.Choice? _benchmarkChoice;
+    internal PerformanceBenchmark.Choice? BenchmarkChoice => Volatile.Read(ref _benchmarkChoice);
+    internal bool TryApplyBenchmarkChoice(PerformanceBenchmark.Choice choice, PluginSettings settings)
+    {
+        if (_benchmark != null || !ReferenceEquals(BenchmarkChoice, choice)) return false;
+        choice.Mode.ApplyTo(settings, choice.Sources);
+        Volatile.Write(ref _benchmarkChoice, null);
+        _benchmarkStatus = "Recommended configuration applied";
+        Trace("BENCHMARK", $"Applied measured configuration: {choice.Mode.Name}");
+        return true;
+    }
     private bool _benchmarkFull;
     private long _opticalSettingsRevision;
     private DispatcherDelayProbe? _dispatcherProbe;
@@ -198,7 +211,7 @@ internal sealed class GlassController : IDisposable
         _journal.Write(category, $"g={_captureGeneration} hwnd=0x{_hwnd.ToInt64():X} {detail}");
 
     private void LogSettings(string reason) =>
-        Trace("SETTINGS", $"{reason}: enabled={_settings.Enabled}; source={_settings.BackgroundSource}; dda={_settings.ExperimentalDdaExclusion}; adapterTrial={_settings.DdaAdapterWideTrial}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}; auto={_settings.LiveWindowBackgroundRefresh}; fps={_settings.RefreshFps}; preset={_settings.Preset}; mode={_settings.StyleMode}; blur={_settings.BlurRadius}; refraction={_settings.RefractionStrength}; dispersion={_settings.EdgeDispersion}; sweep={_settings.MirrorSweep}; adaptive={_settings.AdaptiveContrast}");
+        Trace("SETTINGS", $"{reason}: enabled={_settings.Enabled}; source={_settings.BackgroundSource}; dda={_settings.ExperimentalDdaExclusion}; adapterTrial={_settings.DdaAdapterWideTrial}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; singlePoll={_settings.DdaSinglePoll}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}; auto={_settings.LiveWindowBackgroundRefresh}; fps={_settings.RefreshFps}; preset={_settings.Preset}; mode={_settings.StyleMode}; blur={_settings.BlurRadius}; refraction={_settings.RefractionStrength}; dispersion={_settings.EdgeDispersion}; sweep={_settings.MirrorSweep}; adaptive={_settings.AdaptiveContrast}");
 
     private static string DescribeMonitor(IntPtr monitor) =>
         Win32Interop.TryGetMonitorInfo(monitor, out var info)
@@ -1318,7 +1331,7 @@ internal sealed class GlassController : IDisposable
             _ddaCompact = compact;
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
-                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact);
+                eligible, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision, _settings.DdaWait, compact, _settings.DdaSinglePoll);
             if (_backgroundCapture.UpdateDdaStream(request))
             {
                 _snapshotRefreshPending = false;
@@ -1776,7 +1789,16 @@ internal sealed class GlassController : IDisposable
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_disposed) return;
-            if (_benchmark != null) { CancelBenchmark("stopped by user", true); return; }
+            if (_benchmark != null)
+            {
+                if (!PerformanceBenchmark.MatchesQuery(query, _benchmarkQuery))
+                {
+                    _api.ShowMsgError("Liquid Glass Pro", "A benchmark is already in progress. Resume it or explicitly stop it before starting another profile.");
+                    return;
+                }
+                SelectBenchmarkQuery();
+                return;
+            }
             _benchmarkQuery = query;
             if (!EnsureBenchmarkUi())
             {
@@ -1789,21 +1811,55 @@ internal sealed class GlassController : IDisposable
                 _api.ShowMsgError("Liquid Glass Pro", _benchmarkStatus);
                 return;
             }
+            Volatile.Write(ref _benchmarkChoice, null);
             _benchmarkOriginal = _settings;
             _benchmark = new PerformanceBenchmark(_frameClock.Elapsed.TotalMilliseconds, cycles, sources);
             _benchmarkFull = full;
-            _benchmarkWindow = default; _benchmarkResults = ""; _benchmarkReport = "Running";
+            _benchmarkWindow = _benchmarkStageWindow = _benchmarkMonitorBounds = default;
+            _benchmarkDpi = 0; _benchmarkRelocated = false; _benchmarkResults = ""; _benchmarkReport = "Running";
             _benchmarkModeApplied = false;
-            _benchmarkAwaitingQuery = true;
-            _benchmarkQueryDeadline = _frameClock.Elapsed.TotalMilliseconds + 3000;
             _benchmarkStatus = "Preparing benchmark…";
-            try { _api.ChangeQuery(query, true); }
-            catch (Exception ex) { CancelBenchmark("could not select benchmark query: " + ex.Message, false); return; }
-            UpdateBenchmarkUi();
+            SelectBenchmarkQuery();
         }));
     }
 
     internal void StopBenchmark() => RunOnUi(() => CancelBenchmark("stopped by user", true));
+
+    internal void RequestBenchmarkPause() => RunOnUi(() => PauseBenchmark("paused by user"));
+
+    internal void RequestBenchmarkResume() => RunOnUi(() =>
+    {
+        if (_benchmark == null)
+        {
+            _api.ShowMsgError("Liquid Glass Pro", "No benchmark to resume.");
+            return;
+        }
+        SelectBenchmarkQuery();
+    });
+
+    private void SelectBenchmarkQuery()
+    {
+        _benchmarkAwaitingQuery = true;
+        _benchmarkQueryDeadline = _frameClock.Elapsed.TotalMilliseconds + 3000;
+        try { _api.ChangeQuery(_benchmarkQuery, true); }
+        catch (Exception ex)
+        {
+            _benchmarkAwaitingQuery = false;
+            PauseBenchmark("could not select benchmark query");
+            Trace("BENCHMARK", ex.Message);
+            return;
+        }
+        UpdateBenchmarkUi();
+    }
+
+    private PixelRegion BenchmarkBounds => new(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight);
+
+    private bool BenchmarkGeometryCompatible(PixelRegion bounds) =>
+        !bounds.IsEmpty && !_sampledMonitorBounds.IsEmpty &&
+        (_benchmarkWindow.IsEmpty ||
+            (_benchmarkWindow.Right - _benchmarkWindow.Left == bounds.Right - bounds.Left &&
+             _benchmarkWindow.Bottom - _benchmarkWindow.Top == bounds.Bottom - bounds.Top &&
+             _benchmarkMonitorBounds == _sampledMonitorBounds && Math.Abs(_benchmarkDpi - _dpiScale) < .001));
 
     private bool EnsureBenchmarkUi()
     {
@@ -1860,18 +1916,19 @@ internal sealed class GlassController : IDisposable
     private bool BenchmarkQueryMatches => _benchmarkQueryBox != null &&
         PerformanceBenchmark.MatchesQuery(_benchmarkQueryBox.Text, _benchmarkQuery);
 
-    private void PauseBenchmark()
+    private void PauseBenchmark(string reason = "window hidden")
     {
         if (_benchmark == null || _benchmark.Paused) return;
         _benchmark.Pause();
         _benchmarkModeApplied = false;
         _benchmarkAwaitingQuery = false;
-        _settings = _benchmarkOriginal!;
-        ResetCompositionClock();
-        _benchmarkStatus = $"Paused · {_benchmark.Index + 1}/{_benchmark.TotalStages} · {_benchmark.MeasurementRemaining}s left in stage";
-        _benchmarkReport = "Paused (window hidden)" + Environment.NewLine + _benchmarkResults;
+        _benchmarkApplying = true;
+        try { UpdateSettings(_benchmarkOriginal!); }
+        finally { _benchmarkApplying = false; }
+        _benchmarkStatus = $"Paused · {_benchmark.Index + 1}/{_benchmark.TotalStages} · {_benchmark.MeasurementRemaining}s left";
+        _benchmarkReport = $"Paused ({reason})" + Environment.NewLine + _benchmarkResults;
         if (_benchmarkLayer != null) _benchmarkLayer.Visibility = Visibility.Collapsed;
-        Trace("BENCHMARK", $"Paused: stage {_benchmark.Index + 1}; measured={_benchmark.MeasuredSeconds:F1}s; original settings restored while hidden.");
+        Trace("BENCHMARK", $"Paused ({reason}): stage {_benchmark.Index + 1}; measured={_benchmark.MeasuredSeconds:F1}s; original settings restored.");
     }
 
     private string _benchmarkResults = "";
@@ -1886,26 +1943,34 @@ internal sealed class GlassController : IDisposable
         {
             var action = PerformanceBenchmark.DecideQuery(visible, matches, benchmark.Paused,
                 _benchmarkAwaitingQuery, now >= _benchmarkQueryDeadline);
-            if (action == PerformanceBenchmark.QueryAction.Pause) PauseBenchmark();
+            if (action == PerformanceBenchmark.QueryAction.Pause) PauseBenchmark(visible ? "query changed" : "window hidden");
             else if (action == PerformanceBenchmark.QueryAction.Cancel)
-                CancelBenchmark(_benchmarkAwaitingQuery ? "benchmark query could not be selected" : "benchmark query changed", true);
+            {
+                _benchmarkAwaitingQuery = false;
+                PauseBenchmark("benchmark query could not be selected");
+            }
             else if (action is PerformanceBenchmark.QueryAction.Resume or PerformanceBenchmark.QueryAction.Continue)
             {
                 _benchmarkAwaitingQuery = false;
-                if (benchmark.Paused)
+                var bounds = BenchmarkBounds;
+                bool compatible = BenchmarkGeometryCompatible(bounds);
+                bool settled = now - _lastMotionMs >= 300;
+                if (!_benchmarkAdvanceQueued && !_benchmarkModeApplied && compatible && settled && (benchmark.Sources || _ddaVerified))
                 {
-                    benchmark.Resume(now);
-                    _benchmarkModeApplied = false;
-                    Trace("BENCHMARK", $"Resuming stage {benchmark.Index + 1}; measured={benchmark.MeasuredSeconds:F1}s retained.");
-                }
-                if (!_benchmarkAdvanceQueued && !_benchmarkModeApplied && (benchmark.Sources || _ddaVerified) && now - _lastMotionMs >= 300)
-                {
+                    if (!_benchmarkStageWindow.IsEmpty && _benchmarkStageWindow != bounds)
+                    {
+                        benchmark.RestartStage(now);
+                        Trace("BENCHMARK", "Position changed; restarting only the incomplete stage.");
+                    }
+                    if (!_benchmarkWindow.IsEmpty && _benchmarkWindow != bounds) _benchmarkRelocated = true;
+                    _benchmarkStageWindow = bounds;
                     ApplyBenchmarkMode();
                     benchmark.Resume(_frameClock.Elapsed.TotalMilliseconds);
                     _benchmarkModeApplied = true;
                 }
                 string step = $"{benchmark.Index + 1}/{benchmark.TotalStages} · {benchmark.Current.Name}";
-                if (!_benchmarkModeApplied) _benchmarkStatus = $"{step} · waiting for DXGI / stable window";
+                if (!compatible) _benchmarkStatus = $"{step} · return to original display and window size";
+                else if (!_benchmarkModeApplied) _benchmarkStatus = $"{step} · waiting for capture / stable window";
                 else if (benchmark.WarmupRemaining(now) > 0) _benchmarkStatus = $"{step} · warmup {benchmark.WarmupRemaining(now)}s";
                 else _benchmarkStatus = $"{step} · {benchmark.MeasurementRemaining}s left · total ~{benchmark.Remaining(now)}s";
                 _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
@@ -1923,9 +1988,7 @@ internal sealed class GlassController : IDisposable
         if (_benchmark == null || _benchmarkOriginal == null) return;
         var mode = _benchmark.Current;
         var temporary = _benchmarkOriginal.Copy();
-        temporary.DdaWait = mode.Wait; temporary.DdaCompact = mode.Crop; temporary.DdaDirect = mode.Direct; temporary.DdaAutoCrop = false;
-        if (_benchmark.Sources) temporary.BackgroundSource = mode.Source;
-        temporary.ExperimentalCompositionPacing = mode.Clock; temporary.ExperimentalAsyncOptical = mode.Async;
+        mode.ApplyTo(temporary, _benchmark.Sources);
         temporary.TraceDispatcherOperations = false;
         _benchmarkApplying = true;
         try { UpdateSettings(temporary); }
@@ -1940,7 +2003,9 @@ internal sealed class GlassController : IDisposable
         int total = _benchmark.TotalStages;
         if (reason == "complete")
         {
-            _benchmarkResults += _benchmark.Recommendation() + Environment.NewLine;
+            var choice = _benchmarkRelocated ? null : _benchmark.BestChoice();
+            Volatile.Write(ref _benchmarkChoice, choice);
+            _benchmarkResults += (_benchmarkRelocated ? "Recommendation unavailable: window position changed; compare stages only if the background workload was equivalent." : _benchmark.Recommendation()) + Environment.NewLine;
             _lastCompletedBenchmark = $"{DateTimeOffset.UtcNow:O}; {typeof(GlassController).Assembly.GetName().Version}; " +
                 $"requested profile={(_benchmarkFull ? "full" : "compact")}; actual window={_benchmarkWindow.Right - _benchmarkWindow.Left}x{_benchmarkWindow.Bottom - _benchmarkWindow.Top}; stages={total}" +
                 Environment.NewLine + _benchmarkResults;
@@ -1950,10 +2015,15 @@ internal sealed class GlassController : IDisposable
         _benchmark = null; _benchmarkOriginal = null; _benchmarkAdvanceQueued = false;
         _benchmarkModeApplied = _benchmarkAwaitingQuery = false;
         _settings = original; ResetCompositionClock();
-        _benchmarkStatus = reason == "complete" ? $"Complete {total}/{total} · lg test last" : $"Stopped · {reason}";
+        _benchmarkStatus = reason == "complete" ? $"Complete {total}/{total} · {(BenchmarkChoice != null ? "apply or view report" : "lg test last")}" : $"Stopped · {reason}";
         _benchmarkReport = _benchmarkStatus + Environment.NewLine + _benchmarkResults;
         Trace("BENCHMARK", $"Finished: {reason}; original settings restored.");
         if (apply) UpdateSettings(original);
+        if (reason == "complete" && BenchmarkVisible && BenchmarkQueryMatches)
+        {
+            try { _api.ChangeQuery(_benchmarkQuery, true); }
+            catch (Exception ex) { Trace("BENCHMARK", $"Result refresh failed: {ex.Message}"); }
+        }
     }
 
     private void RecordBenchmark(double now, double seconds, int optical, int accepted,
@@ -1963,9 +2033,9 @@ internal sealed class GlassController : IDisposable
         if (benchmark == null || benchmark.Paused || !_benchmarkModeApplied || _benchmarkAdvanceQueued ||
             !BenchmarkVisible || !BenchmarkQueryMatches) return;
         if (now - benchmark.StartedAt - seconds * 1000 < 5000) return;
-        var bounds = new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight);
-        if ((!benchmark.Sources && !_ddaVerified) || bounds.IsEmpty || (!_benchmarkWindow.IsEmpty && _benchmarkWindow != bounds) ||
-            now - _lastMotionMs < 300 || seconds > 2.5)
+        var bounds = BenchmarkBounds;
+        if ((!benchmark.Sources && !_ddaVerified) || !BenchmarkGeometryCompatible(bounds) || _benchmarkStageWindow != bounds ||
+            now - _lastMotionMs < Math.Max(300, seconds * 1000) || seconds > 2.5)
         {
             _benchmarkAdvanceQueued = true;
             _window?.Dispatcher.BeginInvoke(new Action(() =>
@@ -1974,11 +2044,14 @@ internal sealed class GlassController : IDisposable
                 _benchmarkAdvanceQueued = false;
                 if (benchmark.Paused) return;
                 if (!BenchmarkVisible) { PauseBenchmark(); return; }
-                CancelBenchmark("unstable window or capture", true);
+                PauseBenchmark("unstable window or capture");
             }));
             return;
         }
-        _benchmarkWindow = bounds;
+        if (_benchmarkWindow.IsEmpty)
+        {
+            _benchmarkWindow = bounds; _benchmarkMonitorBounds = _sampledMonitorBounds; _benchmarkDpi = _dpiScale;
+        }
         if (benchmark.Current.Async && _gpuRenderer.AsyncTrialFailed) benchmark.MarkFallback();
         var active = _displayedSnapshot;
         if (benchmark.Sources && (active?.IsLive != true ||
@@ -1987,7 +2060,7 @@ internal sealed class GlassController : IDisposable
         if (!benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
             (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend)) return;
-        string summary = $"stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage();
+        string summary = $"stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + $"; position={bounds.Left},{bounds.Top}";
         Trace("BENCHMARK", summary);
         _benchmarkResults += summary + Environment.NewLine;
         _benchmarkAdvanceQueued = true;
@@ -1996,7 +2069,7 @@ internal sealed class GlassController : IDisposable
             if (!ReferenceEquals(_benchmark, benchmark)) return;
             _benchmarkAdvanceQueued = false;
             if (!benchmark.Advance(_frameClock.Elapsed.TotalMilliseconds)) CancelBenchmark("complete", BenchmarkVisible);
-            else _benchmarkModeApplied = false;
+            else { _benchmarkModeApplied = false; _benchmarkStageWindow = default; }
         }));
     }
 
@@ -2071,7 +2144,7 @@ internal sealed class GlassController : IDisposable
             $"Detail: {_backendDetail}",
             $"Benchmark: {_benchmarkReport}",
             $"Last completed benchmark: {Environment.NewLine}{_lastCompletedBenchmark}",
-            $"Capture source selection: {_settings.BackgroundSource}; active={_displayedSnapshot?.Backend ?? _gpuRenderer.CaptureBackend}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}",
+            $"Capture source selection: {_settings.BackgroundSource}; active={_displayedSnapshot?.Backend ?? _gpuRenderer.CaptureBackend}; ddafast={_settings.AllDdaOptimizations}; ddawait={_settings.DdaWait}; ddacrop={_settings.DdaCompact}; autoCrop={_settings.DdaAutoCrop}; singlePoll={_settings.DdaSinglePoll}; ddadirect={_settings.DdaDirect}; asyncgpu={_settings.ExperimentalAsyncOptical}; compclock={_settings.ExperimentalCompositionPacing}; uiprof={_settings.TraceDispatcherOperations}",
             $"Capture exclusion: {_excludeFromCaptureOk}; {_affinityDetail}",
             $"Experimental DXGI exclusion: enabled {_settings.ExperimentalDdaExclusion}; attempted {_ddaAttempted}; probing {_ddaProbe != null}; marker exclusion passed {_ddaVerified}; active {_displayedSnapshot?.IsDda == true}; {_ddaDetail}",
             $"DXGI retry: failures {_ddaRetry.Failures}/{DdaProbeRetry.MaximumFailures}; blocked {_ddaAttempted && !_ddaVerified && _ddaProbe == null}; cooldown/stability wait {_ddaRetry.WaitMs(now):F0}ms; gate {_lastDdaBlocked}; cached actual outputs {_verifiedDdaOutputs.Count}/{_physicalOutputs.Length}; eligible {EligibleDdaOutputs().Length}/{_physicalOutputs.Length}; adapter trial={DdaTrialEnabled}; proof device={_ddaProofDeviceGeneration}",
