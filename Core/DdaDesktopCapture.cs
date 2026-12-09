@@ -160,6 +160,13 @@ internal sealed class DdaDesktopCapture
                         if (ms >= 4 && ms <= 100) output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? ms : .8 * output.SourceIntervalMs + .2 * ms;
                     }
                     output.LastPresentQpc = present;
+                    if (!MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
+                    {
+                        // A desktop update outside this crop does not make a new ROI frame.
+                        retained = true;
+                    }
+                    else
+                    {
                     StageIs("direct ROI copy");
                     long copyStart = Stopwatch.GetTimestamp();
                     using var frame = resource.QueryInterface<ID3D11Texture2D>();
@@ -188,6 +195,7 @@ internal sealed class DdaDesktopCapture
                     }
                     finally { if (!transferred) Recycle(texture,generation,w,h); }
                     _copyTimes.Add(Stopwatch.GetElapsedTime(copyStart).TotalMilliseconds);
+                    }
                 }
                 retained = true;
             }
@@ -331,6 +339,29 @@ internal sealed class DdaDesktopCapture
         Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
         Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
     };
+
+    private static unsafe bool MetadataMayAffectRoi(OutputState output, uint metadataBytes, PixelRegion roi)
+    {
+        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return true;
+        int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
+        int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
+        if (output.Moves.Length < maxMoves) output.Moves = new OutduplMoveRect[maxMoves];
+        if (output.Dirty.Length < maxDirty) output.Dirty = new RawRect[maxDirty];
+        if (!output.Duplication.GetFrameMoveRects((uint)(output.Moves.Length * sizeof(OutduplMoveRect)), output.Moves, out uint moveBytes).Success ||
+            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return true;
+        if (moveBytes % sizeof(OutduplMoveRect) != 0 || dirtyBytes % sizeof(RawRect) != 0) return true;
+        int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
+        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty == 0 || moves + dirty > 64) return true;
+        var local = new PixelRegion(0,0,output.Bounds.Right-output.Bounds.Left,output.Bounds.Bottom-output.Bounds.Top);
+        var interest = new PixelRegion(roi.Left-output.Bounds.Left,roi.Top-output.Bounds.Top,roi.Right-output.Bounds.Left,roi.Bottom-output.Bounds.Top);
+        for (int i=0;i<moves+dirty;i++)
+        {
+            var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i-moves];
+            var part = new PixelRegion(rect.Left,rect.Top,rect.Right,rect.Bottom);
+            if (part.IsEmpty || !local.Contains(part) || part.Intersects(interest)) return true;
+        }
+        return false;
+    }
 
     private unsafe bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, uint metadataBytes, PixelRegion interest, out bool relevant)
     {

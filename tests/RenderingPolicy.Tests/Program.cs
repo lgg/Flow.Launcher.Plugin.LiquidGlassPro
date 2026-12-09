@@ -322,6 +322,9 @@ Check(RenderingPolicy.FitSnapshotCrop(new PixelRegion(0, 0, 700, 479), 24, new P
 Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, false) == 1000.0 / 30, "Static stable desktop reduces capture polling");
 Check(RenderingPolicy.AdaptiveDdaInterval(60, 700, 10, false) == 1000.0 / 60 && RenderingPolicy.AdaptiveDdaInterval(60, 700, 500, true) == 1000.0 / 60, "Movement and first frame retain full polling cadence");
 Check(RenderingPolicy.AdaptiveDdaInterval(15, 700, 500, false) == 1000.0 / 15, "Adaptive polling respects lower preset");
+Check(RenderingPolicy.CanDirectDdaRoi(adjacentA, edgeWindow), "Small contained ROI is eligible");
+Check(!RenderingPolicy.CanDirectDdaRoi(adjacentA, adjacentA) && !RenderingPolicy.CanDirectDdaRoi(adjacentA, new PixelRegion(1850,200,2000,400)), "Full output and seam use compositor");
+Check(!RenderingPolicy.CanWarmDdaFrame(adjacentB, new PixelRegion(100,100,500,500), trialScope, 0), "Distant outputs do not warm");
 Check(RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, firstCrossing, trialScope, 0), "Warm only inactive eligible outputs");
 Check(!RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, new[] { adjacentA }, 0) && !RenderingPolicy.CanWarmDdaFrame(adjacentB, edgeWindow, trialScope, 3), "Ineligible and repeatedly unavailable outputs are not warmed");
 Check(RenderingPolicy.CanReusePrivateOptical(true, false, false, false, false, false, 0.1f, 0.1f), "Unchanged deferred optical frame is reused");
@@ -475,6 +478,12 @@ try
 {
     Check(BenchmarkHistory.Save(historyRoot, "completed test") && BenchmarkHistory.Load(historyRoot) == "completed test", "Completed report persists independently");
     Check(BenchmarkHistory.Save(historyRoot, "next complete") && BenchmarkHistory.Load(historyRoot) == "next complete", "Completed report replaced atomically");
+    var export = new BenchmarkHistory.Export(1, DateTimeOffset.UtcNow, "test", "compact", 500, 500, 1, false,
+        "test recommendation", System.Diagnostics.Stopwatch.Frequency, movedBench.Measurements);
+    Check(BenchmarkHistory.SaveExport(historyRoot, export) &&
+        System.IO.File.ReadAllText(System.IO.Path.Combine(historyRoot, "last-benchmark.csv")).Contains("displayed_fps") &&
+        System.IO.File.ReadAllText(System.IO.Path.Combine(historyRoot, "last-benchmark.json")).Contains("QpcFrequency"),
+        "Machine-readable export is present and does not invent scanout FPS");
     string context = BenchmarkHistory.ContextKey(new PluginSettings(), false);
     Check(BenchmarkHistory.SaveSession(historyRoot, context, true, new PixelRegion(0,0,500,500),
         new PixelRegion(0,0,500,500), new PixelRegion(0,0,1920,1080), 1, false, "stage report", movedBench), "Session checkpoint saved");
