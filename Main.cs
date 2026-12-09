@@ -84,14 +84,18 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
         AddResult(tests, term, "Last completed benchmark", "View the last complete report, even after starting another run",
             "last history benchmark report", 145, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
-        AddResult(tests, term, "Stop performance benchmark", "Restore original settings", "benchmark stop", 140,
+        AddResult(tests, term, "Pause performance benchmark", "Keep completed stages and measured progress", "benchmark pause", 142,
+            () => { _controller?.RequestBenchmarkPause(); return false; });
+        AddResult(tests, term, "Resume performance benchmark", "Continue the existing profile after warmup", "benchmark resume", 141,
+            () => { _controller?.RequestBenchmarkResume(); return false; });
+        AddResult(tests, term, "Stop performance benchmark", "Discard unfinished run and restore original settings", "benchmark stop", 140,
             () => { _controller?.StopBenchmark(); return false; });
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Performance benchmark", "Seven modes, compact window; Enter starts/stops, Esc pauses",
+        AddResult(tests, term, "Performance benchmark", "Seven modes, compact window; Enter starts/resumes, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
@@ -104,6 +108,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(tests, term, "Performance benchmark — full window, repeat", "Two cycles with a larger launcher",
             "benchmark full repeat", 157, () => { StartBenchmark(query, true, 2); return false; });
         if (testScope && term == "benchmark stop") return tests.Where(result => result.Title == "Stop performance benchmark").ToList();
+        if (testScope && term == "benchmark pause") return tests.Where(result => result.Title == "Pause performance benchmark").ToList();
+        if (testScope && term == "benchmark resume") return tests.Where(result => result.Title == "Resume performance benchmark").ToList();
         if (testScope && term == "last") return tests.Where(result => result.Title == "Last completed benchmark").ToList();
 
         results = basic;
@@ -296,13 +302,13 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         var results = new List<Result>();
         Func<bool> execute = () => { StartBenchmark(query, full, cycles, sources); return false; };
         AddResult(results, "", (sources ? "Capture source benchmark" : "Performance benchmark") + (full ? " — full window" : ""),
-            $"{cycles} cycle(s) · Enter starts/stops · Esc pauses · keep stationary", "", 160, execute);
+            $"{cycles} cycle(s) · Enter starts/resumes · Esc pauses · keep stationary", "", 160, execute);
         if (full)
         {
             for (int i = 1; i < PerformanceBenchmark.Modes.Length; i++)
             {
                 var mode = PerformanceBenchmark.Modes[i];
-                AddResult(results, "", $"Stage {i + 1}: {mode.Name}", "Part of the same benchmark · Enter starts/stops all stages", "", 160 - i, execute);
+                AddResult(results, "", $"Stage {i + 1}: {mode.Name}", "Part of the same benchmark · Enter starts/resumes the run", "", 160 - i, execute);
             }
         }
         return results;

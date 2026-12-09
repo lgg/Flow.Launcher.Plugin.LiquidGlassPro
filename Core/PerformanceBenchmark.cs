@@ -46,7 +46,7 @@ internal sealed class PerformanceBenchmark
         if (!visible) return QueryAction.Pause;
         if (matches) return paused ? QueryAction.Resume : QueryAction.Continue;
         if (awaiting) return expired ? QueryAction.Cancel : QueryAction.Wait;
-        return paused ? QueryAction.Wait : QueryAction.Cancel;
+        return paused ? QueryAction.Wait : QueryAction.Pause;
     }
     internal static bool MatchesQuery(string? actual, string expected) => string.Equals(actual?.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
     internal double StartedAt { get; private set; }
@@ -114,7 +114,12 @@ internal sealed class PerformanceBenchmark
     internal bool Advance(double now)
     {
         if (Index + 1 >= TotalStages) return false;
-        Index++; StartedAt = now; _seconds = _accepted = _optical = 0;
-        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); _ageP95.Clear(); _backends.Clear(); _sourceFrames = _producedFrames = 0; _gateSkips = 0; return true;
+        Index++; RestartStage(now); return true;
+    }
+
+    internal void RestartStage(double now)
+    {
+        StartedAt = now; _seconds = _accepted = _optical = 0;
+        _intervals = _over33 = _over50 = 0; _fallback = false; _p95.Clear(); _p99.Clear(); _ageP95.Clear(); _backends.Clear(); _sourceFrames = _producedFrames = 0; _gateSkips = 0;
     }
 }
