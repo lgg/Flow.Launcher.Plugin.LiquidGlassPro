@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -97,7 +97,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
                 _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
-                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.Fps != request.Fps)
+                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.Fps != request.Fps)
                 return false;
             if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
@@ -138,7 +138,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long lastRecompose = Interlocked.Read(ref _recomposeRevision);
                 long stableSince = Environment.TickCount64, lastWarmup = stableSince - 75;
                 bool idlePolling = false;
-                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact;
+                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact, lastSinglePoll = request.SinglePoll;
                 int lastFps = request.Fps;
                 int recoveries = 0; bool hadFrame = false, warmupAllowed = true;
                 var clock = Stopwatch.StartNew();
@@ -173,9 +173,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
                         retryAt = double.PositiveInfinity;
                     }
-                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.Fps != lastFps)
+                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.SinglePoll != lastSinglePoll || current.Fps != lastFps)
                     {
-                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastFps = current.Fps;
+                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastSinglePoll = current.SinglePoll; lastFps = current.Fps;
                         nextPublication = 0; next = clock.Elapsed.TotalMilliseconds;
                         retryAt = double.PositiveInfinity; idlePolling = false;
                         stableSince = pendingSince = Environment.TickCount64;
@@ -250,7 +250,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         pendingSince = Environment.TickCount64;
                         double after = clock.Elapsed.TotalMilliseconds;
                         retryAt = RenderingPolicy.DdaRetryDeadline(next, after, interval, after - lastProducedMs,
-                            frameWait == 0 && regularPoll && Environment.TickCount64 - stableSince >= 100);
+                            frameWait == 0 && regularPoll && Environment.TickCount64 - stableSince >= 100, current.SinglePoll);
                     }
                     else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {

@@ -2,7 +2,17 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class PerformanceBenchmark
 {
-    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto);
+    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false)
+    {
+        internal void ApplyTo(PluginSettings settings, bool sources)
+        {
+            settings.DdaWait = Wait; settings.DdaCompact = Crop; settings.DdaDirect = Direct;
+            settings.DdaAutoCrop = false; settings.DdaSinglePoll = SinglePoll;
+            settings.ExperimentalCompositionPacing = Clock; settings.ExperimentalAsyncOptical = Async;
+            if (sources) settings.BackgroundSource = Source;
+        }
+    }
+    internal sealed record Choice(Mode Mode, bool Sources, string Description);
     internal static readonly Mode[] Modes =
     {
         new("baseline", false, false, false, false, false),
@@ -11,7 +21,8 @@ internal sealed class PerformanceBenchmark
         new("crop+direct", false, true, true, false, false),
         new("wait+crop+direct", true, true, true, false, false),
         new("clock+crop+direct", false, true, true, true, false),
-        new("async+crop+direct", false, true, true, false, true)
+        new("async+crop+direct", false, true, true, false, true),
+        new("crop+direct+singlepoll", false, true, true, false, false, SinglePoll: true)
     };
     internal static readonly Mode[] SourceModes =
     {
@@ -85,9 +96,9 @@ internal sealed class PerformanceBenchmark
         return Summary();
     }
 
-    internal string Recommendation()
+    internal Choice? BestChoice()
     {
-        if (_measurements.Count != TotalStages) return "Recommendation unavailable: incomplete run.";
+        if (_measurements.Count != TotalStages) return null;
         int cycles = TotalStages / _modeCount;
         var ranked = _measurements.GroupBy(x => x.Mode)
             .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0))
@@ -100,16 +111,19 @@ internal sealed class PerformanceBenchmark
             })
             .OrderByDescending(x => Math.Min(x.Optical, x.Accepted) - 30 * x.LongFraction - (Sources ? 0 : Math.Max(0, (x.AgeP95 ?? 0) - 25) * .15))
             .ThenBy(x => x.P95).ToArray();
-        if (ranked.Length == 0) return "Recommendation unavailable: all modes fell back or lack interval data.";
+        if (ranked.Length == 0) return null;
         var best = ranked[0];
         static string Flag(bool value) => value ? "on" : "off";
-        if (Sources) return $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. Compare actual backends and source-age availability; visual correctness required.";
-        return $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
+        if (Sources) return new(best.Mode, true, $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. Compare actual backends and source-age availability; visual correctness required.");
+        return new(best.Mode, false, $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
             $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +
-            $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}. " +
-            "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × median-window age P95 above 25ms (when available); verify visually.";
+            $"compclock {Flag(best.Mode.Clock)}, asyncgpu {Flag(best.Mode.Async)}, ddasinglepoll {Flag(best.Mode.SinglePoll)}. " +
+            "Score=min(optical, accepted) - 30 × long-interval fraction - 0.15 × median-window age P95 above 25ms (when available); verify visually.");
     }
+
+    internal string Recommendation() => BestChoice()?.Description ?? (_measurements.Count != TotalStages
+        ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack interval data.");
 
     internal bool Advance(double now)
     {
