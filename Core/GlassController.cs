@@ -166,6 +166,7 @@ internal sealed class GlassController : IDisposable
     private TimeSpan? _previousProcessCpu;
     private (long Copies, long Bytes) _previousCaptureWork, _previousWgcWork;
     private long _previousWgcArrivals, _previousWgcFrames;
+    private long _previousPresentationDeferrals, _previousPreflightSkips, _previousAsyncPresented, _previousRoiFrames;
     private long _ddaRefreshRevision;
     private int _motionX, _motionY;
     private double _lastMotionMs, _lastStallWarningMs = double.NegativeInfinity, _lastGeometryWarningMs = double.NegativeInfinity;
@@ -1828,6 +1829,10 @@ internal sealed class GlassController : IDisposable
         _previousCaptureWork = _backgroundCapture.DdaCaptureWork;
         _previousWgcWork = _backgroundCapture.WgcCopyWork;
         _previousWgcArrivals = _backgroundCapture.WgcArrivals; _previousWgcFrames = _backgroundCapture.WgcFrames;
+        _previousPresentationDeferrals = _gpuRenderer.PresentationDeferrals;
+        _previousPreflightSkips = _gpuRenderer.PresentationPreflightSkips;
+        _previousAsyncPresented = _gpuRenderer.AsyncPresentedFrames;
+        _previousRoiFrames = _backgroundCapture.DirectRoiFrames;
     }
 
     internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false)
@@ -2063,7 +2068,7 @@ internal sealed class GlassController : IDisposable
             {
                 if (benchmark.MeasuredSeconds > 0 && benchmark.CompletedStages == benchmark.Index)
                 {
-                    benchmark.MarkFallback();
+                    benchmark.MarkFallback("quick deadline interrupted stage");
                     _benchmarkResults += $"Timed-out stage {benchmark.Index + 1}/{benchmark.TotalStages}; " + benchmark.CompleteStage() + Environment.NewLine;
                 }
                 CancelBenchmark(benchmark.CompletedStages == benchmark.TotalStages ? "complete" : "quick time limit", BenchmarkVisible);
@@ -2242,20 +2247,25 @@ internal sealed class GlassController : IDisposable
         {
             _benchmarkWindow = bounds; _benchmarkMonitorBounds = _sampledMonitorBounds; _benchmarkDpi = _dpiScale;
         }
-        if (benchmark.Current.Async && (_gpuRenderer.AsyncTrialFailed || !_gpuRenderer.AsyncOpticalActive)) benchmark.MarkFallback();
+        if (benchmark.Current.Async && (_gpuRenderer.AsyncTrialFailed || !_gpuRenderer.AsyncOpticalActive)) benchmark.MarkFallback("async worker unavailable or recovered through synchronous rendering");
         var active = _displayedSnapshot;
-        if (_activeBackend != "Direct3D 11 Liquid Glass") benchmark.MarkFallback();
-        if (!benchmark.CurrentSources && !benchmark.CurrentOptics && (active?.IsDda != true ||
-            (benchmark.Current.Roi != (active?.IsDirectRoi == true)) ||
-            (benchmark.Current.Direct != _gpuRenderer.IsDirectSampling))) benchmark.MarkFallback();
+        if (_activeBackend != "Direct3D 11 Liquid Glass") benchmark.MarkFallback("non-D3D11 renderer or transition");
+        if (!benchmark.CurrentSources && !benchmark.CurrentOptics)
+        {
+            if (active?.IsDda != true) benchmark.MarkFallback("DXGI unavailable");
+            if (benchmark.Current.Roi != (active?.IsDirectRoi == true)) benchmark.MarkFallback("requested direct ROI path not active");
+            if (benchmark.Current.Direct != _gpuRenderer.IsDirectSampling) benchmark.MarkFallback("requested direct sampling path not active");
+            if (benchmark.Quick && _gpuRenderer.OpticsStatus != (benchmark.Current.CombinedOptimized ? "Optimized" : "Original"))
+                benchmark.MarkFallback("requested optics shader not active");
+        }
         if (benchmark.CurrentOptics && (active?.IsLive != true || !_activeBackend.StartsWith("Direct3D 11 Liquid Glass", StringComparison.Ordinal) ||
-            _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback();
+            _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback("requested optics path or live capture unavailable");
         if (benchmark.CurrentSources && (active?.IsLive != true || active.IsPartial ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)) ||
             (benchmark.Current.DuplicateOutput1 && !active.IsDdaModern) ||
             (active.IsDda && active.IsDdaModern != benchmark.Current.DuplicateOutput1) ||
-            (!active.IsDda && (active.WgcEvents != benchmark.Current.WgcEvents || active.WgcModern != benchmark.Current.WgcModern)))) benchmark.MarkFallback();
+            (!active.IsDda && (active.WgcEvents != benchmark.Current.WgcEvents || active.WgcModern != benchmark.Current.WgcModern)))) benchmark.MarkFallback("requested capture API/options or full live coverage unavailable");
         bool complete = benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
             (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated, metrics);
@@ -2316,7 +2326,10 @@ internal sealed class GlassController : IDisposable
             _activeBackend, _gpuRenderer.OpticsStatus, Delta(captureWork.Copies, _previousCaptureWork.Copies), Delta(captureWork.Bytes, _previousCaptureWork.Bytes),
             Delta(_backgroundCapture.WgcArrivals, _previousWgcArrivals), Delta(_backgroundCapture.WgcFrames, _previousWgcFrames),
             Delta(wgcWork.Copies, _previousWgcWork.Copies), Delta(wgcWork.Bytes, _previousWgcWork.Bytes), gpuLocal, gpuNonLocal,
-            _presentationPulse?.LastQueueMaxMs, _presentationPulse?.LastCallbackMaxMs);
+            _presentationPulse?.LastQueueMaxMs, _presentationPulse?.LastCallbackMaxMs,
+            Delta(_gpuRenderer.PresentationDeferrals, _previousPresentationDeferrals), Delta(_gpuRenderer.PresentationPreflightSkips, _previousPreflightSkips),
+            Delta(_gpuRenderer.AsyncPresentedFrames, _previousAsyncPresented), Delta(_backgroundCapture.DirectRoiFrames, _previousRoiFrames),
+            _gpuRenderer.TakePresentationWaitMax());
     }
 
     private void UpdateFpsSample()
@@ -2324,7 +2337,8 @@ internal sealed class GlassController : IDisposable
         double now = _frameClock.Elapsed.TotalMilliseconds;
         if (now - _fpsStart < 1000) return;
         double seconds = (now - _fpsStart) / 1000;
-        bool periodic = TelemetryLevel != "normal" || now - _lastPeriodicTraceMs >= 5000;
+        // Quick still samples every window, but verbose string logging is kept off its hot path.
+        bool periodic = _settings.TraceDispatcherOperations || (_benchmark is { Paused: false, Quick: false }) || now - _lastPeriodicTraceMs >= 5000;
         if (periodic) _lastPeriodicTraceMs = now;
         _presentedFps = _fpsFrames / seconds;
         SampleDwm(seconds);
@@ -2411,7 +2425,7 @@ internal sealed class GlassController : IDisposable
             "DirectComposition production backend: unsupported — " + DirectCompositionHostPolicy.UnsupportedReason(_window?.AllowsTransparency == true, false, true, true, _pixelWidth, _pixelHeight),
             $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; modern options requested={_settings.ExperimentalWgcModern}; {_backgroundCapture.WgcModernDiagnostics}; {_backgroundCapture.WgcCacheDiagnostics}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
             $"DDA capture copies={_backgroundCapture.DdaCaptureWork.Copies}; bytes={_backgroundCapture.DdaCaptureWork.Bytes}; direct ROI frames={_backgroundCapture.DirectRoiFrames}",
-            $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
+            $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}; preflight skips={_gpuRenderer.PresentationPreflightSkips}; async={_gpuRenderer.AsyncDiagnostics}",
             $"Frame pacing (last sample): {_lastPacingSample}",
             $"Display modes: {_displayRates}",
              $"Telemetry level: {TelemetryLevel}",

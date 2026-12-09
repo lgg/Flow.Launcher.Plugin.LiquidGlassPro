@@ -206,7 +206,7 @@ internal sealed class PerformanceBenchmark
         if (!string.IsNullOrEmpty(backend))
         {
             _backends.Add(backend);
-            if (_backends.Count > 1) _fallback = true;
+            if (_backends.Count > 1) MarkFallback("mixed capture backend");
         }
         if (intervals.Count > 0)
         {
@@ -250,6 +250,8 @@ internal sealed class PerformanceBenchmark
 
     internal string CompleteStage()
     {
+        if (Current.Async && _metrics.Sum(x => x.AsyncPresented) == 0) MarkFallback("no confirmed asynchronous presentations");
+        if (Current.Roi && _metrics.Sum(x => x.DirectRoiFrames) == 0) MarkFallback("no confirmed direct ROI frames");
         _measurements.Add(new Measurement(Current, _optical / Math.Max(.001, _seconds), _accepted / Math.Max(.001, _seconds),
             StageP95, _intervals, _over33, _fallback, StageAgeP95,
             HasStageIntervals ? Percentile(_stageIntervals, .5) : null,

@@ -5,10 +5,16 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed class LatestFrameMailbox<T> where T : class
 {
     private T? _item;
-    internal bool Publish(T item, Action<T> release)
+    internal T? Exchange(T item)
     {
         var old = _item;
         _item = item;
+        return old;
+    }
+
+    internal bool Publish(T item, Action<T> release)
+    {
+        var old = Exchange(item);
         if (old == null) return false;
         release(old);
         return true;

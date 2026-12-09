@@ -529,8 +529,14 @@ internal sealed class WindowGraphicsCapture
         int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
         long poolGeneration = _poolGeneration;
         ID3D11Texture2D? output = RentCompositionTexture(width, height);
+        var inputs = new ID3D11Texture2D?[prepared.Count];
         try
         {
+            for (int i = 0; i < prepared.Count; i++)
+            {
+                inputs[i] = GetTexture(prepared[i].Source.Frame!.Surface);
+                ValidateFrameTexture(inputs[i]!, prepared[i].Source.Size);
+            }
             long plannedArea = prepared.Sum(e => e.Parts.Sum(part =>
             {
                 var hit = RenderingPolicy.Intersect(e.Crop, part);
@@ -560,10 +566,10 @@ internal sealed class WindowGraphicsCapture
                 }
             }
 
-            foreach (var entry in prepared)
+            for (int i = 0; i < prepared.Count; i++)
             {
-                using var texture = GetTexture(entry.Source.Frame!.Surface);
-                ValidateFrameTexture(texture, entry.Source.Size);
+                var entry = prepared[i];
+                var texture = inputs[i]!;
                 bool painted = false;
                 foreach (var part in entry.Parts)
                 {
@@ -598,7 +604,11 @@ internal sealed class WindowGraphicsCapture
             output = null; // ownership transfers to the dispatcher
             return result;
         }
-        finally { if (output != null) RecycleCompositionTexture(output, poolGeneration); }
+        finally
+        {
+            foreach (var input in inputs) input?.Dispose();
+            if (output != null) RecycleCompositionTexture(output, poolGeneration);
+        }
     }
 
     private ID3D11Texture2D RentCompositionTexture(int width, int height)

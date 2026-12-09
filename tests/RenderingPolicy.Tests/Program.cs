@@ -547,28 +547,45 @@ Check(RenderingPolicy.AsyncFrameFresh(20, 16) && !RenderingPolicy.AsyncFrameFres
 Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 300) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
+var perfSettings = new PluginSettings { RefreshFps = 45, BlurRadius = 13, TintOpacity = .33, ExperimentalAsyncOptical = true, ExperimentalDirectRoi = true };
+perfSettings.ApplyBalancedDxgi();
+Check(perfSettings.BackgroundSource == BackgroundSourceMode.Auto && perfSettings.DdaCompact && perfSettings.DdaDirect &&
+    perfSettings.DdaSinglePoll && perfSettings.ExperimentalOptimizedOptics && !perfSettings.DdaWait &&
+    !perfSettings.ExperimentalAsyncOptical && !perfSettings.ExperimentalDirectRoi && perfSettings.RefreshFps == 45 &&
+    perfSettings.BlurRadius == 13 && perfSettings.TintOpacity == .33, "Balanced profile preserves appearance and refresh target");
+var roiDisplay = new PixelRegion(1910,1080,3830,2160);
+var roiRequired = new PixelRegion(2729,1364,3797,1561);
+var roiGapCrop = new PixelRegion(2693,1328,3833,1597);
+var roiLocal = RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, new[] { roiDisplay }, new[] { roiDisplay });
+Check(roiDisplay.Contains(roiLocal) && roiLocal.Contains(roiRequired) && RenderingPolicy.CanDirectDdaRoi(roiDisplay, roiLocal), "Direct ROI shifts optical padding away from desktop gap");
+var roiNeighbor = new PixelRegion(3830,1080,5750,2160);
+Check(RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, new[] { roiDisplay, roiNeighbor }, new[] { roiDisplay, roiNeighbor }) == roiGapCrop, "Direct ROI never replaces actual adjacent display pixels");
+Check(RenderingPolicy.DirectRoiCrop(roiRequired, roiGapCrop, roiDisplay, 36, Array.Empty<PixelRegion>(), new[] { roiDisplay }) == roiGapCrop, "ROI requires verified display");
+Check(RenderingPolicy.PreflightPresentation(false,true,2) && !RenderingPolicy.PreflightPresentation(false,true,1) &&
+    !RenderingPolicy.PreflightPresentation(true,true,10) && !RenderingPolicy.PreflightPresentation(false,false,10), "Preflight only after contention with a steady existing surface");
 var quickBench = new PerformanceBenchmark(0, quick: true);
-Check(quickBench.TotalStages == 21 && quickBench.Remaining(0) == 294 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 21 modes within five minutes nominally");
-Check(quickBench.TimerStatus(0, false, true, 350000).StartsWith("Total ~04:54 · limit 05:50"), "Setup displays total and deadline");
-Check(quickBench.TimerStatus(2000, true, false, 350000).StartsWith("Total ~04:52 · limit 05:48"), "Warmup counts down total");
-Check(quickBench.TimerStatus(2000, false, false, 350000).StartsWith("Total ~04:54"), "Unapplied stage retains full warmup estimate");
+Check(quickBench.TotalStages == 23 && quickBench.Remaining(0) == 322 && quickBench.MeasurementSeconds == 9 && PerformanceBenchmark.QuickLimitSeconds == 350, "Quick profile covers all 23 modes within six minutes nominally");
+Check(quickBench.TimerStatus(0, false, true, 350000).StartsWith("Total ~05:22 · limit 05:50"), "Setup displays total and deadline");
+Check(quickBench.TimerStatus(2000, true, false, 350000).StartsWith("Total ~05:20 · limit 05:48"), "Warmup counts down total");
+Check(quickBench.TimerStatus(2000, false, false, 350000).StartsWith("Total ~05:22"), "Unapplied stage retains full warmup estimate");
 var quickNames = new List<string>();
 for (int stage = 0; stage < quickBench.TotalStages; stage++)
 {
     double start = stage * 14000d;
     quickNames.Add(quickBench.Current.Name);
-    Check(quickBench.CurrentSources == (stage >= 11 && stage < 19) && quickBench.CurrentOptics == (stage >= 19), "Quick stage uses its own profile");
+    Check(quickBench.CurrentSources == (stage >= 13 && stage < 21) && quickBench.CurrentOptics == (stage >= 21), "Quick stage uses its own profile");
     var quickSettings = new PluginSettings { BackgroundSource = BackgroundSourceMode.WindowGraphicsCapture, ExperimentalDdaExclusion = false };
     quickBench.ApplyCurrentTo(quickSettings);
-    if (stage < 11) Check(quickSettings.BackgroundSource == BackgroundSourceMode.Auto && quickSettings.ExperimentalDdaExclusion, "Quick render mode requests verified DXGI");
-    if (stage >= 19) Check(quickSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture && !quickSettings.ExperimentalDdaExclusion, "Quick optics preserves original capture");
+    if (stage < 13) Check(quickSettings.BackgroundSource == BackgroundSourceMode.Auto && quickSettings.ExperimentalDdaExclusion, "Quick render mode requests verified DXGI");
+    if (stage < 21) Check(quickSettings.ExperimentalOptimizedOptics == (stage is 11 or 12), "Only combined quick candidates request optimized optics");
+    if (stage >= 21) Check(quickSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture && !quickSettings.ExperimentalDdaExclusion, "Quick optics preserves original capture");
     for (int quickSample = 1; quickSample <= 9; quickSample++)
         Check(quickBench.Add(start + (5 + quickSample) * 1000, 1, 50, 45, (50,16,20,33,1,0)) == (quickSample == 9), "Quick stage has nine measured seconds after warmup");
     quickBench.CompleteStage();
-    if (stage < 20) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
+    if (stage < 22) Check(quickBench.Advance(start + 14000), "Quick advances to next stage");
 }
-Check(quickBench.Remaining(294000) == 0 && quickBench.TimerStatus(294000, true, false, 350000) == "Total 00:00", "Completed quick timer reaches zero");
-Check(quickNames.Distinct().Count() == 21 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
+Check(quickBench.Remaining(322000) == 0 && quickBench.TimerStatus(322000, true, false, 350000) == "Total 00:00", "Completed quick timer reaches zero");
+Check(quickNames.Distinct().Count() == 23 && quickBench.BestChoice() == null && quickBench.Recommendation().Contains("screening"), "Quick report does not rank incompatible groups or apply settings");
 Check(PerformanceBenchmark.GeometryInvalid(false, true, true, 5000, 1) &&
     PerformanceBenchmark.GeometryInvalid(true, false, true, 5000, 1) &&
     PerformanceBenchmark.GeometryInvalid(true, true, false, 5000, 1) &&
@@ -586,10 +603,12 @@ Check(quickRetry.CompletedStages == 1 && quickRetry.Index == 1 && quickRetry.Mea
 var quickPartial = new PerformanceBenchmark(0, quick: true);
 quickPartial.Add(6000, 1, 50, 45, (50,16,20,33,1,0));
 Check(quickPartial.Recommendation().StartsWith("Incomplete quick screening"), "Incomplete quick results are explicitly identified");
+quickPartial.MarkFallback("test capture mismatch");
 var quickRestored = PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint(), 100000);
+Check(quickRestored?.Summary().Contains("test capture mismatch") == true, "Fallback attribution survives a checkpoint");
 Check(quickRestored is { Quick: true, Paused: true, MeasurementSeconds: 9 } && quickRestored.MeasuredSeconds == 1, "Quick checkpoint restores timing and progress");
-Check(quickRestored!.TimerStatus(150000, false, false, null) == "Total ~04:53 (paused)", "Paused ETA retains remaining work and rewarm across elapsed wall time");
-Check(quickRestored.TimerStatus(200000, false, true, 550000).StartsWith("Total ~04:53 · limit 05:50"), "Resume preparation displays total and new deadline");
+Check(quickRestored!.TimerStatus(150000, false, false, null) == "Total ~05:21 (paused)", "Paused ETA retains remaining work and rewarm across elapsed wall time");
+Check(quickRestored.TimerStatus(200000, false, true, 550000).StartsWith("Total ~05:21 · limit 05:50"), "Resume preparation displays total and new deadline");
 Check(PerformanceBenchmark.Restore(quickPartial.CaptureCheckpoint() with { Cycles = 2 }, 0) == null, "Reject multi-cycle quick checkpoints");
 Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalOptimizedOptics = true }, false, quick: true) != BenchmarkHistory.ContextKey(new PluginSettings(), false, quick: true), "Quick resume requires original settings");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
@@ -616,11 +635,13 @@ Check(distributionBench.Summary().Contains("stage p50/p95/p99=10") && distributi
 distributionBench.RestartStage(30000);
 distributionBench.Add(36000, 1, 50, 45, (50,16,20,33,1,0), backend: "DXGI");
 distributionBench.Add(37000, 1, 50, 45, (50,16,20,33,1,0), backend: "WGC");
-Check(distributionBench.Summary().Contains("async fallback=True"), "Mixed actual capture backends invalidate comparison");
+Check(distributionBench.Summary().Contains("fallback=True") && distributionBench.Summary().Contains("mixed capture backend"), "Mixed actual capture backends invalidate comparison");
 distributionBench.RestartStage(38000);
 Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
+var exchangeMailbox = new LatestFrameMailbox<string>();
+Check(exchangeMailbox.Exchange("first") == null && exchangeMailbox.Exchange("second") == "first" && exchangeMailbox.Take() == "second", "Mailbox exchange transfers disposal ownership outside the state lock");
 var measuredUnique = new PerformanceBenchmark.WindowMetrics(12, 48, 65, 2, 4, 1024, 60, 4096, 100, 1000, 2000, 1, 2, 3, "WPF", "Original");
-Check(!(measuredUnique with { QueueMaxMs = double.NaN }).Valid && !(measuredUnique with { CallbackMaxMs = -1 }).Valid, "Reject invalid UI maximum timings");
+Check(!(measuredUnique with { QueueMaxMs = double.NaN }).Valid && !(measuredUnique with { CallbackMaxMs = -1 }).Valid && !(measuredUnique with { AsyncPresented = -1 }).Valid && !(measuredUnique with { PresentationWaitMaxMs = double.NaN }).Valid, "Reject invalid UI maximum timings");
 Check(measuredUnique.Valid && !(measuredUnique with { CropBytes = -1 }).Valid, "Window telemetry rejects invalid counters");
 var uniqueBench = new PerformanceBenchmark(0);
 for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique with { QueueMaxMs = 250, CallbackMaxMs = 14 });
