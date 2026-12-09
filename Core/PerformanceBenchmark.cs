@@ -84,6 +84,7 @@ internal sealed class PerformanceBenchmark
     internal int WarmupRemaining(double now) => (int)Math.Ceiling(Math.Clamp((5000 - (now - StartedAt)) / 1000, 0, 5));
     internal int MeasurementRemaining => (int)Math.Ceiling(Math.Max(0, 20 - _seconds));
     internal int TotalStages => _schedule.Length;
+    internal int CompletedStages => _measurements.Count;
     internal int Remaining(double now) => (TotalStages - Index - 1) * 25 + MeasurementRemaining + WarmupRemaining(now);
     internal enum QueryAction { Wait, Pause, Resume, Continue, Cancel }
     internal static QueryAction DecideQuery(bool visible, bool matches, bool paused, bool awaiting, bool expired)

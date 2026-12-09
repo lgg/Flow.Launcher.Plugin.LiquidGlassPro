@@ -490,6 +490,14 @@ try
     Check(BenchmarkHistory.ClearSession(historyRoot) && BenchmarkHistory.LoadSession(historyRoot) == null &&
         BenchmarkHistory.LoadRecommendation(historyRoot) != null && BenchmarkHistory.Load(historyRoot) == "next complete",
         "Discarding a session retains last report and recommendation");
+    var writer = new BenchmarkCheckpointWriter(historyRoot, _ => { });
+    writer.Publish(saved);
+    writer.Publish(null);
+    Check(writer.Flush(TimeSpan.FromSeconds(5)) && BenchmarkHistory.LoadSession(historyRoot) == null,
+        "Stop supersedes queued checkpoints without resurrection");
+    writer.Publish(saved);
+    Check(writer.Flush(TimeSpan.FromSeconds(5)) && BenchmarkHistory.LoadSession(historyRoot) != null,
+        "New checkpoint after stop can be persisted");
     var changedSettings = new PluginSettings { DdaSinglePoll = true };
     Check(BenchmarkHistory.ContextKey(changedSettings, false) == context, "Measured flags do not invalidate context");
     changedSettings.BlurRadius += 1;

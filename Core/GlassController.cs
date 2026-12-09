@@ -129,6 +129,7 @@ internal sealed class GlassController : IDisposable
     private PerformanceBenchmark.Choice? _benchmarkChoice;
     private BenchmarkHistory.Recommendation? _savedRecommendation;
     private BenchmarkHistory.Session? _savedBenchmark;
+    private readonly BenchmarkCheckpointWriter _checkpointWriter;
     private string _benchmarkContext = "";
     private double _lastCheckpointMs;
     internal bool BenchmarkFull => _benchmark != null ? _benchmarkFull : _savedBenchmark?.Full == true;
@@ -216,6 +217,7 @@ internal sealed class GlassController : IDisposable
         _journal = journal;
         _lastCompletedBenchmark = BenchmarkHistory.Load(journal.RootPath);
         _savedBenchmark = BenchmarkHistory.LoadSession(journal.RootPath);
+        _checkpointWriter = new BenchmarkCheckpointWriter(journal.RootPath, message => journal.Write("BENCHMARK", message));
         _savedRecommendation = BenchmarkHistory.LoadRecommendation(journal.RootPath);
         if (_savedRecommendation != null) _benchmarkChoice = BenchmarkHistory.ChoiceOf(_savedRecommendation);
         _gpuRenderer = new GpuLiquidGlassRenderer(api, journal, _gpuAccess);
@@ -516,11 +518,11 @@ internal sealed class GlassController : IDisposable
 
     private void DetachInternal()
     {
+        if (_benchmark is { } finished && finished.CompletedStages == finished.TotalStages) CancelBenchmark("complete", false);
         PauseBenchmark("detached", restoreRendering: false);
         if (_benchmark != null)
         {
             SaveBenchmarkCheckpoint();
-            _savedBenchmark = BenchmarkHistory.LoadSession(_journal.RootPath);
             _benchmark = null; _benchmarkOriginal = null;
             _benchmarkModeApplied = _benchmarkAdvanceQueued = _benchmarkAwaitingQuery = false;
         }
@@ -1890,18 +1892,18 @@ internal sealed class GlassController : IDisposable
 
     private void SaveBenchmarkCheckpoint()
     {
-        if (_benchmark == null || _benchmark.CaptureCheckpoint().Completed.Length != _benchmark.Index) return;
-        if (!BenchmarkHistory.SaveSession(_journal.RootPath, _benchmarkContext, _benchmarkFull,
+        if (_benchmark == null || _benchmark.CompletedStages != _benchmark.Index) return;
+        _savedBenchmark = BenchmarkHistory.CreateSession(_benchmarkContext, _benchmarkFull,
             _benchmarkWindow, _benchmarkStageWindow, _benchmarkMonitorBounds, _benchmarkDpi,
-            _benchmarkRelocated, _benchmarkResults, _benchmark))
-            Trace("BENCHMARK", "Session checkpoint could not be saved.");
+            _benchmarkRelocated, _benchmarkResults, _benchmark);
+        _checkpointWriter.Publish(_savedBenchmark);
         _lastCheckpointMs = _frameClock.Elapsed.TotalMilliseconds;
     }
 
     private void ClearBenchmarkCheckpoint()
     {
-        if (!BenchmarkHistory.ClearSession(_journal.RootPath))
-            Trace("BENCHMARK", "Session checkpoint could not be deleted.");
+        _savedBenchmark = null;
+        _checkpointWriter.Publish(null);
     }
 
     private void SelectBenchmarkQuery()
@@ -2155,12 +2157,17 @@ internal sealed class GlassController : IDisposable
         Trace("BENCHMARK", summary);
         _benchmarkResults += summary + Environment.NewLine;
         _benchmarkAdvanceQueued = true;
+        bool moreStages = benchmark.Advance(now);
+        if (moreStages)
+        {
+            _benchmarkModeApplied = false; _benchmarkStageWindow = default;
+            SaveBenchmarkCheckpoint();
+        }
         _window?.Dispatcher.BeginInvoke(new Action(() =>
         {
             if (!ReferenceEquals(_benchmark, benchmark)) return;
             _benchmarkAdvanceQueued = false;
-            if (!benchmark.Advance(_frameClock.Elapsed.TotalMilliseconds)) CancelBenchmark("complete", BenchmarkVisible);
-            else { _benchmarkModeApplied = false; _benchmarkStageWindow = default; SaveBenchmarkCheckpoint(); }
+            if (!moreStages) CancelBenchmark("complete", BenchmarkVisible);
         }));
     }
 
@@ -2433,6 +2440,7 @@ internal sealed class GlassController : IDisposable
                 _backgroundCapture.Dispose();
                 _gpuRenderer.Dispose();
                 _fallbackCapture.Dispose();
+                _checkpointWriter.Flush(TimeSpan.FromMilliseconds(500));
                 Trace("STOP", "Controller disposed.");
             }
             finally { _journal.Dispose(); }

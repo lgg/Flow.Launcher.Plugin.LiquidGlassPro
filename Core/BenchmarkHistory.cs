@@ -38,10 +38,13 @@ internal static class BenchmarkHistory
             s.SavedAt == default || PerformanceBenchmark.Restore(s.State, 0) == null) return null;
         return s;
     }
+    internal static Session CreateSession(string context, bool full, PixelRegion window, PixelRegion stageWindow,
+        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>
+        new(Schema, DateTimeOffset.UtcNow, context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint());
+    internal static bool SaveSession(string root, Session session) => WriteJson(root, "benchmark-session.json", session);
     internal static bool SaveSession(string root, string context, bool full, PixelRegion window, PixelRegion stageWindow,
         PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>
-        WriteJson(root, "benchmark-session.json", new Session(Schema, DateTimeOffset.UtcNow, context, full,
-            window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint()));
+        SaveSession(root, CreateSession(context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark));
     internal static bool ClearSession(string root)
     {
         try { File.Delete(Path.Combine(root, "benchmark-session.json")); return true; }
@@ -124,5 +127,59 @@ internal static class BenchmarkHistory
         {
             try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
+    }
+}
+
+
+// Single writer and one replaceable pending snapshot. A stop supersedes all
+// queued snapshots; an in-flight write completes before the delete executes.
+internal sealed class BenchmarkCheckpointWriter
+{
+    private readonly string _root;
+    private readonly Action<string> _onError;
+    private readonly object _gate = new();
+    private BenchmarkHistory.Session? _pending;
+    private bool _dirty, _running;
+    private Task _worker = Task.CompletedTask;
+    internal BenchmarkCheckpointWriter(string root, Action<string> onError)
+    { _root = root; _onError = onError; }
+
+    internal void Publish(BenchmarkHistory.Session? session)
+    {
+        lock (_gate)
+        {
+            _pending = session; _dirty = true;
+            if (_running) return;
+            _running = true;
+            _worker = Task.Run(Drain);
+        }
+    }
+
+    private void Drain()
+    {
+        while (true)
+        {
+            BenchmarkHistory.Session? session;
+            lock (_gate)
+            {
+                if (!_dirty) { _running = false; return; }
+                session = _pending; _pending = null; _dirty = false;
+            }
+            try
+            {
+                bool ok = session == null ? BenchmarkHistory.ClearSession(_root) : BenchmarkHistory.SaveSession(_root, session);
+                if (!ok) _onError("Session checkpoint storage unavailable.");
+            }
+            catch (Exception ex) { _onError("Session checkpoint write failed: " + ex.GetType().Name); }
+        }
+    }
+
+    // Only tests and shutdown may wait. Never invoked while measuring a frame.
+    internal bool Flush(TimeSpan timeout)
+    {
+        Task worker;
+        lock (_gate) worker = _worker;
+        try { return worker.Wait(timeout); }
+        catch (AggregateException) { return false; }
     }
 }
