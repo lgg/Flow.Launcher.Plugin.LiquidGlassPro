@@ -118,7 +118,7 @@ internal static class BenchmarkHistory
         string baseline = BaselineDrift(report);
         if (!Comparable(report))
             return baseline + Environment.NewLine + "Previous-run comparison unavailable: incomplete, relocated or missing workload identity.";
-        // Profile comes from a fixed internal set; keep separate histories for distinct workloads.
+        // Profile comes from a fixed internal set; keep one last comparable report per profile.
         string name = "comparison-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(report.Profile))) + ".json";
         var previous = ReadJson<Export>(root, name);
         string comparison = Compare(report, previous);
@@ -132,7 +132,8 @@ internal static class BenchmarkHistory
         r.Stages.Length == r.PlannedStages;
 
     private static bool Usable(PerformanceBenchmark.Measurement? m) => m != null && !m.Fallback &&
-        m.Seconds > 0 && m.Intervals > 0 && m.Windows is { Length: > 0 } &&
+        double.IsFinite(m.Seconds) && m.Seconds > 0 && m.Intervals > 0 && m.Windows is { Length: > 0 } &&
+        m.Windows.All(w => w != null && w.Valid) &&
         double.IsFinite(m.UniqueRate) && double.IsFinite(m.P95) && m.UniqueRate > 0 && m.P95 > 0;
 
     private static string Delta(double current, double previous) =>
