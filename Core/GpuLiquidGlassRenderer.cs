@@ -116,6 +116,9 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
     private long _presentedFrames;
     internal long LastPresentedSourceAt { get; private set; }
     internal long LastPresentedFrameId { get; private set; }
+    private long _opticalSubmissions, _cropCopies, _cropBytes, _sharedCopies, _sharedBytes;
+    internal (long Optical, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes) WorkCounters =>
+        (Interlocked.Read(ref _opticalSubmissions), _cropCopies, _cropBytes, _sharedCopies, _sharedBytes);
     public long PresentedFrames => _presentedFrames;
     public string AdapterName { get; private set; } = "Not initialized";
     public string CaptureBackend { get; private set; } = "None";
@@ -787,6 +790,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             }
             finally { _passTimer.End(_ctx11!); }
             _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            Interlocked.Increment(ref _opticalSubmissions);
             if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot?.FrameId ?? 0, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
             ReportSlowPresentation("optical submission", _lastSubmitMs);
             _blurValid = true;
@@ -800,7 +804,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool measureGpu = _asyncOptical == null && (_retiringAsync == null || _retiringAsync.CleanupComplete);
         if (measureGpu) _sharedCopyTimer.Begin(_dev11!, _ctx11!);
-        try { _ctx11!.CopyResource(_outputTex11!, source); }
+        try { _ctx11!.CopyResource(_outputTex11!, source); _sharedCopies++; _sharedBytes += (long)_outW * _outH * 4; }
         finally { if (measureGpu) _sharedCopyTimer.End(_ctx11!); }
         _ctx11!.Flush();
         _sharedCopyCpu.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
@@ -827,6 +831,7 @@ internal sealed partial class GpuLiquidGlassRenderer : IDisposable
             fixed (byte* pixels = snapshot.Pixels)
                 _ctx11.UpdateSubresource(_captureTex, 0, null, (IntPtr)(pixels + offset), (uint)snapshot.Stride, 0);
         }
+        _cropCopies++; _cropBytes += (long)(region.Right-region.Left)*(region.Bottom-region.Top)*4;
         _hasCapture = true;
         _hasCapturedOnce = false;
         CaptureBackend = snapshot.Backend;

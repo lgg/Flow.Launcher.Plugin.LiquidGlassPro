@@ -42,7 +42,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         if (_asyncFailed) return false;
         try
         {
-            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess);
+            _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess, () => Interlocked.Increment(ref _opticalSubmissions));
             _asyncOptimized = optimized;
             var stage = _asyncOptical;
             if (stage.Failed || stage.BusyAgeMs >= 250)
@@ -105,6 +105,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private readonly DiagnosticJournal _journal;
         private readonly CaptureWorker _worker;
         private readonly GpuAccessGate _gpuAccess;
+        private readonly Action _onSubmitted;
         private readonly System.Threading.Timer _completionTimer;
         private readonly object _gate = new();
         private readonly List<Slot> _free = new(3);
@@ -131,8 +132,9 @@ internal sealed partial class GpuLiquidGlassRenderer
         private LiquidGlassParamsCB _lastGlass;
         private float _lastRadius;
         private bool _hasLast;
-        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal, GpuAccessGate gpuAccess)
+        internal AsyncOpticalStage(ID3D11Device device, byte[] vs, byte[] blur, byte[] glass, DiagnosticJournal journal, GpuAccessGate gpuAccess, Action onSubmitted)
         {
+            _onSubmitted = onSubmitted;
             _gpuAccess = gpuAccess;
             _device = device.QueryInterface<ID3D11Device>();
             _vsCode = vs; _blurCode = blur; _glassCode = glass; _journal = journal;
@@ -281,6 +283,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                         double submit = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                         _lastRequested = snapshot; _lastCrop = crop; _lastKey = key; _lastRadius = blurPx; _lastGlass = glass; _hasLast = true;
                         Interlocked.Increment(ref _submitted);
+                        _onSubmitted();
                         if (FrameTelemetry.Log.IsEnabled()) FrameTelemetry.Log.OpticalSubmitted(snapshot.FrameId, Stopwatch.GetTimestamp(), 1);
                         _pending = new Pending(new Completed(key, created, snapshot.SourcePresentAt, snapshot.FrameId, submit, slot), source, start);
                         transferred = true; slot = null;

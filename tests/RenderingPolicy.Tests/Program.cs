@@ -555,6 +555,12 @@ distributionBench.Add(37000, 1, 50, 45, (50,16,20,33,1,0), backend: "WGC");
 Check(distributionBench.Summary().Contains("async fallback=True"), "Mixed actual capture backends invalidate comparison");
 distributionBench.RestartStage(38000);
 Check(!distributionBench.Summary().Contains("stage p50/p95/p99"), "Stage reset drops previous distribution");
+var measuredUnique = new PerformanceBenchmark.WindowMetrics(12, 48, 65, 2, 4, 1024, 60, 4096, 100, 1000, 2000, 1, 2, 3, "WPF", "Original");
+Check(measuredUnique.Valid && !(measuredUnique with { CropBytes = -1 }).Valid, "Window telemetry rejects invalid counters");
+var uniqueBench = new PerformanceBenchmark(0);
+for (int i = 6; i <= 25; i++) uniqueBench.Add(i*1000, 1, 60, 60, (60,16,20,25,0,0), metrics: measuredUnique);
+uniqueBench.CompleteStage();
+Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0].Optical == 60, "Repeated presentations cannot inflate distinct source rate");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

@@ -155,7 +155,10 @@ internal sealed class GlassController : IDisposable
     private long _opticalSettingsRevision;
     private DispatcherDelayProbe? _dispatcherProbe;
     private readonly FrameIntervalStats _presentationIntervals = new(), _sourceAge = new();
-    private long _lastPresentationQpc;
+    private long _lastPresentationQpc, _lastPresentedSourceId;
+    private int _uniqueSourceFrames, _repeatedSourceFrames;
+    private (long Optical, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes) _previousGpuWork;
+    private TimeSpan? _previousProcessCpu;
     private long _ddaRefreshRevision;
     private int _motionX, _motionY;
     private double _lastMotionMs, _lastStallWarningMs = double.NegativeInfinity, _lastGeometryWarningMs = double.NegativeInfinity;
@@ -789,7 +792,7 @@ internal sealed class GlassController : IDisposable
     private void UnhookRenderingLoop()
     {
         _presentationPulse?.Dispose(); _presentationPulse = null;
-        _lastPresentationQpc = 0; ResetCompositionClock();
+        _lastPresentationQpc = _lastPresentedSourceId = 0; ResetCompositionClock();
         _presentationIntervals.Take(); _sourceAge.Take();
         _dispatcherProbe?.Dispose(); _dispatcherProbe = null;
         if (_backgroundTimer != null) { _backgroundTimer.Stop(); _backgroundTimer.Tick -= OnBackgroundTimer; }
@@ -1762,6 +1765,13 @@ internal sealed class GlassController : IDisposable
         if (frames != _lastPresentedFrames)
         {
             _fpsFrames += (int)Math.Max(0, frames - _lastPresentedFrames);
+            long sourceId = _gpuRenderer.LastPresentedFrameId;
+            if (sourceId > 0)
+            {
+                if (sourceId != _lastPresentedSourceId) _uniqueSourceFrames++;
+                else _repeatedSourceFrames++;
+                _lastPresentedSourceId = sourceId;
+            }
             long nowQpc = Stopwatch.GetTimestamp();
             if (_lastPresentationQpc > 0) _presentationIntervals.Add(Stopwatch.GetElapsedTime(_lastPresentationQpc, nowQpc).TotalMilliseconds);
             _lastPresentationQpc = nowQpc;
@@ -1812,6 +1822,8 @@ internal sealed class GlassController : IDisposable
         _lastStreamProduced = _backgroundCapture.StreamProduced;
         _lastStreamDropped = _backgroundCapture.StreamDropped;
         _lastGpuGateSkips = _gpuGateSkips;
+        _uniqueSourceFrames = _repeatedSourceFrames = 0;
+        _previousGpuWork = _gpuRenderer.WorkCounters;
     }
 
     internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false)
@@ -2121,7 +2133,7 @@ internal sealed class GlassController : IDisposable
     }
 
     private void RecordBenchmark(double now, double seconds, int optical, int accepted,
-        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95, double[] rawIntervals, double[] rawAges, bool rawIntervalsTruncated, bool rawAgesTruncated)
+        (int Count, double P50, double P95, double P99, int Over33, int Over50) intervals, double? ageP95, double[] rawIntervals, double[] rawAges, bool rawIntervalsTruncated, bool rawAgesTruncated, PerformanceBenchmark.WindowMetrics metrics)
     {
         var benchmark = _benchmark;
         if (benchmark == null || benchmark.Paused || !_benchmarkModeApplied || _benchmarkAdvanceQueued ||
@@ -2156,7 +2168,7 @@ internal sealed class GlassController : IDisposable
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)))) benchmark.MarkFallback();
         bool complete = benchmark.Add(now, seconds, optical, accepted, intervals, ageP95,
             _backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames, _backgroundCapture.StreamProduced - _lastStreamProduced,
-            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated);
+            (int)Math.Clamp(_gpuGateSkips - _lastGpuGateSkips, 0, int.MaxValue), active?.Backend ?? _gpuRenderer.CaptureBackend, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated, metrics);
         if (!complete)
         {
             if (now - _lastCheckpointMs >= 5000) SaveBenchmarkCheckpoint();
@@ -2181,6 +2193,35 @@ internal sealed class GlassController : IDisposable
         }));
     }
 
+    private PerformanceBenchmark.WindowMetrics SampleBenchmarkMetrics()
+    {
+        double? cpu = null; long? workingSet = null, privateBytes = null;
+        if (_benchmark != null && !_benchmark.Paused)
+        {
+            try
+            {
+                using var process = Process.GetCurrentProcess();
+                var current = process.TotalProcessorTime;
+                if (_previousProcessCpu is { } previous && current >= previous) cpu = (current - previous).TotalMilliseconds;
+                _previousProcessCpu = current;
+                workingSet = process.WorkingSet64; privateBytes = process.PrivateMemorySize64;
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+            { _previousProcessCpu = null; }
+        }
+        else _previousProcessCpu = null;
+        var work = _gpuRenderer.WorkCounters;
+        static long Delta(long current, long previous) => Math.Max(0, current - previous);
+        double gpuMs = _gpuRenderer.LastGpuPassMs;
+        return new(_uniqueSourceFrames, _repeatedSourceFrames, Delta(work.Optical, _previousGpuWork.Optical),
+            Delta(_backgroundCapture.StreamDropped, _lastStreamDropped),
+            Delta(work.CropCopies, _previousGpuWork.CropCopies), Delta(work.CropBytes, _previousGpuWork.CropBytes),
+            Delta(work.SharedCopies, _previousGpuWork.SharedCopies), Delta(work.SharedBytes, _previousGpuWork.SharedBytes),
+            cpu, workingSet, privateBytes, double.IsFinite(gpuMs) ? gpuMs : null,
+            _presentationPulse?.LastQueueP95Ms, _presentationPulse?.LastCallbackP95Ms,
+            _activeBackend, _gpuRenderer.OpticsStatus);
+    }
+
     private void UpdateFpsSample()
     {
         double now = _frameClock.Elapsed.TotalMilliseconds;
@@ -2198,7 +2239,8 @@ internal sealed class GlassController : IDisposable
         Trace("GPU-COPY", _gpuRenderer.TakeCopyTiming());
         Trace("DDA-INPUT", $"desktop frames/s={(_backgroundCapture.DdaDesktopFrames - _lastDdaDesktopFrames) / seconds:F1}; accumulated={_backgroundCapture.DdaAccumulatedFrames - _lastDdaAccumulated}; timeouts={_backgroundCapture.DdaTimeouts - _lastDdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly - _lastDdaPointerOnly}; relevant frames={_backgroundCapture.DdaRelevantFrames - _lastDdaRelevant}");
         TrimBackgroundRate(_backgroundUpdates, now); TrimBackgroundRate(_backgroundChanges, now);
-        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated);
+        var metrics = SampleBenchmarkMetrics();
+        RecordBenchmark(now, seconds, _fpsFrames, (int)Math.Clamp(_liveAcceptedTotal - _lastLiveAcceptedTotal, 0, int.MaxValue), intervalSample, ageSample.Count > 0 ? ageSample.P95 : null, rawIntervals, rawAges, rawIntervalsTruncated, rawAgesTruncated, metrics);
         ResetPacingCounters();
         _fpsFrames = 0;
         _fpsStart = now;

@@ -7,7 +7,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 2;
+    private const int Schema = 3;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
@@ -107,14 +107,20 @@ internal static class BenchmarkHistory
     {
         static string Csv(string? value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
         static string N(double? value) => value?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "";
-        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,optical_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,displayed_fps\n");
+        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,displayed_fps\n");
         for (int i = 0; i < report.Stages.Length; i++)
         {
             var s = report.Stages[i];
-            rows.AppendLine(string.Join(",", new[] { N(i+1), Csv(s.Mode.Name), Csv(s.Actual), N(s.Seconds), N(s.Optical),
+            rows.AppendLine(string.Join(",", new[] { N(i+1), Csv(s.Mode.Name), Csv(s.Actual), N(s.Seconds), N(s.Optical), N(s.UniqueRate),
                 N(s.Accepted), N(s.SourceFrames), N(s.ProducedFrames), N(s.Intervals), N(s.P50), N(s.P95), N(s.P99),
                 N(s.Over33), N(s.Over50), N(s.AgeP95), N(s.GateSkips), s.Fallback ? "true" : "false",
-                s.StagePercentiles ? "true" : "false", s.StageAgePercentile ? "true" : "false", "" }));
+                s.StagePercentiles ? "true" : "false", s.StageAgePercentile ? "true" : "false",
+                N(s.Windows?.Sum(w => (double)w.OpticalSubmissions)), N(s.Windows?.Sum(w => (double)w.RepeatedSources)),
+                N(s.Windows?.Sum(w => (double)w.MailboxDrops)), N(s.Windows?.Sum(w => (double)w.CropCopies)), N(s.Windows?.Sum(w => (double)w.CropBytes)),
+                N(s.Windows?.Sum(w => (double)w.SharedCopies)), N(s.Windows?.Sum(w => (double)w.SharedBytes)),
+                N(s.Windows is { Length: > 0 } ws && ws.All(w => w.ProcessCpuMs.HasValue) ? ws.Sum(w => w.ProcessCpuMs) : null),
+                N(s.Windows is { Length: > 0 } wm ? wm.Max(w => w.ProcessWorkingSetBytes) : null),
+                N(s.Windows is { Length: > 0 } wp ? wp.Max(w => w.ProcessPrivateBytes) : null), "" }));
         }
         bool json = WriteJson(root, "last-benchmark.json", report);
         bool csv = SaveText(root, "last-benchmark.csv", rows.ToString());
