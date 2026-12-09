@@ -217,7 +217,7 @@ internal sealed class DdaDesktopCapture
         return snapshot;
     }
     private readonly object _poolGate = new();
-    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 8_000_000);
+    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 32_000_000);
     private long _poolGeneration;
 
     internal static PixelRegion[] GetCompatibleOutputs(ID3D11Device device)
@@ -649,7 +649,7 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            if (generation == _poolGeneration) { _pool.Store(width, height, texture); return; }
+            if (generation == _poolGeneration) { _pool.Store(width, height, texture, (long)width*height*4); return; }
         }
         texture.Dispose();
     }

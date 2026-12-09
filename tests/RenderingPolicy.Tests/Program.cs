@@ -207,6 +207,14 @@ Check(Enumerable.Range(0, 60).Count(i => pacer.ShouldPresent(i * 1000.0 / 60 - (
 Check(RenderingPolicy.CanHoldMovingTransition(false, true, 100), "Brief cross-monitor transition can retain current opening's surface");
 Check(!RenderingPolicy.CanHoldMovingTransition(false, true, 151), "Cross-monitor hold is strictly bounded");
 Check(!RenderingPolicy.CanHoldMovingTransition(false, false, 100), "Opening without a valid image cannot retain old content");
+using (var byteCache = new SizedResourceCache<MemoryStream>(4, 1000))
+{
+    var a = new MemoryStream(); var b = new MemoryStream();
+    byteCache.Store(5, 5, a, 400); byteCache.Store(5, 5, b, 800);
+    Check(!a.CanRead && b.CanRead && byteCache.TotalCost == 800, "Byte budget accounts for grouped texture cost");
+    byteCache.TrimTo(100);
+    Check(!b.CanRead && byteCache.TotalCost == 0, "Idle trim disposes cached resources");
+}
 using (var surfaces = new SizedResourceCache<MemoryStream>(2, 400))
 {
     var first = new MemoryStream();

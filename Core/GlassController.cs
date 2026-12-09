@@ -871,6 +871,7 @@ internal sealed class GlassController : IDisposable
         _presentationPulse?.SetRate(PulseRate());
         // Draining a packet can retire native textures as well as render.
         // Keep both operations outside a stalled worker's device ownership.
+        if (!geometryCurrent && !RefreshPhysicalGeometry()) return;
         using var access = _gpuAccess.TryEnterUi();
         if (!access.Acquired)
         {
@@ -1065,7 +1066,6 @@ internal sealed class GlassController : IDisposable
         _forceNextRender = false;
         _geometryDirty = false;
 
-        if (!geometryCurrent && !RefreshPhysicalGeometry()) return;
         force |= _geometryDirty || _forceNextRender;
         _geometryDirty = _forceNextRender = false;
         int screenX = _screenX, screenY = _screenY, pxW = _pixelWidth, pxH = _pixelHeight;
