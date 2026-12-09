@@ -87,6 +87,8 @@ jobs:
           if ($version -ne $projectVersion) { throw 'Plugin and project versions differ' }
           if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "v$version") { throw 'Tag and plugin versions differ' }
           "tag=v$version" >> $env:GITHUB_OUTPUT
+          $notes = "docs/release-v$version.md"
+          if (Test-Path $notes) { "notes=$notes" >> $env:GITHUB_OUTPUT }
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -98,7 +100,7 @@ jobs:
             Flow.Launcher.Plugin.LiquidGlassPro.zip
             ${{ runner.temp }}/liquidglass-native/DirectCompositionProbe.exe
             ${{ runner.temp }}/liquidglass-native/DirectCompositionWpfHost.zip
-          body_path: docs/release-v2.1.33.md
+          body_path: ${{ steps.version.outputs.notes }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

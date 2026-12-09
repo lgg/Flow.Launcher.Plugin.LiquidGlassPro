@@ -466,7 +466,8 @@ for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
     double start = repeatedBench.StartedAt;
     bool best = repeatedBench.Current.Name == "direct";
     for (int second = 6; second <= 25; second++)
-        repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
+        repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0),
+            metrics: new PerformanceBenchmark.WindowMetrics(best ? 58 : 40, best ? 2 : 0, best ? 60 : 40, 0, 0, 0, 0, 0, null, null, null, null, null, null, "WPF", "Original"));
     repeatedBench.CompleteStage();
     bool advanced = repeatedBench.Advance(start + 25000);
     if (stage == 10) Check(repeatedBench.Current.Name == "crop+direct+roi", "Second cycle reverses order");
@@ -480,6 +481,15 @@ var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll
 winningChoice!.Mode.ApplyTo(recommendedSettings, winningChoice.Sources);
 Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll && !recommendedSettings.ExperimentalDirectRoi, "Apply exact measured flags without automatic crop");
 Check(new PerformanceBenchmark(0).BestChoice() == null, "Incomplete benchmark has no applicable choice");
+var missingSources = new PerformanceBenchmark(0, optics: true);
+for (int stage = 0; stage < missingSources.TotalStages; stage++)
+{
+    double started = missingSources.StartedAt;
+    for (int second = 6; second <= 25; second++)
+        missingSources.Add(started + second * 1000, 1, 60, 60, (60,16,20,33,0,0));
+    missingSources.CompleteStage(); missingSources.Advance(started + 25000);
+}
+Check(missingSources.BestChoice() == null, "Submission-only metrics cannot generate a recommendation without distinct source evidence");
 Check(double.IsPositiveInfinity(RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, true)) &&
     RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, false) == 8, "Single poll disables only intermediate retries");
 string historyRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lg-bench-" + Guid.NewGuid().ToString("N"));

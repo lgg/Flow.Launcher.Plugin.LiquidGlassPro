@@ -70,7 +70,7 @@ internal sealed class PerformanceBenchmark
         double SourceFrames = 0, double ProducedFrames = 0, int GateSkips = 0, string Actual = "",
         bool StagePercentiles = false, bool StageAgePercentile = false, WindowMetrics[]? Windows = null)
     {
-        public double UniqueRate => Windows is { Length: > 0 } ? Windows.Sum(x => (double)x.UniqueSources) / Math.Max(.001, Seconds) : Optical;
+        public double UniqueRate => Windows is { Length: > 0 } ? Windows.Sum(x => (double)x.UniqueSources) / Math.Max(.001, Seconds) : 0;
     }
     internal Measurement[] Measurements => _measurements.ToArray();
     private readonly List<double> _p95 = new(), _p99 = new(), _ageP95 = new();
