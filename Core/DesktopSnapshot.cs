@@ -33,14 +33,16 @@ internal sealed class DesktopSnapshot
     internal bool IsDirectRoi { get; }
     internal bool IsDdaModern { get; }
     internal bool IsMonitorWgc { get; }
+    internal bool WgcEvents { get; }
+    internal bool WgcModern { get; }
     internal bool IsLive => IsDda || IsMonitorWgc || SourceWindow != IntPtr.Zero;
-    internal string Backend => IsDda ? (IsDdaModern ? "DuplicateOutput1 / " : "DuplicateOutput / ") + (IsDirectRoi ? "DXGI Desktop Duplication (experimental WCA; direct ROI)" : "DXGI Desktop Duplication (experimental WCA; GPU-direct)") : IsMonitorWgc ? "Windows Graphics Capture (monitor; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
-        $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
+    internal string Backend => IsDda ? (IsDdaModern ? "DuplicateOutput1 / " : "DuplicateOutput / ") + (IsDirectRoi ? "DXGI Desktop Duplication (experimental WCA; direct ROI)" : "DXGI Desktop Duplication (experimental WCA; GPU-direct)") : IsMonitorWgc ? $"Windows Graphics Capture (monitor; GPU-direct; {(WgcEvents ? "events" : "poll")}; {(WgcModern ? "26100 options" : "legacy options")})" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
+        $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")}; {(WgcEvents ? "events" : "poll")}; {(WgcModern ? "26100 options" : "legacy options")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false, long sourcePresentAt = 0, bool isMonitorWgc = false, bool isDirectRoi = false, bool isDdaModern = false)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false, long sourcePresentAt = 0, bool isMonitorWgc = false, bool isDirectRoi = false, bool isDdaModern = false, bool wgcEvents = false, bool wgcModern = false)
     {
         Bounds = bounds; Pixels = pixels; Trigger = trigger; SourcePresentAt = sourcePresentAt; SourceWindow = sourceWindow;
-        IsDda = isDda; IsDdaModern = isDda && isDdaModern; IsDirectRoi = isDda && isDirectRoi; IsMonitorWgc = isMonitorWgc; SourceCount = isMonitorWgc ? 1 : sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
+        WgcEvents = wgcEvents; WgcModern = wgcModern; IsDda = isDda; IsDdaModern = isDda && isDdaModern; IsDirectRoi = isDda && isDirectRoi; IsMonitorWgc = isMonitorWgc; SourceCount = isMonitorWgc ? 1 : sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
         if (gpuTexture != null) _gpu = new(gpuTexture, recycle ?? (texture => texture.Dispose()));
         GpuDevice = gpuDevice; GpuRevision = gpuRevision;
     }

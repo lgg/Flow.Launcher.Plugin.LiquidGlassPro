@@ -33,7 +33,7 @@ internal sealed class GlassController : IDisposable
     private readonly HashSet<PixelRegion> _verifiedDdaOutputs = new();
     private PixelRegion[] _ddaCompatibleOutputs = Array.Empty<PixelRegion>();
     private int _ddaProofDeviceGeneration = -1;
-    private bool _ddaProofModern, _lastDdaModernSetting, _lastWgcEventsSetting;
+    private bool _ddaProofModern, _lastDdaModernSetting, _lastWgcEventsSetting, _lastWgcModernSetting;
     private bool _ddaTrialBlocked, _lastDdaWideSetting;
     private BackgroundSourceMode _lastBackgroundSource;
     private bool DdaRequested => _settings.BackgroundSource == BackgroundSourceMode.Auto && _settings.ExperimentalDdaExclusion;
@@ -275,10 +275,10 @@ internal sealed class GlassController : IDisposable
             if (!_attached)
                 Attach();
 
-            if (_lastBackgroundSource != _settings.BackgroundSource || _lastDdaModernSetting != _settings.ExperimentalDuplicateOutput1 || _lastWgcEventsSetting != _settings.ExperimentalWgcEvents)
+            if (_lastBackgroundSource != _settings.BackgroundSource || _lastDdaModernSetting != _settings.ExperimentalDuplicateOutput1 || _lastWgcEventsSetting != _settings.ExperimentalWgcEvents || _lastWgcModernSetting != _settings.ExperimentalWgcModern)
             {
                 _lastBackgroundSource = _settings.BackgroundSource;
-                _lastDdaModernSetting = _settings.ExperimentalDuplicateOutput1; _lastWgcEventsSetting = _settings.ExperimentalWgcEvents;
+                _lastDdaModernSetting = _settings.ExperimentalDuplicateOutput1; _lastWgcEventsSetting = _settings.ExperimentalWgcEvents; _lastWgcModernSetting = _settings.ExperimentalWgcModern;
                 _captureGeneration++;
                 _backgroundCapture.Stop();
                 CancelProbe(resetAttempt: true);
@@ -1390,7 +1390,7 @@ internal sealed class GlassController : IDisposable
             var task = _backgroundCapture.TryCaptureAsync(hwnd, windowRegion, region, trigger, _desktopSnapshot, _openingSnapshot,
                 _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0, device,
                 _settings.BackgroundSource == BackgroundSourceMode.MonitorGraphicsCapture ? monitor : IntPtr.Zero,
-                _settings.ExperimentalWgcEvents);
+                _settings.ExperimentalWgcEvents, _settings.ExperimentalWgcModern, _settings.RefreshFps);
             if (task == null) { _snapshotCaptureInProgress = false; return; }
             _ = CompleteSnapshotCaptureAsync(task, generation, hwnd, _window!.Dispatcher);
         }
@@ -2334,7 +2334,7 @@ internal sealed class GlassController : IDisposable
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
             "DirectComposition production backend: unsupported — " + DirectCompositionHostPolicy.UnsupportedReason(_window?.AllowsTransparency == true, false, true, true, _pixelWidth, _pixelHeight),
-            $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
+            $"WGC event scheduling requested={_settings.ExperimentalWgcEvents}; modern options requested={_settings.ExperimentalWgcModern}; {_backgroundCapture.WgcModernDiagnostics}; arrivals={_backgroundCapture.WgcArrivals}; frames={_backgroundCapture.WgcFrames}; copies={_backgroundCapture.WgcCopyWork.Copies}; bytes={_backgroundCapture.WgcCopyWork.Bytes}",
             $"DDA capture copies={_backgroundCapture.DdaCaptureWork.Copies}; bytes={_backgroundCapture.DdaCaptureWork.Bytes}; direct ROI frames={_backgroundCapture.DirectRoiFrames}",
             $"GPU initialized: {_gpuRenderer.IsReady}; D3DImage front buffer: {_gpuRenderer.ImageSource.IsFrontBufferAvailable}",
             $"Frame pacing (last sample): {_lastPacingSample}",

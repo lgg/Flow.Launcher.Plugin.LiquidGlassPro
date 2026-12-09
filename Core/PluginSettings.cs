@@ -68,6 +68,7 @@ public sealed class PluginSettings
     public bool DdaAutoCrop { get; set; }
     public bool DdaSinglePoll { get; set; }
     public bool ExperimentalWgcEvents { get; set; }
+    public bool ExperimentalWgcModern { get; set; }
     public bool ExperimentalDuplicateOutput1 { get; set; }
     public bool ExperimentalDirectRoi { get; set; }
     public bool? DdaDirectOverride { get; set; }

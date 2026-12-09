@@ -335,12 +335,13 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal bool WgcFramePending => _capture.FramePending;
     internal long WgcArrivals => _capture.Arrivals;
     internal long WgcFrames => _capture.Frames;
+    internal string WgcModernDiagnostics => _capture.ModernDiagnostics;
     internal (long Copies, long Bytes) WgcCopyWork => _capture.CopyWork;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
         PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice,
-        IntPtr monitorWgc = default, bool eventDriven = false)
+        IntPtr monitorWgc = default, bool eventDriven = false, bool modern = false, int fps = 60)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -372,7 +373,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         _lastMode = false;
                     }
                     _dda.Close();
-                    _capture.BeginRequest(eventDriven);
+                    _capture.BeginRequest(eventDriven, modern, fps);
                     bool Canceled() => epoch != Volatile.Read(ref _epoch);
                     bool monitorHandled = false;
                     snapshot = null; detail = "";
