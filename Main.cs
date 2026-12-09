@@ -87,7 +87,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(tests, term, "Pause performance benchmark", "Keep completed stages and measured progress", "benchmark pause", 142,
             () => { _controller?.RequestBenchmarkPause(); return false; });
         AddResult(tests, term, "Resume performance benchmark", "Continue the existing profile after warmup", "benchmark resume", 141,
-            () => { _controller?.RequestBenchmarkResume(); return false; });
+            () => { _controller?.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
         AddResult(tests, term, "Stop performance benchmark", "Discard unfinished run and restore original settings", "benchmark stop", 140,
             () => { _controller?.StopBenchmark(); return false; });
         bool testScope = route.Scope is CommandScope.Test or CommandScope.Legacy;
@@ -99,11 +99,12 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return applyResults;
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
+        if (testScope && term == "benchmark running") return BenchmarkMeasurementResults();
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Performance benchmark", "Ten modes, compact window; Enter starts/resumes, Esc pauses",
+        AddResult(tests, term, "Performance benchmark", "Ten modes, compact window; explicit start, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
@@ -301,28 +302,43 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return term is "benchmark" or "bench" or "benchmark full" or "benchmark repeat" or "benchmark full repeat";
     }
 
-    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false)
+    private static string BenchmarkQuery(Query query) =>
+        (string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword) + " test benchmark running";
+
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false) =>
+        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources);
+
+    private List<Result> BenchmarkMeasurementResults()
     {
-        string keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword;
-        string command = keyword + " test benchmark" + (sources ? " sources" : full ? " full" : "") + (cycles > 1 ? " repeat" : "");
-        _controller?.StartBenchmark(command, cycles, full, sources);
+        var results = new List<Result>();
+        if (_controller?.HasBenchmark != true)
+        {
+            AddResult(results, "", "No active benchmark", "Use lg test benchmark to select a profile", "", 160, () => false);
+            return results;
+        }
+        int rows = _controller.BenchmarkFull ? 7 : 1;
+        for (int i = 0; i < rows; i++)
+            AddResult(results, "", i == 0 ? "Benchmark measurement" : $"Measurement row {i + 1}",
+                "Keep the launcher stationary · use lg test benchmark resume to continue", "", 160 - i, () => false);
+        return results;
     }
 
     private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false)
     {
         var results = new List<Result>();
         AddRecommendation(results, query);
-        if (results.Count > 0) AddResult(results, "", "View benchmark report", "Read the last completed results", "", 190, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
-        Func<bool> execute = () => { StartBenchmark(query, full, cycles, sources); return false; };
-        AddResult(results, "", (sources ? "Capture source benchmark" : "Performance benchmark") + (full ? " — full window" : ""),
-            $"{cycles} cycle(s) · Enter starts/resumes · Esc pauses · keep stationary", "", 160, execute);
-        if (full)
+        AddResult(results, "", "View benchmark report", "Read the last completed results", "", 150, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
+        if (_controller?.HasBenchmark == true)
         {
-            for (int i = 1; i < Math.Min(7, PerformanceBenchmark.Modes.Length); i++)
-            {
-                var mode = PerformanceBenchmark.Modes[i];
-                AddResult(results, "", $"Stage {i + 1}: {mode.Name}", "Part of the same benchmark · Enter starts/resumes the run", "", 160 - i, execute);
-            }
+            AddResult(results, "", "Resume benchmark", "Continue unfinished session after warmup", "", 210,
+                () => { _controller.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
+            AddResult(results, "", "Stop benchmark", "Discard unfinished session; completed report is retained", "", 140,
+                () => { _controller.StopBenchmark(); return false; });
+        }
+        else
+        {
+            AddResult(results, "", "Start new " + (sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
+                $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources); return false; });
         }
         return results;
     }
@@ -331,7 +347,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     {
         if (_controller?.BenchmarkChoice is not { } choice) return;
         AddResult(results, "", $"Apply recommended configuration: {choice.Mode.Name}",
-            "Save measured capture and rendering options; visual settings unchanged", "", 200, () =>
+            "Save measured capture and rendering options ·  + _controller.RecommendationProvenance, "", 200, () =>
             {
                 Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
                 {

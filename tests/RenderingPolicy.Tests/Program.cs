@@ -436,7 +436,8 @@ Check(PerformanceBenchmark.MatchesQuery(" LG benchmark ", "lg benchmark") &&
     !PerformanceBenchmark.MatchesQuery("", "lg benchmark"), "Exact active command detects query erasure");
 Check(PerformanceBenchmark.DecideQuery(false, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Hidden query clearing pauses instead of cancelling");
 Check(PerformanceBenchmark.DecideQuery(true, false, true, false, false) == PerformanceBenchmark.QueryAction.Wait, "Reopen with cleared query remains paused");
-Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen on same query resumes");
+Check(PerformanceBenchmark.DecideQuery(true, true, true, false, false) == PerformanceBenchmark.QueryAction.Wait &&
+    PerformanceBenchmark.DecideQuery(true, true, true, true, false) == PerformanceBenchmark.QueryAction.Resume, "Reopen does not resume without explicit request");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, false, false) == PerformanceBenchmark.QueryAction.Pause, "Erasing visible active query pauses");
 Check(PerformanceBenchmark.DecideQuery(true, false, false, true, false) == PerformanceBenchmark.QueryAction.Wait &&
     PerformanceBenchmark.DecideQuery(true, false, false, true, true) == PerformanceBenchmark.QueryAction.Cancel, "Canonical query selection has bounded wait");
@@ -472,6 +473,25 @@ try
 {
     Check(BenchmarkHistory.Save(historyRoot, "completed test") && BenchmarkHistory.Load(historyRoot) == "completed test", "Completed report persists independently");
     Check(BenchmarkHistory.Save(historyRoot, "next complete") && BenchmarkHistory.Load(historyRoot) == "next complete", "Completed report replaced atomically");
+    string context = BenchmarkHistory.ContextKey(new PluginSettings(), false);
+    Check(BenchmarkHistory.SaveSession(historyRoot, context, true, new PixelRegion(0,0,500,500),
+        new PixelRegion(0,0,500,500), new PixelRegion(0,0,1920,1080), 1, false, "stage report", movedBench), "Session checkpoint saved");
+    var saved = BenchmarkHistory.LoadSession(historyRoot);
+    var restored = PerformanceBenchmark.Restore(saved?.State, 90000);
+    Check(saved?.Full == true && restored?.Paused == true && restored.Index == 1 && restored.WarmupRemaining(90000) == 5,
+        "Persisted session restores paused, with completed stage and fresh warmup");
+    Check(PerformanceBenchmark.Restore(movedBench.CaptureCheckpoint() with { Index = 999 }, 0) == null, "Reject corrupt stage index");
+    var recommendation = BenchmarkHistory.CreateRecommendation(context, winningChoice!);
+    Check(BenchmarkHistory.SaveRecommendation(historyRoot, recommendation) &&
+        BenchmarkHistory.LoadRecommendation(historyRoot) is { } persisted &&
+        BenchmarkHistory.ChoiceOf(persisted).Mode == winningChoice!.Mode, "Recommendation persists separately");
+    Check(BenchmarkHistory.ClearSession(historyRoot) && BenchmarkHistory.LoadSession(historyRoot) == null &&
+        BenchmarkHistory.LoadRecommendation(historyRoot) != null && BenchmarkHistory.Load(historyRoot) == "next complete",
+        "Discarding a session retains last report and recommendation");
+    var changedSettings = new PluginSettings { DdaSinglePoll = true };
+    Check(BenchmarkHistory.ContextKey(changedSettings, false) == context, "Measured flags do not invalidate context");
+    changedSettings.BlurRadius += 1;
+    Check(BenchmarkHistory.ContextKey(changedSettings, false) != context, "Different optics invalidate context");
 }
 finally { if (System.IO.Directory.Exists(historyRoot)) System.IO.Directory.Delete(historyRoot, true); }
 var gpuGate = new GpuAccessGate();

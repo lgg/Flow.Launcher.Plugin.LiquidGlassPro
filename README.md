@@ -132,9 +132,9 @@ The guarded WGC monitor experiment is available from Windows 10 2004 onward but 
 | `lg test benchmark sources [repeat]` | Compare automatic, WGC windows and guarded WGC monitor |
 | `lg test benchmark pause` / `resume` / `stop` | Pause, resume or explicitly discard unfinished run |
 | `lg test last` | Last completed report |
-| `lg test benchmark apply` | Apply the most recent comparable result in the current session |
+| `lg test benchmark apply` | Apply the last compatible saved recommendation |
 
-Hiding Flow or changing its query pauses the run. Resume with the original benchmark command or `lg test benchmark resume`: completed stages and partial measurements at the same position survive, with a fresh five-second warmup. Moving to a different position restarts only the incomplete stage; return to the original display, size and DPI before continuing. Relocation is reported and suppresses automatic ranking. Full process exit or changing rendering settings ends the in-memory run. After a comparable run, select **Apply recommended configuration** to save the winning settings. No setting is applied without selection. Legacy explicit commands remain supported.
+Hiding Flow or changing its query pauses the run. Select Resume from the benchmark menu or use `lg test benchmark resume`: completed stages and checkpointed partial measurements at the same position survive, with a fresh five-second warmup. Returning to the measurement screen alone does not resume a paused run. Moving to a different position restarts only the incomplete stage; return to the original display, size and DPI before continuing. Relocation is reported and suppresses automatic ranking. Session checkpoints are saved every five seconds of measurement, on pause and between stages. Restarting Flow restores the session on explicit resume; incompatible settings must be restored or the session explicitly stopped. After a comparable run, select **Apply recommended configuration** to save the winning settings. No setting is applied without selection. Legacy explicit commands remain supported.
 
 ---
 

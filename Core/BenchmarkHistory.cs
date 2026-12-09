@@ -1,10 +1,97 @@
 using System.IO;
 using System.Text;
+using System.Text.Json;
+using System.Security.Cryptography;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
+    private const int Schema = 1;
+    private const int MaxJsonBytes = 2 * 1024 * 1024;
+    internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
+        PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
+        string Results, PerformanceBenchmark.Checkpoint State);
+    internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
+        bool Sources, string Description);
+    internal static string ContextKey(PluginSettings settings, bool sources)
+    {
+        var normalized = settings.Copy();
+        normalized.DdaWait = normalized.DdaCompact = normalized.DdaDirect = false;
+        normalized.DdaAutoCrop = normalized.DdaSinglePoll = normalized.DdaLowLatency = false;
+        normalized.ExperimentalCompositionPacing = normalized.ExperimentalAsyncOptical = false;
+        normalized.TraceDispatcherOperations = false;
+        if (sources) normalized.BackgroundSource = BackgroundSourceMode.Auto;
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(normalized)));
+    }
+    private static bool ValidContext(string? value) => value != null && value.Length == 64 &&
+        value.All(c => char.IsAsciiHexDigit(c));
+    internal static Session? LoadSession(string root)
+    {
+        var s = ReadJson<Session>(root, "benchmark-session.json");
+        if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.Results == null ||
+            s.Results.Length > 128 * 1024 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 ||
+            s.SavedAt == default || PerformanceBenchmark.Restore(s.State, 0) == null) return null;
+        return s;
+    }
+    internal static bool SaveSession(string root, string context, bool full, PixelRegion window, PixelRegion stageWindow,
+        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>
+        WriteJson(root, "benchmark-session.json", new Session(Schema, DateTimeOffset.UtcNow, context, full,
+            window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint()));
+    internal static bool ClearSession(string root)
+    {
+        try { File.Delete(Path.Combine(root, "benchmark-session.json")); return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+    internal static Recommendation? LoadRecommendation(string root)
+    {
+        var s = ReadJson<Recommendation>(root, "benchmark-recommendation.json");
+        if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.SavedAt == default ||
+            string.IsNullOrWhiteSpace(s.Description) || s.Description.Length > 8192 ||
+            !(s.Sources ? PerformanceBenchmark.SourceModes : PerformanceBenchmark.Modes).Any(x => x.Name == s.Mode)) return null;
+        return s;
+    }
+    internal static PerformanceBenchmark.Choice ChoiceOf(Recommendation recommendation) =>
+        new((recommendation.Sources ? PerformanceBenchmark.SourceModes : PerformanceBenchmark.Modes)
+            .Single(x => x.Name == recommendation.Mode), recommendation.Sources, recommendation.Description);
+    internal static Recommendation CreateRecommendation(string context, PerformanceBenchmark.Choice choice) =>
+        new(Schema, DateTimeOffset.UtcNow, context, choice.Mode.Name, choice.Sources, choice.Description);
+    internal static bool SaveRecommendation(string root, Recommendation recommendation) =>
+        WriteJson(root, "benchmark-recommendation.json", recommendation);
+    private static T? ReadJson<T>(string root, string name) where T : class
+    {
+        try
+        {
+            using var stream = File.OpenRead(Path.Combine(root, name));
+            if (stream.Length > MaxJsonBytes) return null;
+            return JsonSerializer.Deserialize<T>(stream);
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (JsonException) { return null; }
+    }
+    private static bool WriteJson<T>(string root, string name, T value)
+    {
+        string temporary = Path.Combine(root, name + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(value);
+            if (data.Length > MaxJsonBytes) return false;
+            Directory.CreateDirectory(root);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { stream.Write(data); stream.Flush(true); }
+            File.Move(temporary, Path.Combine(root, name), true);
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        finally
+        {
+            try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     internal static string Load(string root)
     {
         try
