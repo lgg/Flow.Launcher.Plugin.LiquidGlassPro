@@ -460,7 +460,7 @@ Check(CommandRoute.Parse(" test   benchmark full repeat ").Scope == CommandScope
     CommandRoute.Parse("test benchmark full repeat").Term == "benchmark full repeat" &&
     CommandRoute.Parse("benchmark").Scope == CommandScope.Legacy && CommandRoute.Parse("").Scope == CommandScope.Root, "Test namespace and legacy compatibility");
 var repeatedBench = new PerformanceBenchmark(0, 2);
-Check(repeatedBench.TotalStages == 20 && repeatedBench.Remaining(0) == 500, "Two-cycle duration and stage count");
+Check(repeatedBench.TotalStages == 22 && repeatedBench.Remaining(0) == 550, "Two-cycle duration and stage count");
 for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
 {
     double start = repeatedBench.StartedAt;
@@ -469,15 +469,16 @@ for (int stage = 0; stage < repeatedBench.TotalStages; stage++)
         repeatedBench.Add(start + second * 1000, 1, best ? 60 : 40, best ? 58 : 40, (60,16,20,33,best ? 0 : 10,0));
     repeatedBench.CompleteStage();
     bool advanced = repeatedBench.Advance(start + 25000);
-    if (stage == 9) Check(repeatedBench.Current.Name == "crop+direct+singlepoll+clock", "Second cycle reverses order");
+    if (stage == 10) Check(repeatedBench.Current.Name == "crop+direct+roi", "Second cycle reverses order");
     Check(advanced == (stage < repeatedBench.TotalStages - 1), "Repeated run advances exact stage count");
 }
 Check(repeatedBench.Recommendation().Contains("Recommended (not applied): direct"), "Complete repeated benchmark recommends best measured configuration");
 var winningChoice = repeatedBench.BestChoice();
 Check(winningChoice != null && winningChoice.Mode.Name == "direct", "Structured choice matches benchmark ranking");
-var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll = true };
+Check(!new PluginSettings().ExperimentalDirectRoi, "Direct ROI is explicitly opt-in");
+var recommendedSettings = new PluginSettings { DdaAutoCrop = true, DdaSinglePoll = true, ExperimentalDirectRoi = true };
 winningChoice!.Mode.ApplyTo(recommendedSettings, winningChoice.Sources);
-Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll, "Apply exact measured flags without automatic crop");
+Check(recommendedSettings.DdaDirect && !recommendedSettings.DdaCompact && !recommendedSettings.DdaAutoCrop && !recommendedSettings.DdaSinglePoll && !recommendedSettings.ExperimentalDirectRoi, "Apply exact measured flags without automatic crop");
 Check(new PerformanceBenchmark(0).BestChoice() == null, "Incomplete benchmark has no applicable choice");
 Check(double.IsPositiveInfinity(RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, true)) &&
     RenderingPolicy.DdaRetryDeadline(16, 0, 16, 10, true, false) == 8, "Single poll disables only intermediate retries");

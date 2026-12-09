@@ -99,14 +99,14 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return applyResults;
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
-        if (testScope && term == "benchmark running") return BenchmarkMeasurementResults();
+        if (testScope && term == "benchmark running") return BenchmarkMeasurementResults(query);
         if (testScope && (term is "benchmark optics" or "benchmark optics repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, optics: true);
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Performance benchmark", "Ten modes, compact window; explicit start, Esc pauses",
+        AddResult(tests, term, "Performance benchmark", "Eleven modes, compact window; explicit start, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
             "benchmark full", 159, () => { StartBenchmark(query, true, 1); return false; });
@@ -165,6 +165,9 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddToggle(results, query, term, "ddasinglepoll", "DXGI single poll per frame",
             "Skip intermediate empty-poll retries; compare capture freshness and contention", "single poll capture", 125,
             () => _settings.DdaSinglePoll, value => _settings.DdaSinglePoll = value);
+        AddToggle(results, query, term, "ddaroi", "Direct DXGI ROI (experimental)",
+            "One capture copy for settled compact single-output regions; otherwise use compositor", "region capture", 125,
+            () => _settings.ExperimentalDirectRoi, value => _settings.ExperimentalDirectRoi = value);
         AddToggle(results, query, term, "ddadirect", "Direct GPU snapshot sampling",
             "Skip intermediate crop copy; reuse SRV", "direct texture", 125,
             () => _settings.DdaDirect, value => _settings.DdaDirect = value);
@@ -291,7 +294,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (route.Scope == CommandScope.Root) return basic;
         if (route.Scope == CommandScope.Test) return tests;
         results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddaroi", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
@@ -315,12 +318,13 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false) =>
         _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics);
 
-    private List<Result> BenchmarkMeasurementResults()
+    private List<Result> BenchmarkMeasurementResults(Query query)
     {
         var results = new List<Result>();
         if (_controller?.HasBenchmark != true)
         {
-            AddResult(results, "", "No active benchmark", "Use lg test benchmark to select a profile", "", 160, () => false);
+            AddRecommendation(results, query);
+            AddResult(results, "", "View benchmark report", "Completed results; use lg test benchmark to select a new profile", "", 160, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
             return results;
         }
         int rows = _controller.BenchmarkFull ? 7 : 1;
@@ -339,6 +343,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         {
             AddResult(results, "", "Resume benchmark", "Continue unfinished session after warmup", "", 210,
                 () => { _controller.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
+            AddResult(results, "", "Pause benchmark", "Restore original rendering options and save progress", "", 145,
+                () => { _controller.RequestBenchmarkPause(); return false; });
             AddResult(results, "", "Stop benchmark", "Discard unfinished session; completed report is retained", "", 140,
                 () => { _controller.StopBenchmark(); return false; });
         }

@@ -65,6 +65,7 @@
                     <CheckBox x:Name="DdaWaitCheck" Margin="0,6,0,0" Content="Bounded DXGI wait (experimental, up to 2 ms)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaCropCheck" Margin="0,6,0,0" Content="Compact settled capture" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaAutoCropCheck" Margin="0,6,0,0" Content="Automatic compact region (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="DdaRoiCheck" Margin="0,6,0,0" Content="Direct DXGI ROI (experimental, compact single-output)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaSinglePollCheck" Margin="0,6,0,0" Content="Single DXGI poll per frame (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="DdaDirectCheck" Margin="0,6,0,0" Content="Direct GPU snapshot sampling" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
                     <CheckBox x:Name="AsyncGpuCheck" Margin="0,6,0,0" Content="Async optical GPU (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>

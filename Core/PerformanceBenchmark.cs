@@ -179,7 +179,7 @@ internal sealed class PerformanceBenchmark
         if (_measurements.Count != TotalStages) return null;
         int cycles = TotalStages / _modeCount;
         var ranked = _measurements.GroupBy(x => x.Mode)
-            .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0))
+            .Where(group => group.Count() == cycles && group.All(x => !x.Fallback && x.Intervals > 0 && x.UniqueRate > 0))
             .Select(group => new
             {
                 Mode = group.Key, Optical = group.Average(x => x.Optical), Accepted = group.Average(x => x.Accepted), Unique = group.Average(x => x.UniqueRate),
@@ -251,7 +251,7 @@ internal sealed class PerformanceBenchmark
     }
 
     internal string Recommendation() => BestChoice()?.Description ?? (_measurements.Count != TotalStages
-        ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack interval data.");
+        ? "Recommendation unavailable: incomplete run." : "Recommendation unavailable: all modes fell back or lack valid source/interval data.");
 
     internal bool Advance(double now)
     {

@@ -7,11 +7,11 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 4;
+    private const int Schema = 5;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
-        string Results, PerformanceBenchmark.Checkpoint State);
+        string Results, PerformanceBenchmark.Checkpoint State, PluginSettings? OriginalSettings = null);
     internal sealed record Recommendation(int Version, DateTimeOffset SavedAt, string Context, string Mode,
         bool Sources, bool Optics, string Description);
     internal static string ContextKey(PluginSettings settings, bool sources, bool optics = false)
@@ -35,12 +35,13 @@ internal static class BenchmarkHistory
         var s = ReadJson<Session>(root, "benchmark-session.json");
         if (s == null || s.Version != Schema || !ValidContext(s.Context) || s.Results == null ||
             s.Results.Length > 128 * 1024 || !double.IsFinite(s.Dpi) || s.Dpi < 0 || s.Dpi > 10 ||
-            s.SavedAt == default || PerformanceBenchmark.Restore(s.State, 0) == null) return null;
+            s.SavedAt == default || PerformanceBenchmark.Restore(s.State, 0) == null ||
+            (s.OriginalSettings != null && s.Context != ContextKey(s.OriginalSettings, s.State.Sources, s.State.Optics))) return null;
         return s;
     }
     internal static Session CreateSession(string context, bool full, PixelRegion window, PixelRegion stageWindow,
-        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>
-        new(Schema, DateTimeOffset.UtcNow, context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint());
+        PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark, PluginSettings? originalSettings = null) =>
+        new(Schema, DateTimeOffset.UtcNow, context, full, window, stageWindow, monitorBounds, dpi, relocated, results, benchmark.CaptureCheckpoint(), originalSettings?.Copy());
     internal static bool SaveSession(string root, Session session) => WriteJson(root, "benchmark-session.json", session);
     internal static bool SaveSession(string root, string context, bool full, PixelRegion window, PixelRegion stageWindow,
         PixelRegion monitorBounds, double dpi, bool relocated, string results, PerformanceBenchmark benchmark) =>

@@ -37,6 +37,7 @@ public partial class SettingsControl : UserControl
             DdaWaitCheck.IsChecked = _settings.DdaWait;
             DdaCropCheck.IsChecked = _settings.DdaCompact;
             DdaAutoCropCheck.IsChecked = _settings.DdaAutoCrop;
+            DdaRoiCheck.IsChecked = _settings.ExperimentalDirectRoi;
             DdaSinglePollCheck.IsChecked = _settings.DdaSinglePoll;
             DdaDirectCheck.IsChecked = _settings.DdaDirect;
             AsyncGpuCheck.IsChecked = _settings.ExperimentalAsyncOptical;
@@ -110,6 +111,7 @@ public partial class SettingsControl : UserControl
         else if (ReferenceEquals(sender, DdaWaitCheck)) _settings.DdaWait = DdaWaitCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaCropCheck)) _settings.DdaCompact = DdaCropCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaAutoCropCheck)) _settings.DdaAutoCrop = DdaAutoCropCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaRoiCheck)) _settings.ExperimentalDirectRoi = DdaRoiCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaSinglePollCheck)) _settings.DdaSinglePoll = DdaSinglePollCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaDirectCheck)) _settings.DdaDirect = DdaDirectCheck.IsChecked == true;
         else if (ReferenceEquals(sender, AsyncGpuCheck)) _settings.ExperimentalAsyncOptical = AsyncGpuCheck.IsChecked == true;
