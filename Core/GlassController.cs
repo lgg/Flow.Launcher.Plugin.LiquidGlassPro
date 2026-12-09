@@ -1151,7 +1151,7 @@ internal sealed class GlassController : IDisposable
                 if (!access.Acquired)
                 {
                     _gpuGateSkips++; _renderDeferredCount++;
-                    _forceNextRender = true;
+                    _forceNextRender = force || _settings.RefreshFps == 0 || !_gpuRenderer.HasPresentedSurface || _glassImage.Source == null;
                     return;
                 }
                 gpuOk = _gpuRenderer.RenderFrame(screenX, screenY, pxW, pxH, dpiScale, sweepPos, _settings, force, gdiOnly: !_excludeFromCaptureOk, snapshot: snapshot, physicalMonitor: monitor,
@@ -1358,6 +1358,8 @@ internal sealed class GlassController : IDisposable
             var tight = RenderingPolicy.CompactDdaRegion(windowRegion, display, padding, eligible, _physicalOutputs);
             bool compact = motionAge >= 300 && (_settings.DdaCompact || (_settings.DdaAutoCrop && RenderingPolicy.PreferAutomaticCrop(stable, tight, motionAge)));
             region = compact ? tight : stable;
+            if (compact && _settings.ExperimentalDirectRoi)
+                region = RenderingPolicy.DirectRoiCrop(windowRegion, region, display, padding, eligible, _physicalOutputs);
             _ddaCompact = compact;
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,

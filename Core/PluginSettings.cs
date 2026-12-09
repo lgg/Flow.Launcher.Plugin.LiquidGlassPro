@@ -81,6 +81,15 @@ public sealed class PluginSettings
         DdaLowLatency = enabled;
         DdaWait = DdaCompact = DdaDirect = enabled;
     }
+    internal void ApplyBalancedDxgi()
+    {
+        BackgroundSource = BackgroundSourceMode.Auto;
+        ExperimentalDdaExclusion = true;
+        DdaWait = false; DdaCompact = true; DdaDirect = true; DdaAutoCrop = false; DdaSinglePoll = true;
+        ExperimentalCompositionPacing = false; ExperimentalAsyncOptical = false; ExperimentalDirectRoi = false;
+        ExperimentalDuplicateOutput1 = false; ExperimentalOptimizedOptics = true; ExperimentalWgcEvents = true;
+        ExperimentalWgcModern = false;
+    }
     internal PluginSettings Copy() => (PluginSettings)MemberwiseClone();
     public bool ExperimentalAsyncOptical { get; set; } = false;
     public bool ExperimentalOptimizedOptics { get; set; } = false;

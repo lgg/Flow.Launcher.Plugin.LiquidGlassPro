@@ -108,7 +108,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
-        AddResult(tests, term, "Quick combined benchmark", "21 modes, one pass, about 5 minutes; compact window", "benchmark quick compact", 165,
+        AddResult(tests, term, "Quick combined benchmark", "23 modes, one pass, 5m22s nominal; compact window", "benchmark quick compact", 165,
             () => { StartBenchmark(query, false, 1, quick: true); return false; });
         AddResult(tests, term, "Quick combined benchmark — full window", "Optional larger launcher workload", "benchmark quick full", 164,
             () => { StartBenchmark(query, true, 1, quick: true); return false; });
@@ -202,6 +202,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "Enable or pause the plugin", "enable disable on off", 120,
             () => _settings.Enabled, value => _settings.Enabled = value, syncTheme: true);
 
+        AddResult(results, term, "Apply balanced DXGI profile", "Crop + direct + single poll + optimized optics; appearance and FPS settings unchanged", "balanced performance", 127,
+            () => { RunSettingCommand(query, CommandRoute.Parse(query.Search).SettingCommand("balanced"), () => _settings.ApplyBalancedDxgi(), () => "Balanced DXGI"); return false; });
         AddSource(results, query, term, "auto", BackgroundSourceMode.Auto, "Automatic / native or verified DXGI (recommended)");
         AddSource(results, query, term, "wgc", BackgroundSourceMode.WindowGraphicsCapture, "WGC background windows");
         AddSource(results, query, term, "wgc-monitor", BackgroundSourceMode.MonitorGraphicsCapture,
@@ -377,7 +379,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         else
         {
             AddResult(results, "", "Start new " + (quick ? "quick combined benchmark" : optics ? "optics benchmark" : sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
-                quick ? "21 modes · 4m54s nominal · keep stationary · Esc pauses" : $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics, quick); return false; });
+                quick ? "23 modes · 5m22s nominal · keep stationary · Esc pauses" : $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics, quick); return false; });
         }
         return results;
     }

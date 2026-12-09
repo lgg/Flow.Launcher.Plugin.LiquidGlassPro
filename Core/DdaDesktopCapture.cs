@@ -188,7 +188,7 @@ internal sealed class DdaDesktopCapture
                         if (ms >= 4 && ms <= 100) output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? ms : .8 * output.SourceIntervalMs + .2 * ms;
                     }
                     output.LastPresentQpc = present;
-                    if (!MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
+                    if (output.Texture == null && !MetadataMayAffectRoi(output, info.TotalMetadataBufferSize, bounds))
                     {
                         // A desktop update outside this crop does not make a new ROI frame.
                         retained = true;
@@ -408,27 +408,33 @@ internal sealed class DdaDesktopCapture
         return false;
     }
 
-    private unsafe bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, uint metadataBytes, PixelRegion interest, out bool relevant)
+    private static unsafe int ReadChangedRects(OutputState output, uint metadataBytes, Span<PixelRegion> changed)
     {
-        relevant = false;
-        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return false;
+        if (metadataBytes == 0 || metadataBytes > 1024 * 1024) return 0;
         int maxMoves = (int)metadataBytes / sizeof(OutduplMoveRect) + 1;
         int maxDirty = (int)metadataBytes / sizeof(RawRect) + 1;
         if (output.Moves.Length < maxMoves) output.Moves = new OutduplMoveRect[maxMoves];
         if (output.Dirty.Length < maxDirty) output.Dirty = new RawRect[maxDirty];
         if (!output.Duplication.GetFrameMoveRects((uint)(output.Moves.Length * sizeof(OutduplMoveRect)), output.Moves, out uint moveBytes).Success ||
-            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return false;
+            !output.Duplication.GetFrameDirtyRects((uint)(output.Dirty.Length * sizeof(RawRect)), output.Dirty, out uint dirtyBytes).Success) return 0;
+        if (moveBytes % sizeof(OutduplMoveRect) != 0 || dirtyBytes % sizeof(RawRect) != 0) return 0;
         int moves = (int)(moveBytes / sizeof(OutduplMoveRect)), dirty = (int)(dirtyBytes / sizeof(RawRect));
-        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty > 32 || moves + dirty == 0) return false;
+        if (moves > output.Moves.Length || dirty > output.Dirty.Length || moves + dirty > changed.Length || moves + dirty == 0) return 0;
         var local = new PixelRegion(0, 0, output.Bounds.Right - output.Bounds.Left, output.Bounds.Bottom - output.Bounds.Top);
-        Span<PixelRegion> changed = stackalloc PixelRegion[moves + dirty];
         for (int i = 0; i < moves + dirty; i++)
         {
             var rect = i < moves ? output.Moves[i].DestinationRect : output.Dirty[i - moves];
             var part = new PixelRegion(rect.Left, rect.Top, rect.Right, rect.Bottom);
-            if (!local.Contains(part)) return false;
+            if (part.IsEmpty || !local.Contains(part)) return 0;
             changed[i] = part;
         }
+        return moves + dirty;
+    }
+
+    private bool CopyChangedRects(OutputState output, ID3D11Texture2D frame, ReadOnlySpan<PixelRegion> changed, PixelRegion interest, out bool relevant)
+    {
+        relevant = false;
+        if (changed.IsEmpty) return false;
         // Copy final desktop pixels, not overlapping self-copies. Coalesce only
         // when a bounding copy adds little extra bandwidth; preserve full output
         // pixels for later window movement.
@@ -498,16 +504,19 @@ internal sealed class DdaDesktopCapture
                 }
                 if (present > 0) output.LastPresentQpc = present;
             }
-            using var access = _gpuAccess.EnterWorker();
-            StageIs("frame metadata and texture copy");
-            long copyStarted = Stopwatch.GetTimestamp();
+            StageIs("frame metadata");
+            Span<PixelRegion> changed = stackalloc PixelRegion[32];
+            int changedCount = output.Texture != null ? ReadChangedRects(output, info.TotalMetadataBufferSize, changed) : 0;
             using var frame = resource.QueryInterface<ID3D11Texture2D>();
             int width = output.Bounds.Right - output.Bounds.Left, height = output.Bounds.Bottom - output.Bounds.Top;
             if (frame.Description.Width != (uint)width || frame.Description.Height != (uint)height ||
                 frame.Description.Format != Format.B8G8R8A8_UNorm)
                 throw new InvalidOperationException("Unexpected DXGI output texture geometry or format.");
+            using var access = _gpuAccess.EnterWorker();
+            StageIs("frame texture copy");
+            long copyStarted = Stopwatch.GetTimestamp();
             bool relevant = true;
-            bool partial = output.Texture != null && CopyChangedRects(output, frame, info.TotalMetadataBufferSize, interest, out relevant);
+            bool partial = output.Texture != null && CopyChangedRects(output, frame, changed[..changedCount], interest, out relevant);
             if (!partial)
             {
                 output.Texture ??= TakeOutputTexture(output.Bounds, width, height);
@@ -569,6 +578,7 @@ internal sealed class DdaDesktopCapture
             }
             long activePixels = plan.Pixels;
             int retained = selected.Length;
+            if (_outputs.Count > selected.Length || selected.Any(x => !_outputs.ContainsKey(x)))
             foreach (var old in _outputs.Keys.Where(x => !selected.Contains(x)).OrderByDescending(x => _outputs[x].LastUsedMs).ToArray())
             {
                 long pixels = (long)(old.Right - old.Left) * (old.Bottom - old.Top);
@@ -577,11 +587,14 @@ internal sealed class DdaDesktopCapture
                 _outputs[old].Dispose(); _outputs.Remove(old); _warmFrameAttempts.Remove(old);
                 _journal.Write("DDA-CAPTURE", $"Close unused output {old}");
             }
-            var reserved = selected.Concat(_outputs.Keys).Distinct().ToList();
-            foreach (var warm in _prepared.Keys.ToArray())
+            if (_prepared.Count != 0)
             {
-                if (RenderingPolicy.CanPrepareOutput(warm, reserved)) { reserved.Add(warm); continue; }
-                _prepared[warm].Dispose(); _prepared.Remove(warm); _warmFrameAttempts.Remove(warm);
+                var reserved = selected.Concat(_outputs.Keys).Distinct().ToList();
+                foreach (var warm in _prepared.Keys.ToArray())
+                {
+                    if (RenderingPolicy.CanPrepareOutput(warm, reserved)) { reserved.Add(warm); continue; }
+                    _prepared[warm].Dispose(); _prepared.Remove(warm); _warmFrameAttempts.Remove(warm);
+                }
             }
             bool ready = true;
             uint accumulated = 0;

@@ -15,8 +15,28 @@ internal sealed partial class GpuLiquidGlassRenderer
     private readonly record struct AsyncFrameKey(PixelRegion Window, long SettingsRevision);
     private AsyncOpticalStage? _asyncOptical, _retiringAsync;
     private bool _asyncFailed, _asyncOptimized;
+    private long _asyncLastPresentedAt;
+    private long _asyncRetryAfter;
+    private int _asyncRetries;
+    private string _asyncLastFailure = "";
+    private const int AsyncRecoveryLimit = 1;
     internal bool AsyncTrialFailed => _asyncFailed || _asyncOptical?.Failed == true;
-    internal string AsyncDiagnostics => _asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive");
+    internal string AsyncDiagnostics => (_asyncOptical?.Describe() ?? (_asyncFailed ? "disabled after failure" : "inactive")) + $"; presented={AsyncPresentedFrames}; retries={_asyncRetries}; last failure={_asyncLastFailure}";
+
+    private void ResetAsyncTrial()
+    {
+        _asyncFailed = false; _asyncRetries = 0; _asyncRetryAfter = 0; _asyncLastFailure = "";
+    }
+
+    private void FailAsyncTrial(string reason, bool retryable)
+    {
+        _asyncLastFailure = reason;
+        _journal.Write("ASYNC-OPTICAL", $"Trial suspended; using synchronous path: {reason}");
+        StopAsyncOptical();
+        _asyncFailed = true;
+        if (retryable && _asyncRetries < AsyncRecoveryLimit) _asyncRetryAfter = Environment.TickCount64 + 750;
+        else _asyncRetryAfter = 0;
+    }
 
     private void StopAsyncOptical()
     {
@@ -39,18 +59,31 @@ internal sealed partial class GpuLiquidGlassRenderer
             if (!_retiringAsync.CleanupComplete) return false;
             _retiringAsync = null;
         }
-        if (_asyncFailed) return false;
+        if (_asyncFailed)
+        {
+            if (_asyncRetryAfter == 0 || Environment.TickCount64 < _asyncRetryAfter) return false;
+            _asyncRetries++; _asyncRetryAfter = 0; _asyncFailed = false;
+        }
         try
         {
+            if (_asyncOptical == null) _asyncLastPresentedAt = Environment.TickCount64;
             _asyncOptical ??= new AsyncOpticalStage(_dev11!, _vsBytecode!, _blurBytecode!, optimized ? _optimizedGlassBytecode! : _glassBytecode!, _journal, _gpuAccess, () => Interlocked.Increment(ref _opticalSubmissions));
             _asyncOptimized = optimized;
             var stage = _asyncOptical;
             if (stage.Failed || stage.BusyAgeMs >= 250)
-                throw new InvalidOperationException(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.");
+            {
+                FailAsyncTrial(stage.Failed ? stage.Failure : "Asynchronous GPU stage stalled.", !stage.Failed || stage.TimedOut);
+                return false;
+            }
             stage.Submit(key, snapshot, crop, blurPx, inputUv, glass);
             using var frame = stage.Take(key, snapshot.SourcePresentAt);
             if (frame == null)
             {
+                if (Environment.TickCount64 - _asyncLastPresentedAt >= 250 && snapshot.FrameId != LastPresentedFrameId)
+                {
+                    FailAsyncTrial("No fresh async frame presented for 250 ms while the source advanced.", retryable: true);
+                    return false;
+                }
                 // Initial switch retains the last complete sync frame. No UI wait.
                 result = _presentedSurface != IntPtr.Zero;
                 if (!result) { StopAsyncOptical(); return false; }
@@ -58,9 +91,7 @@ internal sealed partial class GpuLiquidGlassRenderer
             }
 
             var image = _d3dImage ??= new D3DImage();
-            var timer = Stopwatch.StartNew();
-            using var lease = PresentationLock.TryAcquire(image, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals, true));
-            LastPresentationWaitMs = timer.Elapsed.TotalMilliseconds;
+            using var lease = AcquirePresentation(image, true);
             if (!lease.Acquired)
             {
                 RecordPresentationDeferred(); RenderDeferred = true;
@@ -80,7 +111,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                 _presentedSurface = _sharedSurf9.NativePointer;
             }
             image.AddDirtyRect(new Int32Rect(0, 0, _outW, _outH));
-            _presentedFrames++; LastPresentedSourceAt = frame.SourceAt;
+            _presentedFrames++; AsyncPresentedFrames++; _asyncLastPresentedAt = Environment.TickCount64; LastPresentedSourceAt = frame.SourceAt;
             LastPresentedFrameId = frame.FrameId;
             OpticsStatus = optimized ? "Optimized" : requestOptimized ? "Original (optimized unavailable)" : "Original";
             _lastSubmitMs = frame.SubmitMs;
@@ -89,8 +120,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         }
         catch (Exception ex)
         {
-            _journal.Write("ASYNC-OPTICAL", $"Trial suspended; using synchronous path: {ex.Message}");
-            StopAsyncOptical(); _asyncFailed = true;
+            FailAsyncTrial(ex.Message, retryable: false);
             return false;
         }
     }
@@ -114,7 +144,7 @@ internal sealed partial class GpuLiquidGlassRenderer
         private int _slots, _busy, _closed, _cleanupComplete, _pendingGpu;
         private Pending? _pending;
         private sealed record Pending(Completed Frame, RetainedResource<ID3D11Texture2D>.Lease Source, long SubmittedAt);
-        private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks;
+        private long _started, _submitted, _completed, _superseded, _timeouts, _completionTicks, _staleFrames;
         private string _failure = "";
         private ID3D11DeviceContext? _record, _immediate;
         private ID3D11VertexShader? _vs;
@@ -147,11 +177,12 @@ internal sealed partial class GpuLiquidGlassRenderer
             catch { _device.Dispose(); throw; }
         }
         internal bool Failed => Volatile.Read(ref _failure).Length != 0;
+        internal bool TimedOut => Interlocked.Read(ref _timeouts) > 0;
         internal bool CleanupComplete => Volatile.Read(ref _cleanupComplete) != 0;
         internal string Failure => Volatile.Read(ref _failure);
         internal double BusyAgeMs => Volatile.Read(ref _busy) == 0 ? 0 :
             Math.Max(0, Environment.TickCount64 - Interlocked.Read(ref _started));
-        internal string Describe() => $"submitted={Interlocked.Read(ref _submitted)}; completed={Interlocked.Read(ref _completed)}; superseded={Interlocked.Read(ref _superseded)}; GPU timeouts={Interlocked.Read(ref _timeouts)}; pending={Volatile.Read(ref _pendingGpu)}; last submit-to-ready={Interlocked.Read(ref _completionTicks) / 1000.0:F2}ms; busy={BusyAgeMs:F1}ms";
+        internal string Describe() => $"submitted={Interlocked.Read(ref _submitted)}; completed={Interlocked.Read(ref _completed)}; superseded={Interlocked.Read(ref _superseded)}; GPU timeouts={Interlocked.Read(ref _timeouts)}; stale={Interlocked.Read(ref _staleFrames)}; pending={Volatile.Read(ref _pendingGpu)}; last submit-to-ready={Interlocked.Read(ref _completionTicks) / 1000.0:F2}ms; busy={BusyAgeMs:F1}ms";
 
         internal sealed class Slot : IDisposable
         {
@@ -235,7 +266,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                 if (ready == null) return null;
                 if (ready.Key != key || !RenderingPolicy.AsyncFrameFresh(Stopwatch.GetElapsedTime(ready.CreatedAt).TotalMilliseconds,
                     ready.SourceAt > 0 && newestSourceAt > ready.SourceAt ? Stopwatch.GetElapsedTime(ready.SourceAt, newestSourceAt).TotalMilliseconds : 0))
-                { ReturnSlot(ready.Slot); _hasLast = false; return null; }
+                { ReturnSlot(ready.Slot); _hasLast = false; Interlocked.Increment(ref _staleFrames); return null; }
                 return new Frame(this, ready);
             }
         }
@@ -271,7 +302,7 @@ internal sealed partial class GpuLiquidGlassRenderer
                         Initialize();
                         int w = key.Window.Right - key.Window.Left, h = key.Window.Bottom - key.Window.Top;
                         slot = RentSlot(w, h);
-                        if (slot == null) { Volatile.Write(ref _failure, "Private slot budget exhausted."); return false; }
+                        if (slot == null) return false;
                         var texture = source.Value;
                         var srv = _inputViews.Get(texture.NativePointer, (long)texture.Description.Width * texture.Description.Height,
                             () => _device.CreateShaderResourceView(texture));
