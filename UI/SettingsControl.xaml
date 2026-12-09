@@ -52,6 +52,24 @@
                 </Grid>
             </Border>
 
+            <Border Margin="0,0,0,16" Padding="16" Background="#14808080" BorderBrush="#26808080" BorderThickness="1" CornerRadius="10">
+                <StackPanel>
+                    <TextBlock FontSize="14" FontWeight="SemiBold" Text="Capture and performance" Margin="0,0,0,8"/>
+                    <ComboBox x:Name="SourceCombo" SelectionChanged="OnCaptureModeChanged" Margin="0,0,0,8">
+                        <ComboBoxItem Content="Automatic / DXGI (recommended)"/>
+                        <ComboBoxItem Content="WGC background windows"/>
+                        <ComboBoxItem Content="WGC monitor (requires Windows capture exclusion)"/>
+                    </ComboBox>
+                    <CheckBox x:Name="DdaCheck" Content="Experimental DXGI exclusion" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="DdaScopeCheck" Margin="0,6,0,0" Content="Adapter-wide cold-start trial" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="DdaFastCheck" Margin="0,6,0,0" Content="Low-latency capture" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="AsyncGpuCheck" Margin="0,6,0,0" Content="Async optical GPU (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="CompClockCheck" Margin="0,6,0,0" Content="Compositor clock (experimental)" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <CheckBox x:Name="UiProfCheck" Margin="0,6,0,0" Content="Dispatcher profiler" Checked="OnPerformanceChanged" Unchecked="OnPerformanceChanged"/>
+                    <TextBlock Margin="0,8,0,0" Opacity=".7" TextWrapping="Wrap" Text="WGC may show capture borders on Windows 10. Monitor capture is never started without confirmed WDA_EXCLUDEFROMCAPTURE; window capture remains the alternative."/>
+                </StackPanel>
+            </Border>
+
             <!-- Presets -->
             <TextBlock
                 Margin="0,0,0,8"

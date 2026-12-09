@@ -92,90 +92,35 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 125,
             action: () => { _controller?.RefreshBackground(); return false; });
 
-        AddResult(results, term,
-            title: $"Background auto-refresh: {(_settings.LiveWindowBackgroundRefresh ? "ON" : "OFF")}",
-            subtitle: "Compose underlying windows at up to 60 FPS without hiding Flow Launcher",
-            keywords: "live automatic snapshot auto-refresh",
-            score: 115,
-            action: () =>
-            {
-                _settings.LiveWindowBackgroundRefresh = !_settings.LiveWindowBackgroundRefresh;
-                ApplySettings(syncTheme: false);
-                if (_settings.LiveWindowBackgroundRefresh) _controller?.RefreshBackground();
-                return false;
-            });
+        AddToggle(results, query, term, "live", "Background auto-refresh",
+            "Compose underlying windows at up to 60 FPS", "automatic snapshot auto-refresh", 115,
+            () => _settings.LiveWindowBackgroundRefresh, value => _settings.LiveWindowBackgroundRefresh = value);
+        AddToggle(results, query, term, "dda", "Experimental DXGI exclusion",
+            "Verify the launcher is absent from DXGI capture; otherwise keep WGC", "dxgi borderless capture", 124,
+            () => _settings.ExperimentalDdaExclusion, value => _settings.ExperimentalDdaExclusion = value);
+        AddToggle(results, query, term, "ddascope", "DXGI adapter-wide trial",
+            "Cold-start compatible outputs; OFF = strict per-display checks", "cold-start monitor scope", 123,
+            () => _settings.DdaAdapterWideTrial, value => _settings.DdaAdapterWideTrial = value);
+        AddToggle(results, query, term, "ddafast", "DXGI low-latency path",
+            "Adaptive frame wait, settled crop and direct GPU sampling", "latency capture", 124,
+            () => _settings.DdaLowLatency, value => _settings.DdaLowLatency = value);
+        AddToggle(results, query, term, "asyncgpu", "Async optical GPU trial",
+            "Dedicated GPU command worker with bounded private frame slots; experimental", "optical worker", 125,
+            () => _settings.ExperimentalAsyncOptical, value => _settings.ExperimentalAsyncOptical = value);
+        AddToggle(results, query, term, "compclock", "Compositor-aligned clock",
+            "Experimental WPF composition callback pacing with timer fallback", "compositor", 125,
+            () => _settings.ExperimentalCompositionPacing, value => _settings.ExperimentalCompositionPacing = value);
+        AddToggle(results, query, term, "uiprof", "Dispatcher operation profiler",
+            "Record long UI operations by priority and duration; use for diagnostics", "dispatcher profiling", 125,
+            () => _settings.TraceDispatcherOperations, value => _settings.TraceDispatcherOperations = value);
+        AddToggle(results, query, term, "toggle", "Liquid Glass",
+            "Enable or pause the plugin", "enable disable on off", 120,
+            () => _settings.Enabled, value => _settings.Enabled = value, syncTheme: true);
 
-        AddResult(results, term,
-            title: $"Experimental DXGI exclusion: {(_settings.ExperimentalDdaExclusion ? "ON" : "OFF")}",
-            subtitle: "Verify the launcher is absent from DXGI capture; otherwise keep WGC",
-            keywords: "dda dxgi borderless capture",
-            score: 124,
-            action: () =>
-            {
-                _settings.ExperimentalDdaExclusion = !_settings.ExperimentalDdaExclusion;
-                ApplySettings(syncTheme: false);
-                _controller?.RefreshBackground();
-                return false;
-            });
-
-        AddResult(results, term,
-            title: $"DXGI adapter-wide trial: {(_settings.DdaAdapterWideTrial ? "ON" : "OFF")}",
-            subtitle: "Cold-start compatible outputs after a real launcher probe; OFF = strict per-display checks",
-            keywords: "ddascope cold-start monitor scope",
-            score: 123,
-            action: () =>
-            {
-                _settings.DdaAdapterWideTrial = !_settings.DdaAdapterWideTrial;
-                ApplySettings(syncTheme: false);
-                _controller?.RefreshBackground();
-                return false;
-            });
-
-        AddResult(results, term,
-            title: $"DXGI low-latency path: {(_settings.DdaLowLatency ? "ON" : "OFF")}",
-            subtitle: "Frame-aware capture, settled crop and direct GPU sampling; OFF restores the previous pipeline",
-            keywords: "ddafast latency capture",
-            score: 124,
-            action: () =>
-            {
-                _settings.DdaLowLatency = !_settings.DdaLowLatency;
-                ApplySettings(syncTheme: false);
-                _controller?.RefreshBackground();
-                return false;
-            });
-
-        AddResult(results, term,
-            title: $"Async optical GPU trial: {(_settings.ExperimentalAsyncOptical ? "ON" : "OFF")}",
-            subtitle: "Dedicated GPU command worker with bounded private frame slots; experimental",
-            keywords: "asyncgpu optical worker",
-            score: 125,
-            action: () => { _settings.ExperimentalAsyncOptical = !_settings.ExperimentalAsyncOptical; ApplySettings(syncTheme: false); return false; });
-
-        AddResult(results, term,
-            title: $"Compositor-aligned clock: {(_settings.ExperimentalCompositionPacing ? "ON" : "OFF")}",
-            subtitle: "Experimental WPF composition callback pacing with timer fallback",
-            keywords: "compclock compositor",
-            score: 125,
-            action: () => { _settings.ExperimentalCompositionPacing = !_settings.ExperimentalCompositionPacing; ApplySettings(syncTheme: false); return false; });
-
-        AddResult(results, term,
-            title: $"Dispatcher operation profiler: {(_settings.TraceDispatcherOperations ? "ON" : "OFF")}",
-            subtitle: "Record long UI operations by priority and duration; use for diagnostics",
-            keywords: "uiprof dispatcher profiling",
-            score: 125,
-            action: () => { _settings.TraceDispatcherOperations = !_settings.TraceDispatcherOperations; ApplySettings(syncTheme: false); return false; });
-
-        AddResult(results, term,
-            title: _settings.Enabled ? "Disable Liquid Glass" : "Enable Liquid Glass",
-            subtitle: $"Currently {(_settings.Enabled ? "Active" : "Paused")} • Mode: {_settings.StyleMode}",
-            keywords: "toggle enable disable on off",
-            score: 120,
-            action: () =>
-            {
-                _settings.Enabled = !_settings.Enabled;
-                ApplySettings(syncTheme: _settings.Enabled && _settings.AutoSyncTheme);
-                return false;
-            });
+        AddSource(results, query, term, "auto", BackgroundSourceMode.Auto, "Automatic / DXGI (recommended)");
+        AddSource(results, query, term, "wgc", BackgroundSourceMode.WindowGraphicsCapture, "WGC background windows");
+        AddSource(results, query, term, "wgc-monitor", BackgroundSourceMode.MonitorGraphicsCapture,
+            "WGC monitor (requires confirmed Windows capture exclusion; otherwise WGC windows)");
 
         AddResult(results, term,
             title: "Preset: Regular Dark (Apple Liquid Glass)",
@@ -219,13 +164,12 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             score: 88,
             action: () =>
             {
-                _settings.MirrorSweep = _settings.MirrorSweep switch
+                RunSettingCommand(query, "mirror", () => _settings.MirrorSweep = _settings.MirrorSweep switch
                 {
                     MirrorSweepMode.Continuous => MirrorSweepMode.OnOpen,
                     MirrorSweepMode.OnOpen => MirrorSweepMode.Off,
                     _ => MirrorSweepMode.Continuous
-                };
-                ApplySettings(syncTheme: false);
+                }, () => _settings.MirrorSweep.ToString());
                 return false;
             });
 
@@ -244,17 +188,9 @@ public class Main : IPlugin, ISettingProvider, IDisposable
                 return false;
             });
 
-        AddResult(results, term,
-            title: $"Adaptive Contrast Protection: {(_settings.AdaptiveContrast ? "ON" : "OFF")}",
-            subtitle: "Automatically deepens glass tint over bright/dark windows for readability",
-            keywords: "adaptive contrast readability",
-            score: 80,
-            action: () =>
-            {
-                _settings.AdaptiveContrast = !_settings.AdaptiveContrast;
-                ApplySettings(syncTheme: false);
-                return false;
-            });
+        AddToggle(results, query, term, "adaptive", "Adaptive Contrast Protection",
+            "Automatically deepens glass tint over bright/dark windows for readability", "contrast readability", 80,
+            () => _settings.AdaptiveContrast, value => _settings.AdaptiveContrast = value);
 
         AddResult(results, term,
             title: "Sync Theme & Re-attach Liquid Glass",
@@ -278,6 +214,14 @@ public class Main : IPlugin, ISettingProvider, IDisposable
                 return true;
             });
 
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "asyncgpu", "compclock", "uiprof", "toggle", "adaptive" };
+        if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
+        {
+            string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+            return results.Where(result => result.SubTitle.EndsWith($"| {key} on/off", StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+        if (term == "source" || term.StartsWith("source ", StringComparison.OrdinalIgnoreCase))
+            return results.Where(result => result.SubTitle.StartsWith("Capture source | lg source ", StringComparison.Ordinal)).ToList();
         return results;
     }
 
@@ -303,18 +247,84 @@ public class Main : IPlugin, ISettingProvider, IDisposable
 
     private void ApplySettings(bool syncTheme)
     {
-        if (_context is null) return;
-        _context.API.SaveSettingJsonStorage<PluginSettings>();
-
-        Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        var dispatcher = Application.Current?.Dispatcher;
+        if (_context is null || dispatcher == null || dispatcher.HasShutdownStarted) return;
+        void Apply()
         {
+            _context.API.SaveSettingJsonStorage<PluginSettings>();
             if (syncTheme && _settings.Enabled)
             {
                 ThemeSyncService.ApplyThemeIfNeeded(_context.API, _settings, force: true);
                 _controller?.ReassertAfterThemeChange();
             }
             _controller?.UpdateSettings(_settings);
+        }
+        if (dispatcher.CheckAccess()) Apply();
+        else dispatcher.BeginInvoke(new Action(Apply));
+    }
+
+    private void RefreshQuery(Query query, string command)
+    {
+        var keyword = string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword;
+        if (!_disposed) _context?.API.ChangeQuery($"{keyword} {command}", true);
+    }
+
+    private void RunSettingCommand(Query query, string command, Action change, Func<string> describe, bool syncTheme = false)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+        dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_disposed) return;
+            try
+            {
+                change();
+                ApplySettings(syncTheme);
+                _journal?.Write("COMMAND", $"{command}: {describe()}");
+            }
+            catch (Exception ex)
+            {
+                _journal?.Write("COMMAND", $"{command} failed: {ex.GetType().Name}: {ex.Message}");
+                _context?.API.LogError(nameof(Main), $"Could not apply {command}: {ex.Message}");
+                _context?.API.ShowMsgError("Liquid Glass Pro", $"Could not apply {command}: {ex.Message}");
+            }
+            finally
+            {
+                try { RefreshQuery(query, command); }
+                catch (Exception ex) { _journal?.Write("COMMAND", $"Query refresh failed: {ex.Message}"); }
+            }
         }));
+    }
+
+    private void AddToggle(List<Result> results, Query query, string term, string command, string title,
+        string subtitle, string keywords, int score, Func<bool> get, Action<bool> set, bool syncTheme = false)
+    {
+        bool explicitCommand = ToggleCommand.TryParse(term, command, out bool? requested);
+        if (!explicitCommand && term.StartsWith(command + " ", StringComparison.OrdinalIgnoreCase)) return;
+        // Exact commands should resolve only the intended toggle; general search
+        // still supports the existing descriptive keywords.
+        string filter = explicitCommand ? command : term;
+        string label = $"{title}: {(get() ? "ON" : "OFF")}";
+        string hint = requested.HasValue ? $"Press Enter to set {(requested.Value ? "ON" : "OFF")} | {command} on/off" :
+            $"Enter / Alt+1 to toggle. {subtitle} | {command} on/off";
+        AddResult(results, filter, label, hint, command + " " + keywords, score, () =>
+        {
+            RunSettingCommand(query, command, () => set(ToggleCommand.Resolve(get(), requested)),
+                () => get() ? "ON" : "OFF", syncTheme && _settings.AutoSyncTheme);
+            return false;
+        });
+    }
+
+    private void AddSource(List<Result> results, Query query, string term, string argument, BackgroundSourceMode mode, string label)
+    {
+        string command = $"source {argument}";
+        if (term.StartsWith("source ", StringComparison.OrdinalIgnoreCase) && !command.Equals(term, StringComparison.OrdinalIgnoreCase)) return;
+        AddResult(results, term, $"{(_settings.BackgroundSource == mode ? "Selected" : "Select")}: {label}",
+            $"Capture source | lg {command}", $"{command} capture source", 126, () =>
+            {
+                RunSettingCommand(query, "source", () => _settings.BackgroundSource = mode, () => mode.ToString());
+                return false;
+            });
     }
 
     public Control CreateSettingPanel()

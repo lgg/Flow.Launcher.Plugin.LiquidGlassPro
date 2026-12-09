@@ -24,7 +24,10 @@ internal sealed class DdaDesktopCapture
         internal ID3D11Texture2D? Texture;
         internal long Revision;
         internal long LastUsedMs;
-        internal long LastPresentQpc;
+        internal long LastPresentQpc, LastPollMs;
+        internal double SourceIntervalMs;
+        internal int SampleSkipped;
+        internal int LastWaitMs;
         internal int SampleFrames, SampleTimeouts, SampleRelevant;
         internal long SampleAccumulated, SampleCoalesced;
         internal readonly FrameIntervalStats Intervals = new();
@@ -77,8 +80,8 @@ internal sealed class DdaDesktopCapture
         var rows = new List<string>(_outputs.Count);
         foreach (var o in _outputs.Values)
         {
-            rows.Add($"{o.Bounds.Left},{o.Bounds.Top}: desktop={o.SampleFrames / seconds:F1}/s; relevant={o.SampleRelevant / seconds:F1}/s; accumulated={o.SampleAccumulated}; coalesced={o.SampleCoalesced}; timeout={o.SampleTimeouts}; source intervals {o.Intervals.Describe()}");
-            o.SampleFrames = o.SampleTimeouts = o.SampleRelevant = 0; o.SampleAccumulated = o.SampleCoalesced = 0;
+            rows.Add($"{o.Bounds.Left},{o.Bounds.Top}: desktop={o.SampleFrames / seconds:F1}/s; relevant={o.SampleRelevant / seconds:F1}/s; accumulated={o.SampleAccumulated}; coalesced={o.SampleCoalesced}; timeout={o.SampleTimeouts}; padding skips={o.SampleSkipped}; wait={o.LastWaitMs}ms; source intervals {o.Intervals.Describe()}");
+            o.SampleFrames = o.SampleTimeouts = o.SampleRelevant = o.SampleSkipped = 0; o.SampleAccumulated = o.SampleCoalesced = 0;
         }
         Volatile.Write(ref _inputSample, string.Join(" | ", rows) + $" | acquire CPU {_acquireTimes.Describe()}; copy submit CPU {_copyTimes.Describe()}");
     }
@@ -87,7 +90,7 @@ internal sealed class DdaDesktopCapture
     internal long Timeouts => Interlocked.Read(ref _timeouts);
     internal long PointerOnly => Interlocked.Read(ref _pointerOnly);
     internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
-    private PixelRegion _lastBounds;
+    private PixelRegion _lastBounds, _lastPolledRequired, _lastPolledBounds;
     private long _lastComposedOutputRevision = -1;
     private readonly object _poolGate = new();
     private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(6, 8_000_000);
@@ -232,8 +235,24 @@ internal sealed class DdaDesktopCapture
             if (!local.Contains(part)) return false;
             changed[i] = part;
         }
-        // Copy final desktop pixels at move destinations and dirty rectangles.
-        // This avoids overlapping self-copies and preserves pixels outside the crop.
+        // Copy final desktop pixels, not overlapping self-copies. Coalesce only
+        // when a bounding copy adds little extra bandwidth; preserve full output
+        // pixels for later window movement.
+        PixelRegion merged = default; long covered = 0;
+        foreach (var part in changed)
+        {
+            merged = RenderingPolicy.Union(merged, part);
+            covered += (long)(part.Right - part.Left) * (part.Bottom - part.Top);
+        }
+        long bounding = (long)(merged.Right - merged.Left) * (merged.Bottom - merged.Top);
+        if (RenderingPolicy.PreferMergedCopy(covered, bounding, changed.Length))
+        {
+            _context!.CopySubresourceRegion(output.Texture!, 0, (uint)merged.Left, (uint)merged.Top, 0, frame, 0,
+                new Box(merged.Left, merged.Top, 0, merged.Right, merged.Bottom, 1));
+            foreach (var part in changed) relevant |= interest.Intersects(new PixelRegion(part.Left + output.Bounds.Left, part.Top + output.Bounds.Top,
+                part.Right + output.Bounds.Left, part.Bottom + output.Bounds.Top));
+            return true;
+        }
         foreach (var part in changed)
         {
             _context!.CopySubresourceRegion(output.Texture!, 0, (uint)part.Left, (uint)part.Top, 0, frame, 0,
@@ -249,6 +268,7 @@ internal sealed class DdaDesktopCapture
         accumulated = 0;
         StageIs("AcquireNextFrame");
         long acquiredAt = Stopwatch.GetTimestamp();
+        output.LastPollMs = Environment.TickCount64; output.LastWaitMs = waitMs;
         var res = output.Duplication.AcquireNextFrame((uint)waitMs, out var info, out var resource);
         _acquireTimes.Add(Stopwatch.GetElapsedTime(acquiredAt).TotalMilliseconds);
         if (res == Vortice.DXGI.ResultCode.WaitTimeout)
@@ -270,7 +290,12 @@ internal sealed class DdaDesktopCapture
                 output.SampleCoalesced += Math.Max(0L, (long)info.AccumulatedFrames - 1);
                 long present = (long)info.LastPresentTime;
                 if (output.LastPresentQpc > 0 && present > output.LastPresentQpc)
-                    output.Intervals.Add(Stopwatch.GetElapsedTime(output.LastPresentQpc, present).TotalMilliseconds);
+                {
+                    double intervalMs = Stopwatch.GetElapsedTime(output.LastPresentQpc, present).TotalMilliseconds;
+                    output.Intervals.Add(intervalMs);
+                    if (intervalMs >= 4 && intervalMs <= 100)
+                        output.SourceIntervalMs = output.SourceIntervalMs <= 0 ? intervalMs : .8 * output.SourceIntervalMs + .2 * intervalMs;
+                }
                 if (present > 0) output.LastPresentQpc = present;
             }
             StageIs("frame metadata and texture copy");
@@ -302,7 +327,7 @@ internal sealed class DdaDesktopCapture
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
         PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
-        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0)
+        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false)
     {
         failed = false;
         LastCaptureUnchanged = false;
@@ -344,6 +369,7 @@ internal sealed class DdaDesktopCapture
             bool ready = true;
             uint accumulated = 0;
             int primaryIndex = RenderingPolicy.PrimaryDdaOutput(required, selected);
+            bool sharedWindow = selected.Count(output => output.Intersects(required)) > 1;
             // Wait only on the output covering most of the window. Neighbours are
             // polled without waiting, so several timeouts never accumulate.
             for (int step = 0; step < selected.Length; step++)
@@ -359,10 +385,17 @@ internal sealed class DdaDesktopCapture
                     _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
                 }
                 output.LastUsedMs = now;
-                ready &= UpdateOutput(output, bounds, out uint frames,
-                    primaryIndex >= 0 && region == selected[primaryIndex] ? primaryWaitMs : 0);
+                bool primary = index == primaryIndex;
+                if (adaptive && !primary && !RenderingPolicy.SecondaryPollDue(region, required, _lastPolledRequired,
+                    bounds, _lastPolledBounds, output.Texture != null, now - output.LastPollMs, targetFps))
+                { output.SampleSkipped++; continue; }
+                int wait = primary ? RenderingPolicy.AdaptivePrimaryWait(primaryWaitMs,
+                    output.LastPresentQpc > 0 ? Stopwatch.GetElapsedTime(output.LastPresentQpc).TotalMilliseconds : double.NaN,
+                    output.SourceIntervalMs, sharedWindow) : 0;
+                ready &= UpdateOutput(output, bounds, out uint frames, wait);
                 accumulated += frames;
             }
+            _lastPolledRequired = required; _lastPolledBounds = bounds;
             if (!ready) return null;
             long selectedRevision = selected.Max(x => _outputs[x].Revision);
             if (_lastBounds == bounds && _lastComposedOutputRevision == selectedRevision &&
@@ -457,6 +490,7 @@ internal sealed class DdaDesktopCapture
     {
         StageIs("close duplication");
         _inputSampleAt = Stopwatch.GetTimestamp();
+        _lastPolledRequired = _lastPolledBounds = default;
         _acquireTimes.Take(); _copyTimes.Take();
         Volatile.Write(ref _inputSample, "awaiting per-output sample");
         // Preserve allocations, not captured-frame validity. The next session

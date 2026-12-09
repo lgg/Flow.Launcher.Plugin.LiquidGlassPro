@@ -20,3 +20,5 @@ Launcher, move or create a probe window inside the plugin, manipulate focus,
 or alter WCA exclusion. Integration into an existing layered WPF HWND remains
 a separate compatibility investigation. No production DirectComposition backend
 or performance claim is implied by a successful build.
+
+Run `DirectCompositionProbe.exe --waitable` to compare a frame-latency waitable flip-model chain (maximum frame latency 1) with the regular path. The probe falls back if creation of the waitable chain is unsupported. It reports p95 intervals between successful Present calls, not physical scanout FPS.

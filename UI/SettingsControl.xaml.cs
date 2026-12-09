@@ -18,6 +18,7 @@ public partial class SettingsControl : UserControl
         _loading = true;
         InitializeComponent();
         LoadValues();
+        Loaded += (_, _) => LoadValues();
     }
 
     private void LoadValues()
@@ -30,6 +31,13 @@ public partial class SettingsControl : UserControl
             AdaptiveContrastCheck.IsChecked = _settings.AdaptiveContrast;
             SmoothOpenCheck.IsChecked = _settings.SmoothOpenAnimation;
             SnapshotAutoRefreshCheck.IsChecked = _settings.LiveWindowBackgroundRefresh;
+            SourceCombo.SelectedIndex = (int)_settings.BackgroundSource;
+            DdaCheck.IsChecked = _settings.ExperimentalDdaExclusion;
+            DdaScopeCheck.IsChecked = _settings.DdaAdapterWideTrial;
+            DdaFastCheck.IsChecked = _settings.DdaLowLatency;
+            AsyncGpuCheck.IsChecked = _settings.ExperimentalAsyncOptical;
+            CompClockCheck.IsChecked = _settings.ExperimentalCompositionPacing;
+            UiProfCheck.IsChecked = _settings.TraceDispatcherOperations;
             StyleModeCombo.SelectedIndex = _settings.StyleMode == GlassStyleMode.LightFrost ? 1 : 0;
             MirrorSweepCombo.SelectedIndex = (int)_settings.MirrorSweep;
 
@@ -79,6 +87,25 @@ public partial class SettingsControl : UserControl
         _settings.AdaptiveContrast = AdaptiveContrastCheck.IsChecked == true;
         _settings.SmoothOpenAnimation = SmoothOpenCheck.IsChecked == true;
         _settings.LiveWindowBackgroundRefresh = SnapshotAutoRefreshCheck.IsChecked == true;
+        _onSettingsUpdated(false);
+    }
+
+    private void OnCaptureModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || SourceCombo.SelectedIndex < 0) return;
+        _settings.BackgroundSource = (BackgroundSourceMode)SourceCombo.SelectedIndex;
+        _onSettingsUpdated(false);
+    }
+
+    private void OnPerformanceChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        if (ReferenceEquals(sender, DdaCheck)) _settings.ExperimentalDdaExclusion = DdaCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaScopeCheck)) _settings.DdaAdapterWideTrial = DdaScopeCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaFastCheck)) _settings.DdaLowLatency = DdaFastCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, AsyncGpuCheck)) _settings.ExperimentalAsyncOptical = AsyncGpuCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, CompClockCheck)) _settings.ExperimentalCompositionPacing = CompClockCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, UiProfCheck)) _settings.TraceDispatcherOperations = UiProfCheck.IsChecked == true;
         _onSettingsUpdated(false);
     }
 

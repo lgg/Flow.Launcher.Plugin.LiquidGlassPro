@@ -28,14 +28,15 @@ internal sealed class DesktopSnapshot
     internal int SourceCount { get; }
     internal bool IsPartial { get; }
     internal bool IsDda { get; }
-    internal bool IsLive => IsDda || SourceWindow != IntPtr.Zero;
-    internal string Backend => IsDda ? "DXGI Desktop Duplication (experimental WCA; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
+    internal bool IsMonitorWgc { get; }
+    internal bool IsLive => IsDda || IsMonitorWgc || SourceWindow != IntPtr.Zero;
+    internal string Backend => IsDda ? "DXGI Desktop Duplication (experimental WCA; GPU-direct)" : IsMonitorWgc ? "Windows Graphics Capture (monitor; GPU-direct)" : SourceWindow == IntPtr.Zero ? "Pre-show desktop snapshot" :
         $"Windows Graphics Capture ({SourceCount} background window{(SourceCount == 1 ? "" : "s")}{(IsPartial ? "; partial" : "")}; {(IsGpu ? "GPU-direct" : "CPU transfer")})";
 
-    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false, long sourcePresentAt = 0)
+    internal DesktopSnapshot(PixelRegion bounds, byte[] pixels, string trigger, IntPtr sourceWindow = default, int sourceCount = 1, bool isPartial = false, ID3D11Texture2D? gpuTexture = null, IntPtr gpuDevice = default, long gpuRevision = 0, Action<ID3D11Texture2D>? recycle = null, bool isDda = false, long sourcePresentAt = 0, bool isMonitorWgc = false)
     {
         Bounds = bounds; Pixels = pixels; Trigger = trigger; SourcePresentAt = sourcePresentAt; SourceWindow = sourceWindow;
-        IsDda = isDda; SourceCount = sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
+        IsDda = isDda; IsMonitorWgc = isMonitorWgc; SourceCount = isMonitorWgc ? 1 : sourceWindow == IntPtr.Zero ? 0 : sourceCount; IsPartial = isPartial;
         if (gpuTexture != null) _gpu = new(gpuTexture, recycle ?? (texture => texture.Dispose()));
         GpuDevice = gpuDevice; GpuRevision = gpuRevision;
     }

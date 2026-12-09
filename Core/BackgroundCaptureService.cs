@@ -190,7 +190,8 @@ internal sealed class BackgroundCaptureService : IDisposable
                     BeginDdaCall();
                     try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
                         current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
-                        publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000); }
+                        publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
+                        targetFps: current.Fps, adaptive: current.FrameWait); }
                     finally { EndDdaCall(); }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     if (frameWait > 0) next = RenderingPolicy.NextFrameDrivenDeadline(now, clock.Elapsed.TotalMilliseconds, current.Fps);
@@ -296,7 +297,8 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
-        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice)
+        PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice,
+        IntPtr monitorWgc = default)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -328,8 +330,17 @@ internal sealed class BackgroundCaptureService : IDisposable
                         _lastMode = false;
                     }
                     _dda.Close();
-                    snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice,
-                        () => epoch != Volatile.Read(ref _epoch), out detail);
+                    bool Canceled() => epoch != Volatile.Read(ref _epoch);
+                    bool monitorHandled = false;
+                    snapshot = null; detail = "";
+                    if (monitorWgc != IntPtr.Zero)
+                        monitorHandled = _capture.TryCaptureMonitor(hwnd, monitorWgc, required, region, reason, previous, renderDevice, Canceled, out snapshot, out detail);
+                    if (!monitorHandled && !Canceled())
+                    {
+                        string monitorDetail = detail;
+                        snapshot = _capture.TryCapture(hwnd, required, region, reason, opening, previous, renderDevice, Canceled, out detail);
+                        if (monitorWgc != IntPtr.Zero) detail = monitorDetail + " | WGC window fallback: " + detail;
+                    }
                     if (ReferenceEquals(snapshot, previous) && snapshot != null)
                         return new BackgroundCaptureResult(snapshot, true, detail, clock.Elapsed.TotalMilliseconds);
                     if (snapshot != null && previous != null && !snapshot.IsGpu && !previous.IsGpu && snapshot.SourceWindow == previous.SourceWindow &&
