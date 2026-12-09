@@ -109,16 +109,23 @@ internal static class RenderingPolicy
     internal const int MaximumMonitorGapPx = 4;
 
     // Only fill small holes in the physical desktop, never pixels belonging
-    // to an unverified output. Require at least two verified displays.
+    // to an unverified output. A narrow edge strip may precede the
+    // adjacent verified display without intersecting that display yet.
     internal static bool CoversDdaRegion(PixelRegion required, IEnumerable<PixelRegion> verified,
         IReadOnlyList<PixelRegion> physical, out bool hasGap)
     {
         hasGap = false;
-        var outputs = verified.Where(x => x.Intersects(required)).Distinct().ToArray();
+        var allVerified = verified.Distinct().ToArray();
+        var outputs = allVerified.Where(x => x.Intersects(required)).ToArray();
         if (CoversRegion(required, outputs)) return true;
-        if (physical.Count == 0 || outputs.Length < 2 ||
+        if (physical.Count == 0 || outputs.Length == 0 || allVerified.Length < 2 ||
             physical.Any(x => x.Intersects(required) && !outputs.Contains(x))) return false;
-        var envelope = outputs.Aggregate(Union);
+        // Only nearby verified displays may justify filling an edge strip.
+        var nearby = allVerified.Where(x => Intersect(
+            new PixelRegion(required.Left - MaximumMonitorGapPx, required.Top - MaximumMonitorGapPx,
+                required.Right + MaximumMonitorGapPx, required.Bottom + MaximumMonitorGapPx), x).IsEmpty == false).ToArray();
+        if (nearby.Length < 2) return false;
+        var envelope = nearby.Aggregate(Union);
         if (!envelope.Contains(required)) return false;
         var remaining = new List<PixelRegion> { required };
         foreach (var output in outputs)
@@ -136,6 +143,22 @@ internal static class RenderingPolicy
         if (area > (long)MaximumMonitorGapPx * ((required.Right - required.Left) + (required.Bottom - required.Top))) return false;
         hasGap = remaining.Count > 0;
         return true;
+    }
+
+    internal static PixelRegion StableDdaRegion(PixelRegion required, PixelRegion display, PixelRegion previous,
+        IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
+    {
+        const int guard = 64, padding = 256, tile = 64;
+        var inner = ClipCapture(required.Left, required.Top, required.Right - required.Left, required.Bottom - required.Top, guard, display);
+        if (previous.Contains(inner) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
+        var padded = ClipCapture(required.Left, required.Top, required.Right - required.Left, required.Bottom - required.Top, padding, display);
+        int Down(int x) => (int)Math.Floor(x / (double)tile) * tile;
+        int Up(int x) => (int)Math.Ceiling(x / (double)tile) * tile;
+        var aligned = Intersect(display, new PixelRegion(Down(padded.Left), Down(padded.Top), Up(padded.Right), Up(padded.Bottom)));
+        if (aligned.Contains(required) && IsFrameSizeValid(aligned.Right - aligned.Left, aligned.Bottom - aligned.Top) &&
+            CoversDdaRegion(aligned, verified, physical, out _)) return aligned;
+        if (CoversDdaRegion(padded, verified, physical, out _)) return padded;
+        return required;
     }
 
     internal static int BlurTargetSize(int size, float radius) =>

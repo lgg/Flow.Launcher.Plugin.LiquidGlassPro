@@ -74,6 +74,9 @@ internal sealed class GlassController : IDisposable
     private string _gpuError = "", _fallbackShaderError = "";
     private bool _fallbackShaderAttempted;
     private int _screenX, _screenY, _pixelWidth, _pixelHeight;
+    private PixelRegion _ddaRequestedRegion;
+    private long _ddaRefreshRevision;
+    private bool _geometryUpdateQueued;
     private double _dpiScale = 1;
     private double _fpsStart, _presentedFps;
     private int _fpsFrames;
@@ -554,17 +557,20 @@ internal sealed class GlassController : IDisposable
         return IntPtr.Zero;
     }
 
-    private void OnWindowGeometryChanged(object? sender, EventArgs e)
+    private void QueueGeometryUpdate()
     {
         _geometryDirty = true;
-        // The physical bounds are checked in RenderFrameNow; repeated WPF layout notifications are not capture requests.
+        if (_geometryUpdateQueued || !_logicalVisible || _window == null) return;
+        _geometryUpdateQueued = true;
+        _window.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+        {
+            _geometryUpdateQueued = false;
+            RefreshPhysicalGeometry();
+        }));
     }
 
-    private void OnWindowLocationChanged(object? sender, EventArgs e)
-    {
-        _geometryDirty = true;
-        // The physical bounds are checked in RenderFrameNow.
-    }
+    private void OnWindowGeometryChanged(object? sender, EventArgs e) => QueueGeometryUpdate();
+    private void OnWindowLocationChanged(object? sender, EventArgs e) => QueueGeometryUpdate();
 
     private void OnWpfVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
@@ -687,18 +693,13 @@ internal sealed class GlassController : IDisposable
         }
     }
 
-    private void RenderFrameNow()
+    private bool RefreshPhysicalGeometry()
     {
-        if (_disposed || !_attached || !_logicalVisible || _window is null || _rootBorder is null || !_window.IsVisible || _glassImage is null)
-            return;
-
-        _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
-        bool force = _forceNextRender || _geometryDirty;
-        _forceNextRender = false;
-        _geometryDirty = false;
-
+        if (_disposed || !_attached || !_logicalVisible || _window?.IsVisible != true || _rootBorder == null)
+            return false;
+        double now = _frameClock.Elapsed.TotalMilliseconds;
         if (_rootBorder.ActualWidth < 2 || _rootBorder.ActualHeight < 2)
-            return;
+            return false;
 
         Point tl, br;
         try
@@ -708,7 +709,7 @@ internal sealed class GlassController : IDisposable
         }
         catch
         {
-            return;
+            return false;
         }
 
         int screenX = (int)Math.Round(tl.X);
@@ -720,8 +721,8 @@ internal sealed class GlassController : IDisposable
         _screenX = screenX; _screenY = screenY; _pixelWidth = pxW; _pixelHeight = pxH; _dpiScale = dpiScale;
         if (geometryChanged)
         {
-            _ddaRetry.GeometryChanged(_lastRenderMs);
-            _ddaPriorityUntil = _lastRenderMs + 2000;
+            _ddaRetry.GeometryChanged(now);
+            _ddaPriorityUntil = now + 2000;
             _ddaProbe?.CancelForMovement();
             if (!_snapshotOpenPending) RequestSnapshotRefresh("physical window bounds changed", RenderingPolicy.SnapshotMoveDebounceMs);
         }
@@ -751,7 +752,7 @@ internal sealed class GlassController : IDisposable
             _nativeFallback.Clear();
             _usingGpuPath = true;
             if (!_snapshotOpenPending && !_excludeFromCaptureOk) RequestSnapshotRefresh("monitor changed", 0);
-            force = true;
+            geometryChanged = true;
         }
 
         bool wasInside = _insideVerifiedMonitor;
@@ -761,6 +762,33 @@ internal sealed class GlassController : IDisposable
         if (wasInside != _insideVerifiedMonitor) Trace("MONITOR", $"Single-output containment={_insideVerifiedMonitor}; window={windowRegion}");
         if (((!_insideVerifiedMonitor && !keepDda) || SystemParameters.HighContrast || CanCapture) && (_ddaVerified || _ddaProbe != null))
             ResetDda(retry: true, reason: $"containment={_insideVerifiedMonitor}; highContrast={SystemParameters.HighContrast}; otherCapture={CanCapture}");
+        if (geometryChanged)
+        {
+            _geometryDirty = true;
+            _forceNextRender = true;
+            if (_ddaVerified && _backgroundCapture.DdaStreamActive && DdaCovers(windowRegion))
+                BeginSnapshotCapture(monitor, windowRegion, "physical geometry update");
+        }
+        return true;
+    }
+
+    private void RenderFrameNow(bool geometryCurrent = false)
+    {
+        if (_disposed || !_attached || !_logicalVisible || _window is null || _rootBorder is null || !_window.IsVisible || _glassImage is null)
+            return;
+
+        _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
+        bool force = _forceNextRender || _geometryDirty;
+        _forceNextRender = false;
+        _geometryDirty = false;
+
+        if (!geometryCurrent && !RefreshPhysicalGeometry()) return;
+        force |= _geometryDirty || _forceNextRender;
+        _geometryDirty = _forceNextRender = false;
+        int screenX = _screenX, screenY = _screenY, pxW = _pixelWidth, pxH = _pixelHeight;
+        double dpiScale = _dpiScale;
+        var monitor = _lastMonitor;
+        var windowRegion = new PixelRegion(screenX, screenY, screenX + pxW, screenY + pxH);
         DesktopSnapshot? snapshot = null;
         if (CanCapture)
         {
@@ -1029,8 +1057,11 @@ internal sealed class GlassController : IDisposable
             RenderingPolicy.SnapshotPaddingPx, display);
         if (_ddaVerified)
         {
+            var verified = _verifiedDdaOutputs.ToArray();
+            region = RenderingPolicy.StableDdaRegion(windowRegion, display, _ddaRequestedRegion, verified, _physicalOutputs);
+            _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
-                _verifiedDdaOutputs.ToArray(), _physicalOutputs, _settings.RefreshFps);
+                verified, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision);
             if (_backgroundCapture.UpdateDdaStream(request)) return;
             if (_backgroundCapture.IsBusy) { RequestSnapshotRefresh("waiting for capture worker", 16); return; }
             var ddaDevice = _gpuRenderer.AcquireWindowCaptureDevice((windowRegion.Left + windowRegion.Right) / 2,
@@ -1107,6 +1138,7 @@ internal sealed class GlassController : IDisposable
                     _lastDiscardMs = _frameClock.Elapsed.TotalMilliseconds;
                     Trace("CAPTURE", $"Discarded geometry mismatch; snapshot={incoming.Bounds}; window={_screenX},{_screenY} {_pixelWidth}x{_pixelHeight}");
                 }
+                _ddaRefreshRevision++;
                 RequestSnapshotRefresh("latest window bounds", 0);
                 return;
             }
@@ -1315,6 +1347,7 @@ internal sealed class GlassController : IDisposable
         if (_ddaVerified)
         {
             _ddaVerified = false;
+            _ddaRequestedRegion = default;
             _captureGeneration++;
             _backgroundCapture.Stop();
             if (_desktopSnapshot?.IsDda == true) ReplaceSnapshot(null);

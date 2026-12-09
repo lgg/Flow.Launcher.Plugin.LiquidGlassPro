@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -86,6 +86,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                 _dda.InvalidateComposition();
                 _journal.Write("DDA-STREAM", $"Started epoch={epoch}; scheduling={Stopwatch.GetElapsedTime(queued).TotalMilliseconds:F1}ms; high-resolution timer={waiter.HighResolution}");
                 long pendingSince = Environment.TickCount64;
+                long lastRefreshRevision = request.RefreshRevision;
                 PixelRegion lastRequired = request.Required, lastRegion = request.Region;
                 double next = 0;
                 var clock = Stopwatch.StartNew();
@@ -97,6 +98,12 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (current.Generation != generation)
                     {
                         generation = current.Generation;
+                        _dda.InvalidateComposition();
+                        pendingSince = Environment.TickCount64;
+                    }
+                    if (current.RefreshRevision != lastRefreshRevision)
+                    {
+                        lastRefreshRevision = current.RefreshRevision;
                         _dda.InvalidateComposition();
                         pendingSince = Environment.TickCount64;
                     }

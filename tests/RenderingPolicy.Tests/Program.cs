@@ -184,6 +184,15 @@ Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput }, new[] { 
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, new[] { leftOutput, rightOutput, new PixelRegion(1920, 0, 1923, 1080) }, out _), "Physical third output cannot be masked as a gap");
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, new[] { leftOutput, new PixelRegion(1930, 0, 3850, 1080) }, out _), "Large gap cannot be synthesized");
 Check(!RenderingPolicy.CoversDdaRegion(acrossGap, new[] { leftOutput, rightOutput }, Array.Empty<PixelRegion>(), out _), "Unknown topology cannot justify gap fill");
+var edgeOnly = new PixelRegion(1800, 100, 1921, 579);
+Check(RenderingPolicy.CoversDdaRegion(edgeOnly, new[] { leftOutput, rightOutput }, new[] { leftOutput, rightOutput }, out bool edgeGap) && edgeGap, "One-pixel edge before adjacent display retains DXGI");
+Check(!RenderingPolicy.CoversDdaRegion(edgeOnly, new[] { leftOutput }, new[] { leftOutput, rightOutput }, out _), "Unverified adjacent output cannot justify edge fill");
+var stableDisplay = new PixelRegion(0, 0, 1920, 1080);
+var stableRequired = new PixelRegion(600, 300, 1300, 779);
+var stableRegion = RenderingPolicy.StableDdaRegion(stableRequired, stableDisplay, default, new[] { stableDisplay }, new[] { stableDisplay });
+Check(stableRegion.Contains(stableRequired) && stableRegion != stableRequired, "Stable capture includes padding");
+var movedRequired = new PixelRegion(610, 310, 1310, 789);
+Check(RenderingPolicy.StableDdaRegion(movedRequired, stableDisplay, stableRegion, new[] { stableDisplay }, new[] { stableDisplay }) == stableRegion, "Small movement retains capture texture dimensions and origin");
 var mailbox = new LatestFrameMailbox<string>();
 var released = new List<string>();
 Check(!mailbox.Publish("frame-1", released.Add), "Empty mailbox accepts initial frame");
