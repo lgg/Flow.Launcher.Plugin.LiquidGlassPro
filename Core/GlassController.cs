@@ -1828,13 +1828,13 @@ internal sealed class GlassController : IDisposable
         _previousWgcArrivals = _backgroundCapture.WgcArrivals; _previousWgcFrames = _backgroundCapture.WgcFrames;
     }
 
-    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false)
+    internal void StartBenchmark(string query, int cycles = 1, bool full = false, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false)
     {
         // Run after Flow has finished executing the selected search result.
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             if (_disposed) return;
-            if (HasBenchmark)
+            if (HasBenchmark && !(quick && replaceExisting))
             {
                 _api.ShowMsgError("Liquid Glass Pro", "An unfinished benchmark exists. Resume it or explicitly stop it before starting another profile.");
                 return;
@@ -1850,6 +1850,11 @@ internal sealed class GlassController : IDisposable
                 _benchmarkStatus = quick || sources || optics ? "Requires live background and 60 FPS" : "Requires Auto / DXGI, live background and 60 FPS";
                 _api.ShowMsgError("Liquid Glass Pro", _benchmarkStatus);
                 return;
+            }
+            if (quick && replaceExisting && HasBenchmark)
+            {
+                if (_benchmark != null) CancelBenchmark("replaced by new quick run", true);
+                else ClearBenchmarkCheckpoint();
             }
             _benchmarkOriginal = _settings;
             _benchmarkContext = BenchmarkHistory.ContextKey(_settings, sources, optics, quick);

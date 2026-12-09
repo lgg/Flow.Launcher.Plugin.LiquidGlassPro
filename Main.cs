@@ -330,8 +330,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private static string BenchmarkQuery(Query query) =>
         (string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword) + " test benchmark running";
 
-    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false, bool quick = false) =>
-        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics, quick);
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false, bool quick = false, bool replaceExisting = false) =>
+        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics, quick, replaceExisting);
 
     private List<Result> BenchmarkMeasurementResults(Query query)
     {
@@ -363,6 +363,10 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddResult(results, "", "View benchmark report", "Read the last completed results", "", 150, () => { ShowDiagnostics(lastBenchmarkOnly: true); return false; });
         if (_controller?.HasBenchmark == true)
         {
+            if (quick)
+                AddResult(results, "", "Discard unfinished run and start new " + (full ? "full" : "compact") + " quick benchmark",
+                    "Explicitly replace the saved session · completed reports retained", "", 205,
+                    () => { StartBenchmark(query, full, 1, quick: true, replaceExisting: true); return false; });
             AddResult(results, "", "Resume benchmark", "Continue unfinished session after warmup", "", 210,
                 () => { _controller.RequestBenchmarkResume(BenchmarkQuery(query)); return false; });
             AddResult(results, "", "Pause benchmark", "Restore original rendering options and save progress", "", 145,
