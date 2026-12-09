@@ -100,12 +100,16 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         }
         if (route.Scope == CommandScope.Test && term.Length == 0) AddRecommendation(tests, query);
         if (testScope && term == "benchmark running") return BenchmarkMeasurementResults(query);
+        if (testScope && (term is "benchmark quick" or "benchmark quick compact"))
+            return BenchmarkResults(query, term == "benchmark quick", 1, quick: true);
         if (testScope && (term is "benchmark optics" or "benchmark optics repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, optics: true);
         if (testScope && (term is "benchmark sources" or "benchmark sources repeat"))
             return BenchmarkResults(query, false, term.EndsWith("repeat") ? 2 : 1, sources: true);
         if (testScope && TryBenchmarkVariant(term, out bool full, out int cycles))
             return BenchmarkResults(query, full, cycles);
+        AddResult(tests, term, "Quick combined benchmark", "21 modes, one pass, about 5 minutes; full window", "benchmark quick", 165,
+            () => { StartBenchmark(query, true, 1, quick: true); return false; });
         AddResult(tests, term, "Performance benchmark", "Eleven modes, compact window; explicit start, Esc pauses",
             "benchmark bench", 160, () => { StartBenchmark(query, false, 1); return false; });
         AddResult(tests, term, "Performance benchmark — full window", "Seven visible rows; record actual window size",
@@ -324,8 +328,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
     private static string BenchmarkQuery(Query query) =>
         (string.IsNullOrWhiteSpace(query.ActionKeyword) ? "lg" : query.ActionKeyword) + " test benchmark running";
 
-    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false) =>
-        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics);
+    private void StartBenchmark(Query query, bool full, int cycles, bool sources = false, bool optics = false, bool quick = false) =>
+        _controller?.StartBenchmark(BenchmarkQuery(query), cycles, full, sources, optics, quick);
 
     private List<Result> BenchmarkMeasurementResults(Query query)
     {
@@ -343,7 +347,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         return results;
     }
 
-    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false, bool optics = false)
+    private List<Result> BenchmarkResults(Query query, bool full, int cycles, bool sources = false, bool optics = false, bool quick = false)
     {
         var results = new List<Result>();
         AddRecommendation(results, query);
@@ -359,8 +363,8 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         }
         else
         {
-            AddResult(results, "", "Start new " + (optics ? "optics benchmark" : sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
-                $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics); return false; });
+            AddResult(results, "", "Start new " + (quick ? "quick combined benchmark" : optics ? "optics benchmark" : sources ? "source benchmark" : "performance benchmark") + (full ? " — full window" : ""),
+                quick ? "21 modes · 4m54s nominal · keep stationary · Esc pauses" : $"{cycles} cycle(s) · keep stationary · Esc pauses", "", 210, () => { StartBenchmark(query, full, cycles, sources, optics, quick); return false; });
         }
         return results;
     }

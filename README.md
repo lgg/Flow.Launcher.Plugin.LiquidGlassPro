@@ -133,6 +133,8 @@ The guarded WGC monitor experiment is available from Windows 10 2004 onward but 
 | `lg settings wgcmodern on/off` | Opt-in Windows 11 WGC dirty metadata and minimum update interval |
 | `lg settings duplicateoutput1 on/off` | Opt-in BGRA8 DuplicateOutput1 with independent exclusion proof |
 | `lg test` | Diagnostics and benchmarks |
+| `lg test benchmark quick` | One combined full-window screening pass: all 21 render, source and optics modes; 5s warmup + 9s measurement each (4m54s nominal) |
+| `lg test benchmark quick compact` | Same screening pass with compact window |
 | `lg test benchmark [full] [repeat]` | DXGI tuning (eleven stages per cycle, including direct+singlepoll, crop+direct+singlepoll+clock and direct ROI) |
 | `lg test benchmark optics [repeat]` | Compare Original and Optimized optics with capture settings unchanged |
 | `lg test benchmark sources [repeat]` | Compare eight modes: Auto/modern duplication, WGC windows/monitor with polling, events and modern options |
@@ -163,6 +165,8 @@ See [hardware validation](docs/rendering-validation.md) for GPU and monitor chec
 Released under the [MIT License](LICENSE). Original project by [Naman Sharma](https://github.com/naman-sharma-dev/Flow.Launcher.Plugin.LiquidGlassPro).
 
 The experimental Optimized optics shader uses algebraic Snell refraction, a reference-equivalent flat-edge gradient fast path and one RGB sample when UVs coincide. The original trig shader remains the default. Diagnostics show the actual GPU shader. Native WARP checks compare original/optimized BGRA8 output with a maximum per-channel delta of 3, including realistic compact/full sizes, DPI and light/dark optics. Releases embed the four tested GPU shader bytecode resources; source builds can compile HLSL. Hardware performance is not inferred from WARP.
+
+Quick screening uses all eleven DXGI modes, eight source modes and both optics modes once, at one window size. It temporarily requests verified DXGI for the render group and restores original settings afterward; unavailable paths are flagged as fallback. The optics group preserves original capture settings. Compare groups separately; no automatic recommendation is created by quick screening. Short stages cannot establish rare-stutter rates or distinguish small differences reliably. An uninterrupted quick run has a 350-second active deadline (checked on the UI render loop); if the deadline expires, the partial report is exported with an explicit outcome and incomplete stage count. A blocked UI can delay handling the deadline. Explicit pause/resume starts a fresh deadline. The quick JSON includes the final-stage diagnostic snapshot and timing, so one file is sufficient for initial analysis. Use longer profiles only to confirm close or suspicious results.
 
 Completed benchmark runs also write `last-benchmark.json` and `last-benchmark.csv` beside `last-benchmark.txt` in the diagnostic directory. JSON includes per-second windows, distinct sources, repeated submissions, capture/crop/shared copy bytes, CPU and memory (whole Flow process) and queue/callback samples. CSV numbers use invariant culture; `displayed_fps` is deliberately empty because plugin scanout attribution is unavailable. `stage_percentiles=false` denotes median-of-window fallback rather than a pooled distribution.
 
