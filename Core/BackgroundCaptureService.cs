@@ -26,7 +26,15 @@ internal sealed class BackgroundCaptureService : IDisposable
     private DdaStreamRequest? _streamRequest;
     private readonly LatestFrameMailbox<DdaStreamPacket> _streamMailbox = new();
     private static void ReleasePacket(DdaStreamPacket packet) => packet.Result.Snapshot?.ReleaseGpu();
-    private long _streamSamples, _streamProduced, _streamDropped;
+    private long _streamSamples, _streamProduced, _streamDropped, _streamRejected, _recomposeRevision, _ddaCallStarted, _ddaRecoveries;
+    internal long StreamRejected => Interlocked.Read(ref _streamRejected);
+    internal long DdaRecoveries => Interlocked.Read(ref _ddaRecoveries);
+    internal long DdaWarmAllocations => _dda.WarmAllocations;
+    internal long DdaWarmHits => _dda.WarmHits;
+    internal string DdaStage => _dda.Stage;
+    internal double DdaCallAgeMs { get { long started = Interlocked.Read(ref _ddaCallStarted); return started == 0 ? 0 : Math.Max(0, Environment.TickCount64 - started); } }
+    private void BeginDdaCall() => Interlocked.Exchange(ref _ddaCallStarted, Math.Max(1, Environment.TickCount64));
+    private void EndDdaCall() => Interlocked.Exchange(ref _ddaCallStarted, 0);
     internal long DdaDesktopFrames => _dda.DesktopFrames;
     internal long DdaAccumulatedFrames => _dda.AccumulatedFrames;
     internal long DdaTimeouts => _dda.Timeouts;
@@ -51,19 +59,29 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         lock (_streamGate)
         {
-            return _streamMailbox.Take();
+            var packet = _streamMailbox.Take();
+            if (packet?.Result.Snapshot is { } snapshot && _streamRequest is { } latest &&
+                !RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required))
+            {
+                ReleasePacket(packet); Interlocked.Increment(ref _streamRejected); Interlocked.Increment(ref _recomposeRevision);
+                return null;
+            }
+            return packet;
         }
     }
 
-    private void PublishDdaPacket(long epoch, DdaStreamPacket packet)
+    private bool PublishDdaPacket(long epoch, DdaStreamPacket packet)
     {
         lock (_streamGate)
         {
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest is not { } latest || latest.Generation != packet.Generation ||
-                (packet.Result.Snapshot is { } snapshot && !snapshot.Bounds.Contains(latest.Required)))
-            { packet.Result.Snapshot?.ReleaseGpu(); return; }
+                (packet.Result.Snapshot is { } snapshot && !RenderingPolicy.CanAcceptDdaPacket(packet.Generation, latest.Generation, snapshot.Bounds, latest.Required)))
+            {
+                packet.Result.Snapshot?.ReleaseGpu(); Interlocked.Increment(ref _streamRejected); return false;
+            }
             if (_streamMailbox.Publish(packet, ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
+            return true;
         }
     }
 
@@ -109,7 +127,10 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long pendingSince = Environment.TickCount64;
                 long lastRefreshRevision = request.RefreshRevision;
                 PixelRegion lastRequired = request.Required, lastRegion = request.Region;
-                double next = 0, lastProducedMs = double.NegativeInfinity;
+                double next = 0, retryAt = double.PositiveInfinity, lastProducedMs = double.NegativeInfinity;
+                long lastRecompose = Interlocked.Read(ref _recomposeRevision);
+                long stableSince = Environment.TickCount64, lastWarmup = stableSince;
+                int recoveries = 0; bool hadFrame = false, warmupAllowed = true;
                 var clock = Stopwatch.StartNew();
                 while (epoch == Volatile.Read(ref _epoch))
                 {
@@ -131,33 +152,60 @@ internal sealed class BackgroundCaptureService : IDisposable
                     if (current.Required != lastRequired || current.Region != lastRegion)
                     {
                         lastRequired = current.Required; lastRegion = current.Region;
-                        pendingSince = Environment.TickCount64;
+                        pendingSince = stableSince = Environment.TickCount64;
+                        retryAt = double.PositiveInfinity;
                     }
+                    long recompose = Interlocked.Read(ref _recomposeRevision);
+                    if (recompose != lastRecompose) { lastRecompose = recompose; _dda.InvalidateComposition(); }
                     double now = clock.Elapsed.TotalMilliseconds;
-                    if (now < next)
-                    {
-                        waiter.Wait(next - now);
-                        continue;
-                    }
+                    double due = Math.Min(next, retryAt);
+                    if (now < due) { waiter.Wait(due - now); continue; }
                     double interval = RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0);
-                    next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
+                    bool regularPoll = now >= next;
+                    if (regularPoll) next = RenderingPolicy.NextCaptureDeadline(next, now, interval);
+                    retryAt = double.PositiveInfinity;
                     var started = Stopwatch.GetTimestamp();
-                    var snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
-                        current.Physical, null, out string detail, out bool failed, skipUnchanged: true);
+                    DesktopSnapshot? snapshot; string detail; bool failed;
+                    BeginDdaCall();
+                    try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
+                        current.Physical, null, out detail, out failed, skipUnchanged: true); }
+                    finally { EndDdaCall(); }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     Interlocked.Increment(ref _streamSamples);
+                    if (epoch != Volatile.Read(ref _epoch)) { snapshot?.ReleaseGpu(); break; }
+                    bool timedOut = ! _dda.LastCaptureUnchanged && snapshot == null && Environment.TickCount64 - pendingSince >= 750;
+                    if (elapsed >= RenderingPolicy.DdaStallWarningMs)
+                        _journal.Write("DDA-STALL", $"Native capture returned after {elapsed:F1}ms; epoch={epoch}; {detail}");
+                    if (RenderingPolicy.ShouldRecoverDda(hadFrame, failed || timedOut, elapsed, recoveries))
+                    {
+                        snapshot?.ReleaseGpu(); recoveries++; Interlocked.Increment(ref _ddaRecoveries);
+                        _journal.Write("DDA-RECOVERY", $"Reopening duplication on capture worker; elapsed={elapsed:F1}ms; failed={failed}; timeout={timedOut}");
+                        BeginDdaCall();
+                        try { _dda.Close(preservePrepared: true); }
+                        finally { EndDdaCall(); }
+                        pendingSince = Environment.TickCount64; next = clock.Elapsed.TotalMilliseconds; retryAt = double.PositiveInfinity;
+                        continue;
+                    }
+                    if (elapsed >= RenderingPolicy.DdaRecoveryMs && recoveries > 0)
+                    {
+                        snapshot?.ReleaseGpu();
+                        if (TryPublishDdaFailure(epoch, current, new(null, false, $"Repeated DXGI stall: {elapsed:F1}ms; {detail}", elapsed, true))) break;
+                        _dda.InvalidateComposition(); pendingSince = Environment.TickCount64; continue;
+                    }
                     if (snapshot != null)
                     {
                         pendingSince = Environment.TickCount64;
                         lastProducedMs = clock.Elapsed.TotalMilliseconds;
                         Interlocked.Increment(ref _streamProduced);
-                        PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed)));
+                        hadFrame = true;
+                        if (!PublishDdaPacket(epoch, new(current.Generation, new(snapshot, false, detail, elapsed))))
+                            _dda.InvalidateComposition();
                     }
                     else if (_dda.LastCaptureUnchanged)
                     {
                         pendingSince = Environment.TickCount64;
                         double after = clock.Elapsed.TotalMilliseconds;
-                        next = RenderingPolicy.NextEmptyDdaPoll(next, after, interval, after - lastProducedMs);
+                        retryAt = RenderingPolicy.DdaRetryDeadline(next, after, interval, after - lastProducedMs, regularPoll);
                     }
                     else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {
@@ -167,7 +215,23 @@ internal sealed class BackgroundCaptureService : IDisposable
                     }
                     else if (elapsed > 50)
                         _journal.Write("DDA-STREAM", $"Slow capture {elapsed:F1}ms; {detail}");
-                    // Absolute deadlines avoid accumulating timer rounding drift.
+                    // Warm at most one output per pass, after movement settles.
+                    // Unverified displays receive empty resources only.
+                    long wall = Environment.TickCount64;
+                    if (warmupAllowed && hadFrame && wall - stableSince >= 250 && wall - lastWarmup >= 250 && epoch == Volatile.Read(ref _epoch))
+                    {
+                        lastWarmup = wall; BeginDdaCall();
+                        long warmStart = Stopwatch.GetTimestamp();
+                        try { _dda.PrepareNextOutput(device, current.Physical, current.Verified); }
+                        finally { EndDdaCall(); }
+                        double warmElapsed = Stopwatch.GetElapsedTime(warmStart).TotalMilliseconds;
+                        if (warmElapsed >= RenderingPolicy.DdaStallWarningMs)
+                        {
+                            warmupAllowed = false;
+                            _journal.Write("DDA-WARMUP", $"Further optional warmup disabled for this stream after {warmElapsed:F1}ms");
+                        }
+                    }
+                    // Absolute nominal deadlines remain independent of retries.
                 }
                 return true;
             }
@@ -178,10 +242,12 @@ internal sealed class BackgroundCaptureService : IDisposable
             }
             finally
             {
-                try { _dda.Close(); }
+                try { BeginDdaCall(); _dda.Close(preservePrepared: Volatile.Read(ref _disposed) == 0); }
                 catch (Exception ex) { _journal.Write("DDA-STREAM", $"Cleanup failed: {ex.Message}"); }
+
                 finally
                 {
+                    EndDdaCall();
                     device.Dispose();
                     if (initialized) Win32Interop.RoUninitialize();
                     lock (_streamGate)
@@ -271,6 +337,12 @@ internal sealed class BackgroundCaptureService : IDisposable
         });
     }
 
+    internal void DiscardPreparedOutputs()
+    {
+        if (Volatile.Read(ref _disposed) == 0)
+            _ = _worker.Submit(() => { _dda.DiscardPrepared(); return true; });
+    }
+
     internal void Stop()
     {
         if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
@@ -287,7 +359,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             {
                 if (epoch != Volatile.Read(ref _epoch) || Volatile.Read(ref _stopRequested) == 0) return false;
                 int hr = Win32Interop.RoInitialize(1);
-                try { _capture.Close(); _dda.Close(); _lastMode = null; _journal.Write("WORKER", $"Capture sessions stopped; epoch={epoch}"); }
+                try { _capture.Close(); _dda.Close(preservePrepared: Volatile.Read(ref _disposed) == 0); _lastMode = null; _journal.Write("WORKER", $"Capture sessions stopped; epoch={epoch}"); }
                 finally { if (hr >= 0) Win32Interop.RoUninitialize(); }
                 return true;
             }
@@ -298,6 +370,7 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Stop();
+        _ = _worker.Submit(() => { _dda.Close(); return true; });
         _worker.Dispose();
     }
 }

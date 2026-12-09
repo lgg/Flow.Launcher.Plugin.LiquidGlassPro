@@ -129,7 +129,7 @@ internal static class RenderingPolicy
         invalidated || !valid || animating || ageMs < 0 || ageMs >= GeometryWatchdogMs;
 
     internal static PixelRegion StableDdaRegion(PixelRegion required, PixelRegion display, PixelRegion previous,
-        IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical)
+        IReadOnlyList<PixelRegion> verified, IReadOnlyList<PixelRegion> physical, int motionX = 0, int motionY = 0)
     {
         const int guard = 64, padding = 256, tile = 64;
         // A bounded crop may extend into a verified adjacent output before the
@@ -148,6 +148,8 @@ internal static class RenderingPolicy
         var inner = FitsBudget(expandedGuard) && CoversDdaRegion(expandedGuard, verified, physical, out _) ? expandedGuard : Crop(guard, localLimit);
         if (previous.Contains(required) && previous.Contains(inner) && FitsBudget(previous) && CoversDdaRegion(previous, verified, physical, out _)) return previous;
         var expanded = Crop(padding, envelope);
+        var predicted = PredictDdaCrop(expanded, envelope, motionX, motionY);
+        if (FitsBudget(predicted) && CoversDdaRegion(predicted, verified, physical, out _)) expanded = predicted;
         bool crossOutput = FitsBudget(expanded) &&
             CoversDdaRegion(expanded, verified, physical, out _);
         var limit = crossOutput ? envelope : localLimit;
@@ -160,6 +162,28 @@ internal static class RenderingPolicy
         if (padded.Contains(required) && FitsBudget(padded) && CoversDdaRegion(padded, verified, physical, out _)) return padded;
         return required;
     }
+
+    internal static PixelRegion PredictDdaCrop(PixelRegion baseline, PixelRegion limit, int dx, int dy)
+    {
+        // Up to 512 extra pixels in the direction of the last movement, not
+        // a larger texture on every small adjustment or stationary frame.
+        int x = (int)Math.Clamp((long)dx * 2, -512, 512), y = (int)Math.Clamp((long)dy * 2, -512, 512);
+        return Intersect(limit, new PixelRegion(baseline.Left + Math.Min(0, x), baseline.Top + Math.Min(0, y),
+            baseline.Right + Math.Max(0, x), baseline.Bottom + Math.Max(0, y)));
+    }
+
+    internal const double DdaStallWarningMs = 250, DdaRecoveryMs = 500;
+    internal static bool ShouldRecoverDda(bool hadFrame, bool failed, double elapsedMs, int recoveries) =>
+        recoveries == 0 && (elapsedMs >= DdaRecoveryMs || (hadFrame && failed));
+    internal static bool CanPrepareOutput(PixelRegion candidate, IEnumerable<PixelRegion> reserved)
+    {
+        if (candidate.IsEmpty || !IsFrameSizeValid(candidate.Right - candidate.Left, candidate.Bottom - candidate.Top)) return false;
+        var outputs = reserved.Append(candidate).Distinct().ToArray();
+        return outputs.Length <= 4 && outputs.Sum(x => (long)(x.Right - x.Left) * (x.Bottom - x.Top)) <= 16_000_000;
+    }
+
+    internal static double DdaRetryDeadline(double nominal, double now, double interval, double sinceProducedMs, bool regularPoll) =>
+        regularPoll ? NextEmptyDdaPoll(nominal, now, interval, sinceProducedMs) : double.PositiveInfinity;
 
     internal static int BlurTargetSize(int size, float radius) =>
         radius >= 8f ? Math.Max(1, (size + 1) / 2) : size;
@@ -249,7 +273,7 @@ internal static class RenderingPolicy
         bool automatic, int fps, double lastAttemptMs, double nowMs, int failures = 0) =>
         !liveCapture && visible && (pending ? nowMs >= dueMs : automatic && fps > 0 && nowMs - lastAttemptMs >= BackgroundCaptureInterval(fps, failures) - 0.5);
 
-    internal static int PresentationWaitMs(int consecutiveDeferrals) => consecutiveDeferrals >= 3 ? 3 : 0;
+    internal static int PresentationWaitMs(int consecutiveDeferrals) => 0;
 
     internal static double NextCaptureDeadline(double previous, double now, double interval) =>
         previous + interval * Math.Max(1, Math.Floor((now - previous) / interval) + 1);
@@ -278,6 +302,9 @@ internal static class RenderingPolicy
 
     internal static PixelRegion Intersect(PixelRegion a, PixelRegion b) =>
         new(Math.Max(a.Left, b.Left), Math.Max(a.Top, b.Top), Math.Min(a.Right, b.Right), Math.Min(a.Bottom, b.Bottom));
+
+    internal static bool CanAcceptDdaPacket(long generation, long currentGeneration, PixelRegion snapshot, PixelRegion required) =>
+        generation == currentGeneration && snapshot.Contains(required);
 
     internal static bool CanAcceptCapture(long requestedGeneration, long currentGeneration, bool visible, bool liveCapture) =>
         requestedGeneration == currentGeneration && visible && !liveCapture;

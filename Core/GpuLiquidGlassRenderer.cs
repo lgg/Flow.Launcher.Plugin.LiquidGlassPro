@@ -100,6 +100,14 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     internal long PresentationDeferrals { get; private set; }
     internal int ConsecutivePresentationDeferrals { get; private set; }
     internal double LastPresentationWaitMs { get; private set; }
+    private long _lastPresentationWarning = long.MinValue;
+    private void ReportSlowPresentation(string stage, double ms)
+    {
+        long now = Environment.TickCount64;
+        if (ms < 16 || (_lastPresentationWarning != long.MinValue && now - _lastPresentationWarning < 500)) return;
+        _lastPresentationWarning = now;
+        _journal.Write("PRESENT-SLOW", $"{stage}={ms:F1}ms; size={_outW}x{_outH}; deferred={ConsecutivePresentationDeferrals}");
+    }
     private bool _lumaPending;
     private bool _lumaDirty;
     private bool _duplicationLost;
@@ -525,7 +533,9 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             if (!_hasCapture || !ReferenceEquals(_uploadedSnapshot, snapshot))
             {
+                long uploadStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 changed = UploadSnapshot(snapshot, capture);
+                ReportSlowPresentation("snapshot upload", System.Diagnostics.Stopwatch.GetElapsedTime(uploadStarted).TotalMilliseconds);
                 if (!changed) return false;
             }
         }
@@ -570,10 +580,13 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         var wait = System.Diagnostics.Stopwatch.StartNew();
         using var lease = PresentationLock.TryAcquire(d3dImg, RenderingPolicy.PresentationWaitMs(ConsecutivePresentationDeferrals));
         LastPresentationWaitMs = wait.Elapsed.TotalMilliseconds;
+        ReportSlowPresentation("TryLock", LastPresentationWaitMs);
         if (!lease.Acquired)
         {
             RenderDeferred = true; PresentationDeferrals++; ConsecutivePresentationDeferrals++;
             if (resizeOutput) _blurValid &= !blurChanged;
+            // Steady-size private optical passes have already completed their
+            // blur submission; a deferred shared-surface lease need not rerun it.
             _outputValid = false;
             return _presentedSurface != IntPtr.Zero;
         }
@@ -581,15 +594,19 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         {
             // Resize only under an acquired lease, so a failed lock cannot
             // detach the visible surface before the replacement is ready.
+            long prepareStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             EnsureOutputTargets(winPxW, winPxH);
+            ReportSlowPresentation("output allocation", System.Diagnostics.Stopwatch.GetElapsedTime(prepareStarted).TotalMilliseconds);
             if (!_hasCapture)
             {
                 _outputValid = false;
                 return false;
             }
             if (resizeOutput) RenderOptical();
+            long copyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             _ctx11!.CopyResource(_outputTex11!, _opticalTex!);
             _ctx11.Flush();
+            ReportSlowPresentation("shared copy and flush", System.Diagnostics.Stopwatch.GetElapsedTime(copyStarted).TotalMilliseconds);
             // Publish the new shared surface only after its first complete frame.
             if (_presentedSurface != _sharedSurf9!.NativePointer)
             {
@@ -614,6 +631,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             }
             finally { _passTimer.End(_ctx11!); }
             _lastSubmitMs = submission.Elapsed.TotalMilliseconds;
+            ReportSlowPresentation("optical submission", _lastSubmitMs);
             _blurValid = true;
             _lastBlurPx = blurPx;
         }

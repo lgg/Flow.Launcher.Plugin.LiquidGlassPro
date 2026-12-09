@@ -41,6 +41,7 @@ internal sealed class GlassController : IDisposable
     {
         if (_verifiedDdaOutputs.Count > 0) Trace("DDA", $"Clear verified output cache: {reason}");
         _verifiedDdaOutputs.Clear();
+        _backgroundCapture.DiscardPreparedOutputs();
     }
     private string _ddaDetail = "Not tested for this output.";
     private readonly BackgroundCaptureService _backgroundCapture;
@@ -85,6 +86,9 @@ internal sealed class GlassController : IDisposable
     private int _screenX, _screenY, _pixelWidth, _pixelHeight;
     private PixelRegion _ddaRequestedRegion;
     private long _ddaRefreshRevision;
+    private int _motionX, _motionY;
+    private double _lastMotionMs, _lastStallWarningMs = double.NegativeInfinity, _lastGeometryWarningMs = double.NegativeInfinity;
+    private bool _ddaStallHeld;
     private double _dpiScale = 1;
     private double _fpsStart, _presentedFps;
     private int _fpsFrames;
@@ -703,6 +707,8 @@ internal sealed class GlassController : IDisposable
         _pipelineSamples++; _geometryMs += geometryElapsed; _drainMs += drainElapsed;
         _geometryMax = Math.Max(_geometryMax, geometryElapsed); _drainMax = Math.Max(_drainMax, drainElapsed);
         double now = _frameClock.Elapsed.TotalMilliseconds;
+        if (geometryElapsed >= 33 && now - _lastGeometryWarningMs >= 500)
+        { _lastGeometryWarningMs = now; Trace("UI-SLOW", $"geometry={geometryElapsed:F1}ms; mailbox={drainElapsed:F1}ms; invalidated={_geometryInvalidated}; dda stage={_backgroundCapture.DdaStage}"); }
         bool refreshDue = (_snapshotOpenPending && !_snapshotCaptureInProgress) || SnapshotRefreshDue(now);
         bool ddaDue = !_ddaAttempted && _ddaProbe == null && !_ddaVerified && _settings.ExperimentalDdaExclusion &&
             _settings.LiveWindowBackgroundRefresh && _settings.RefreshFps > 0 && _insideVerifiedMonitor &&
@@ -758,6 +764,8 @@ internal sealed class GlassController : IDisposable
         int pxH = Math.Max(2, (int)Math.Round(br.Y - tl.Y));
         double dpiScale = pxW / Math.Max(1.0, _rootBorder.ActualWidth);
         bool geometryChanged = screenX != _screenX || screenY != _screenY || pxW != _pixelWidth || pxH != _pixelHeight;
+        if (geometryChanged && _pixelWidth > 0 && _pixelHeight > 0)
+        { _motionX = screenX - _screenX; _motionY = screenY - _screenY; _lastMotionMs = now; }
         _screenX = screenX; _screenY = screenY; _pixelWidth = pxW; _pixelHeight = pxH; _dpiScale = dpiScale;
         if (geometryChanged)
         {
@@ -818,6 +826,23 @@ internal sealed class GlassController : IDisposable
             return;
 
         _lastRenderMs = _frameClock.Elapsed.TotalMilliseconds;
+        double callAge = _backgroundCapture.DdaCallAgeMs;
+        if (_usingGpuPath && !SystemParameters.HighContrast && callAge >= RenderingPolicy.DdaStallWarningMs)
+        {
+            if (!_ddaStallHeld || _lastRenderMs - _lastStallWarningMs >= 1000)
+            { _lastStallWarningMs = _lastRenderMs; Trace("DDA-STALL", $"In-flight stage={_backgroundCapture.DdaStage}; age={callAge:F1}ms; retaining last frame or tint"); }
+            bool firstStall = !_ddaStallHeld;
+            _ddaStallHeld = true;
+            _forceNextRender = true;
+            if (callAge > RenderingPolicy.TransitionHoldMs || !_gpuRenderer.HasPresentedSurface || _glassImage.Source == null)
+            {
+                if (firstStall || _glassImage.Source != null)
+                    ApplySafeBackdrop("DXGI worker temporarily stalled; awaiting serial recovery.");
+            }
+            else { _renderHoldCount++; _holdingTransition = true; }
+            return;
+        }
+        if (_ddaStallHeld) { _ddaStallHeld = false; _forceNextRender = true; Trace("DDA-STALL", "Worker returned; resuming presentation."); }
         bool force = _forceNextRender || _geometryDirty;
         _forceNextRender = false;
         _geometryDirty = false;
@@ -927,7 +952,7 @@ internal sealed class GlassController : IDisposable
             if (_gpuRenderer.RenderDeferred)
             {
                 _renderDeferredCount++;
-                _forceNextRender = true;
+                _forceNextRender = _settings.RefreshFps == 0 || !gpuOk || _glassImage.Source == null;
                 if (gpuOk && ReferenceEquals(_glassImage.Source, _gpuRenderer.ImageSource))
                     SetBackend("Direct3D 11 Liquid Glass", "Presentation deferred; last completed surface retained.");
                 else SetBackend("Awaiting GPU presentation", "WPF surface busy; retaining current backdrop.");
@@ -1103,7 +1128,9 @@ internal sealed class GlassController : IDisposable
         if (_ddaVerified)
         {
             var verified = _verifiedDdaOutputs.ToArray();
-            region = RenderingPolicy.StableDdaRegion(windowRegion, display, _ddaRequestedRegion, verified, _physicalOutputs);
+            bool moving = _frameClock.Elapsed.TotalMilliseconds - _lastMotionMs < 150;
+            region = RenderingPolicy.StableDdaRegion(windowRegion, display, _ddaRequestedRegion, verified, _physicalOutputs,
+                moving ? _motionX : 0, moving ? _motionY : 0);
             _ddaRequestedRegion = region;
             var request = new DdaStreamRequest(_captureGeneration, windowRegion, region,
                 verified, _physicalOutputs, _settings.RefreshFps, _ddaRefreshRevision);
@@ -1189,6 +1216,8 @@ internal sealed class GlassController : IDisposable
                 }
                 // A new crop is composed when its bounds change. Do not invalidate
                 // a valid newer worker result just because an older frame arrived.
+                if (incoming.IsDda && (_desktopSnapshot == null || !_desktopSnapshot.Bounds.Contains(new PixelRegion(_screenX, _screenY, _screenX + _pixelWidth, _screenY + _pixelHeight))))
+                    _ddaRefreshRevision++;
                 RequestSnapshotRefresh("latest window bounds", 0);
                 return;
             }
@@ -1599,7 +1628,7 @@ internal sealed class GlassController : IDisposable
             $"Consecutive background capture failures: {_consecutiveCaptureFailures}; pre-show backup: {_openingSnapshot != null}; transition hold: {_holdingTransition}",
              $"Background target FPS: {(_settings.LiveWindowBackgroundRefresh ? Math.Clamp(_settings.RefreshFps, 0, RenderingPolicy.MaximumBackgroundFps) : 0)}; accepted/s: {_backgroundUpdates.Count}; changed/s: {_backgroundChanges.Count}; source windows: {_displayedSnapshot?.SourceCount ?? 0}; partial: {_displayedSnapshot?.IsPartial ?? false}; GPU-direct: {_displayedSnapshot?.IsGpu ?? false}; worker ms: {_lastWorkerMs:F1}; present deferrals: {_gpuRenderer.PresentationDeferrals}; consecutive: {_gpuRenderer.ConsecutivePresentationDeferrals}; lock wait ms: {_gpuRenderer.LastPresentationWaitMs:F1}",
             $"Background captures: {_snapshotCount}; changed: {_snapshotChanges}; last UTC: {_lastSnapshotUtc?.ToString("O") ?? "None"}; last changed: {_lastSnapshotChangedUtc?.ToString("O") ?? "None"}",
-            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}",
+            $"DXGI stream: {_backgroundCapture.DdaStreamActive}; producer polls: {_backgroundCapture.StreamSamples}; produced frames: {_backgroundCapture.StreamProduced}; mailbox superseded: {_backgroundCapture.StreamDropped}; rejected: {_backgroundCapture.StreamRejected}; recoveries: {_backgroundCapture.DdaRecoveries}; warm allocations/hits: {_backgroundCapture.DdaWarmAllocations}/{_backgroundCapture.DdaWarmHits}; native stage: {_backgroundCapture.DdaStage}; in-flight ms: {_backgroundCapture.DdaCallAgeMs:F1}",
             $"Capture worker: {(_backgroundCapture.IsBusy ? "busy" : "idle")}; auto-refresh: {_settings.LiveWindowBackgroundRefresh}; pending: {_snapshotRefreshPending}; generation: {_captureGeneration}",
             $"Visibility: logical {_logicalVisible}; native hidden/cloaked: {Win32Interop.IsWindowCaptureHidden(_hwnd)}; open refresh pending: {_snapshotOpenPending}",
             $"GPU adapter: {_gpuRenderer.AdapterName}; capture: {_gpuRenderer.CaptureBackend}",
