@@ -8,3 +8,9 @@ These are optional Windows 10+ comparison programs, not plugin backends. Both us
 The WPF guard rejects layered/per-pixel-transparent hosts, overlapping WPF content, transformed clipping and out-of-budget physical dimensions. Flow requires overlapping WPF search/results visuals, so its production D3DImage path remains unchanged. No injection, capture-exclusion changes or unsupported production toggle.
 
 The workflow at `../../.github/workflows/publish-release.yml` generates EmbeddedOptics.h from the production HLSL, builds the standalone executable and native DLL with MSVC, builds the WPF host and packages optional artifacts. It does not launch a graphical hardware session. See the rendering validation guide for interactive checks.
+
+## Windows 11 Composition Swapchain API
+
+Run `DirectCompositionProbe.exe --composition --compact --benchmark --fps 60 --csv composition.csv` and compare with `DirectCompositionProbe.exe --compact --benchmark --fps 60 --csv dxgi.csv`. The same shader workload is used in both. `--waitable` is DXGI-only; `--copy` and `--optimized` work with either. The modern API is runtime-detected, not imported on Windows 10; unsupported systems exit with an explicit error. Three availability-tracked surfaces are reused only when free. Interactive resize/loss recreates the presenter (bounded recovery); timed runs reject interruptions. Output includes CPU and GPU samples, estimated process memory and native status/attributed presentation IDs where available, not independent scanout FPS. `--self-test` runs headless policy tests. For the isolated WPF host, pass `--composition` to select this API; no fallback is silently substituted.
+
+See [Microsoft API examples](https://learn.microsoft.com/en-us/windows/win32/comp_swapchain/comp-swapchain-examples) and [profiling](../Profiling/README.md).

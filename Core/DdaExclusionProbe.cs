@@ -17,7 +17,9 @@ internal sealed class DdaExclusionProbe : IDisposable
     private readonly Grid _host;
     private readonly IntPtr _hwnd;
     private readonly ID3D11Device _device;
-    private readonly Action<DdaProbeOutcome, string> _completed;
+    private readonly Action<DdaProbeOutcome, string, bool> _completed;
+    private readonly bool _preferModern;
+    private bool _proofModern;
     private static readonly SemaphoreSlim ProbeWorker = new(1, 1);
     private readonly CancellationTokenSource _cancellation = new();
     private readonly DiagnosticJournal _journal;
@@ -33,9 +35,9 @@ internal sealed class DdaExclusionProbe : IDisposable
     private int _baselineSamples;
     private int _phase;
 
-    internal DdaExclusionProbe(Grid host, IntPtr hwnd, ID3D11Device device, DiagnosticJournal journal, Action<DdaProbeOutcome, string> completed)
+    internal DdaExclusionProbe(Grid host, IntPtr hwnd, ID3D11Device device, DiagnosticJournal journal, Action<DdaProbeOutcome, string, bool> completed, bool preferModern = false)
     {
-        _host = host; _hwnd = hwnd; _device = device; _completed = completed; _journal = journal;
+        _host = host; _hwnd = hwnd; _device = device; _completed = completed; _journal = journal; _preferModern = preferModern;
         _marker.ColumnDefinitions.Add(new ColumnDefinition());
         _marker.ColumnDefinitions.Add(new ColumnDefinition());
         Grid.SetColumn(_b, 1);
@@ -78,7 +80,7 @@ internal sealed class DdaExclusionProbe : IDisposable
                 try
                 {
                     return DdaDesktopCapture.ReadMarkerPair(device, position.X, position.Y,
-                        position.Bx, position.By, ExpectedA, ExpectedB, exclusionPhase, token);
+                        position.Bx, position.By, ExpectedA, ExpectedB, exclusionPhase, token, exclusionPhase ? _proofModern : _preferModern);
                 }
                 finally { ProbeWorker.Release(); }
             });
@@ -88,6 +90,7 @@ internal sealed class DdaExclusionProbe : IDisposable
             { Finish(DdaProbeOutcome.Interrupted, "DXGI probe canceled: launcher moved during sampling."); return; }
             if (_phase == 0)
             {
+                _proofModern = sample.Modern;
                 _baseline = (sample.A, sample.B);
                 _baselineSamples = sample.Samples;
                 if (!sample.Matched)
@@ -100,7 +103,7 @@ internal sealed class DdaExclusionProbe : IDisposable
                 _timer.Start();
                 return;
             }
-            bool verified = sample.Matched && RenderingPolicy.DdaMarkerExcluded(_baseline.A, sample.A, ExpectedA) &&
+            bool verified = sample.Modern == _proofModern && sample.Matched && RenderingPolicy.DdaMarkerExcluded(_baseline.A, sample.A, ExpectedA) &&
                 RenderingPolicy.DdaMarkerExcluded(_baseline.B, sample.B, ExpectedB);
             bool darkSample = RenderingPolicy.MatchesColor(sample.A, 0, 3) || RenderingPolicy.MatchesColor(sample.B, 0, 3);
             string outcome = !verified ? "exclusion not proven (marker retained or no fresh desktop frame)." :
@@ -121,7 +124,7 @@ internal sealed class DdaExclusionProbe : IDisposable
         _journal.Write("DDA-PROBE", $"Finished outcome={outcome}; {detail}");
         if (outcome == DdaProbeOutcome.Passed) _ownsAttribute = false;
         Dispose();
-        _completed(outcome, detail);
+        _completed(outcome, detail + $" API={(_proofModern ? "DuplicateOutput1" : "DuplicateOutput")}", _proofModern);
     }
 
     public void Dispose()

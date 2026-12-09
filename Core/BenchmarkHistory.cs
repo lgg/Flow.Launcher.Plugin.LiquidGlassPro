@@ -7,7 +7,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal static class BenchmarkHistory
 {
-    private const int Schema = 6;
+    private const int Schema = 7;
     private const int MaxJsonBytes = 2 * 1024 * 1024;
     internal sealed record Session(int Version, DateTimeOffset SavedAt, string Context, bool Full,
         PixelRegion Window, PixelRegion StageWindow, PixelRegion MonitorBounds, double Dpi, bool Relocated,
@@ -25,7 +25,11 @@ internal static class BenchmarkHistory
             normalized.ExperimentalCompositionPacing = normalized.ExperimentalAsyncOptical = false;
         }
         normalized.TraceDispatcherOperations = false;
-        if (sources) normalized.BackgroundSource = BackgroundSourceMode.Auto;
+        if (sources)
+        {
+            normalized.BackgroundSource = BackgroundSourceMode.Auto;
+            normalized.ExperimentalWgcEvents = normalized.ExperimentalWgcModern = normalized.ExperimentalDuplicateOutput1 = false;
+        }
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(normalized)));
     }
     private static bool ValidContext(string? value) => value != null && value.Length == 64 &&
@@ -108,7 +112,7 @@ internal static class BenchmarkHistory
     {
         static string Csv(string? value) => "\"" + (value ?? "").Replace("\"", "\"\"") + "\"";
         static string N(double? value) => value?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "";
-        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,displayed_fps\n");
+        var rows = new StringBuilder("stage,requested_mode,actual_backend,seconds,wpf_submissions_per_second,distinct_source_submissions_per_second,accepted_per_second,source_frames,produced_frames,interval_count,p50_ms,p95_ms,p99_ms,over33,over50,source_age_p95_ms,gate_skips,fallback,stage_percentiles,stage_age_percentile,optical_submissions,repeated_source_submissions,mailbox_drops,crop_copies,crop_bytes,shared_copies,shared_bytes,dda_capture_copies,dda_capture_bytes,wgc_arrivals,wgc_frames,wgc_copies,wgc_bytes,process_cpu_ms,peak_process_working_set_bytes,peak_process_private_bytes,peak_process_gpu_local_bytes,peak_process_gpu_nonlocal_bytes,displayed_fps\n");
         for (int i = 0; i < report.Stages.Length; i++)
         {
             var s = report.Stages[i];
@@ -120,9 +124,13 @@ internal static class BenchmarkHistory
                 N(s.Windows?.Sum(w => (double)w.MailboxDrops)), N(s.Windows?.Sum(w => (double)w.CropCopies)), N(s.Windows?.Sum(w => (double)w.CropBytes)),
                 N(s.Windows?.Sum(w => (double)w.SharedCopies)), N(s.Windows?.Sum(w => (double)w.SharedBytes)),
                 N(s.Windows?.Sum(w => (double)w.CaptureCopies)), N(s.Windows?.Sum(w => (double)w.CaptureBytes)),
+                N(s.Windows?.Sum(w => (double)w.WgcArrivals)), N(s.Windows?.Sum(w => (double)w.WgcFrames)),
+                N(s.Windows?.Sum(w => (double)w.WgcCopies)), N(s.Windows?.Sum(w => (double)w.WgcBytes)),
                 N(s.Windows is { Length: > 0 } ws && ws.All(w => w.ProcessCpuMs.HasValue) ? ws.Sum(w => w.ProcessCpuMs) : null),
                 N(s.Windows is { Length: > 0 } wm ? wm.Max(w => w.ProcessWorkingSetBytes) : null),
-                N(s.Windows is { Length: > 0 } wp ? wp.Max(w => w.ProcessPrivateBytes) : null), "" }));
+                N(s.Windows is { Length: > 0 } wp ? wp.Max(w => w.ProcessPrivateBytes) : null),
+                N(s.Windows is { Length: > 0 } gl ? gl.Max(w => w.ProcessGpuLocalBytes) : null),
+                N(s.Windows is { Length: > 0 } gn ? gn.Max(w => w.ProcessGpuNonLocalBytes) : null), "" }));
         }
         bool json = WriteJson(root, "last-benchmark.json", report);
         bool csv = SaveText(root, "last-benchmark.csv", rows.ToString());

@@ -24,7 +24,45 @@ internal readonly record struct CaptureTarget(IntPtr Hwnd, PixelRegion Visible, 
 internal sealed class WindowGraphicsCapture
 {
     private readonly DiagnosticJournal _journal;
-    internal WindowGraphicsCapture(DiagnosticJournal journal) => _journal = journal;
+    private readonly GpuAccessGate _gpuAccess;
+    private readonly WgcArrivalLatch _arrivals = new();
+    private long _frames, _copies, _copyBytes;
+    private bool _eventDriven, _modern;
+    private int _fps = 60;
+    private long _dirtyFrames, _dirtyRects, _dirtyUnavailable;
+    internal string ModernDiagnostics => $"dirty metadata frames={Interlocked.Read(ref _dirtyFrames)}; rects={Interlocked.Read(ref _dirtyRects)}; unavailable={Interlocked.Read(ref _dirtyUnavailable)}";
+    internal bool FramePending => _arrivals.Pending;
+    internal long Arrivals => _arrivals.Signals;
+    internal long Frames => Interlocked.Read(ref _frames);
+    internal (long Copies, long Bytes) CopyWork => (Interlocked.Read(ref _copies), Interlocked.Read(ref _copyBytes));
+    internal WindowGraphicsCapture(DiagnosticJournal journal, GpuAccessGate gpuAccess) { _journal = journal; _gpuAccess = gpuAccess; }
+    internal void BeginRequest(bool eventDriven, bool modern, int fps)
+    {
+        fps = Math.Clamp(fps, 1, 60);
+        if (_eventDriven != eventDriven || _modern != modern || (_modern && _fps != fps))
+        { Close(); _eventDriven = eventDriven; _modern = modern; _fps = fps; }
+        _arrivals.Consume();
+    }
+    private void CountCopy(int width, int height)
+    { Interlocked.Increment(ref _copies); Interlocked.Add(ref _copyBytes, (long)width * height * 4); }
+    private static long FrameQpc(Direct3D11CaptureFrame frame)
+    {
+        TimeSpan? time = frame.SystemRelativeTime;
+        if (!time.HasValue || time.Value.Ticks <= 0) return 0;
+        double qpc = time.Value.Ticks * (double)Stopwatch.Frequency / TimeSpan.TicksPerSecond;
+        return qpc > 0 && qpc <= Stopwatch.GetTimestamp() ? (long)qpc : 0;
+    }
+    private void ObserveDirty(Source source, Direct3D11CaptureFrame frame)
+    {
+        if (!source.Options.DirtyReportOnly) return;
+        try
+        {
+            int? count = WgcModernInterop.DirtyRectCount(frame, frame.ContentSize.Width, frame.ContentSize.Height);
+            if (count.HasValue) { Interlocked.Increment(ref _dirtyFrames); Interlocked.Add(ref _dirtyRects, count.Value); }
+            else Interlocked.Increment(ref _dirtyUnavailable);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { Interlocked.Increment(ref _dirtyUnavailable); }
+    }
     private sealed class Source : IDisposable
     {
         internal readonly IntPtr Hwnd;
@@ -37,6 +75,19 @@ internal sealed class WindowGraphicsCapture
         internal SizeInt32 Size;
         internal long LastUsedMs = Environment.TickCount64;
         internal long FrameVersion;
+        internal long SessionId;
+        internal readonly WgcArrivalLatch Arrival = new();
+        private readonly WgcArrivalLatch _ownerArrival;
+        private readonly bool _events;
+        private int _disposed;
+        private long _lastDrain;
+        internal bool CanDrain(bool eventDriven)
+        {
+            bool pending = Arrival.Consume(); long now = Environment.TickCount64;
+            if (eventDriven && Frame != null && !pending && now - _lastDrain < 125) return false;
+            _lastDrain = now; return true;
+        }
+        internal readonly WgcModernInterop.Options Options;
         internal long CreatedMs = Environment.TickCount64;
         internal Direct3D11CaptureFrame? Frame;
         internal ID3D11Texture2D? Staging;
@@ -44,11 +95,13 @@ internal sealed class WindowGraphicsCapture
         internal bool SoftwareReadback;
         internal string ReadbackFailure = "";
         internal DesktopSnapshot? Cached;
-        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device, bool monitor = false)
+        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device, WgcArrivalLatch ownerArrival, bool modern, int fps, bool events, bool monitor = false, Action<SizeInt32>? reserve = null)
         {
+            _ownerArrival = ownerArrival; _events = events;
             Hwnd = hwnd; ProcessId = processId; Item = CreateItem(hwnd, monitor); Size = Item.Size;
             if (!RenderingPolicy.IsFrameSizeValid(Size.Width, Size.Height))
                 throw new InvalidOperationException("Window capture exceeds memory budget.");
+            reserve?.Invoke(Size);
             Pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, Size);
             try
             {
@@ -60,25 +113,51 @@ internal sealed class WindowGraphicsCapture
                         try { Session.IsCursorCaptureEnabled = false; }
                         catch (Exception ex) when (ex.HResult == unchecked((int)0x80004002)) { }
                     }
+                    if (modern)
+                    {
+                        try { Options = WgcModernInterop.Configure(Session, fps); }
+                        catch (Exception ex) when (ex is not OutOfMemoryException) { Options = default; }
+                    }
                     Item.Closed += OnItemClosed;
-                    try { Session.StartCapture(); }
-                    catch { Item.Closed -= OnItemClosed; throw; }
+                    try
+                    {
+                        if (_events) Pool.FrameArrived += OnFrameArrived;
+                        Session.StartCapture();
+                    }
+                    catch { if (_events) Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed; throw; }
                 }
                 catch { Session.Dispose(); throw; }
             }
             catch { Pool.Dispose(); throw; }
         }
-        private void OnItemClosed(GraphicsCaptureItem sender, object args) => Interlocked.Exchange(ref _closed, 1);
+        private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            Arrival.Signal(); _ownerArrival.Signal();
+        }
+        private void OnItemClosed(GraphicsCaptureItem sender, object args)
+        { Interlocked.Exchange(ref _closed, 1); _ownerArrival.Signal(); }
         internal void Invalidate()
         {
             Frame?.Dispose(); Frame = null; Cached = null; CachedCrop = default; CachedFrameBounds = default;
         }
         public void Dispose()
         {
-            Item.Closed -= OnItemClosed;
-            Invalidate();
-            Staging?.Dispose(); Staging = null;
-            try { Session.Dispose(); } finally { Pool.Dispose(); }
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try
+            {
+                try { if (_events) Pool.FrameArrived -= OnFrameArrived; }
+                finally { Item.Closed -= OnItemClosed; }
+            }
+            finally
+            {
+                try { Invalidate(); }
+                finally
+                {
+                    try { Staging?.Dispose(); Staging = null; }
+                    finally { try { Session.Dispose(); } finally { Pool.Dispose(); } }
+                }
+            }
         }
     }
 
@@ -101,8 +180,67 @@ internal sealed class WindowGraphicsCapture
     private readonly object _poolGate = new();
     private readonly List<ID3D11Texture2D> _recycled = new();
     private long _poolGeneration;
-    private PixelRegion _lastCompositionBounds;
-    private string _lastCompositionKey = "";
+    private sealed record PlanEntry(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop);
+    private sealed record CapturePlan(PixelRegion Wanted, CaptureTarget[] Targets, List<PlanEntry> Entries);
+    private CapturePlan? _plan;
+    private readonly record struct CompositionPart(CaptureTarget Target, long Session, long Frame, PixelRegion Bounds, PixelRegion Crop);
+    private CompositionPart[]? _lastCompositionParts;
+    private CapturePlan? _lastCompositionPlan;
+    private PixelRegion _lastCompositionRequired;
+    private long _lastCompositionOpening, _lastCpuCompositionId;
+    private long _nextSourceSession;
+    private long _planHits, _compositionHits;
+    internal string CacheDiagnostics => $"plan hits={Interlocked.Read(ref _planHits)}; composition hits={Interlocked.Read(ref _compositionHits)}";
+
+    private bool CompositionUnchanged(CapturePlan plan, PixelRegion required, DesktopSnapshot? opening, CompositionPart[] parts)
+        => ReferenceEquals(plan, _lastCompositionPlan) && required == _lastCompositionRequired &&
+            (opening?.FrameId ?? 0) == _lastCompositionOpening && _lastCompositionParts != null &&
+            _lastCompositionParts.AsSpan().SequenceEqual(parts);
+    private void RecordComposition(CapturePlan plan, PixelRegion required, DesktopSnapshot? opening, CompositionPart[] parts)
+    {
+        _lastCompositionPlan = plan; _lastCompositionRequired = required; _lastCompositionOpening = opening?.FrameId ?? 0;
+        _lastCompositionParts = parts;
+    }
+    private CapturePlan GetPlan(PixelRegion wanted, List<CaptureTarget> targets)
+    {
+        if (_plan is { } cached && cached.Wanted == wanted && targets.SequenceEqual(cached.Targets))
+        { Interlocked.Increment(ref _planHits); return cached; }
+        var remaining = new List<PixelRegion> { wanted };
+        var entries = new List<PlanEntry>();
+        foreach (var target in targets)
+        {
+            var hits = remaining.Select(rect => RenderingPolicy.Intersect(rect, target.Visible)).Where(rect => !rect.IsEmpty).ToList();
+            if (hits.Count == 0) continue;
+            remaining = remaining.SelectMany(rect => RenderingPolicy.Subtract(rect, target.Visible)).ToList();
+            if (target.Supported && entries.Count < RenderingPolicy.MaximumCaptureWindows)
+            {
+                PixelRegion crop = default;
+                foreach (var hit in hits) crop = RenderingPolicy.Union(crop, hit);
+                entries.Add(new(target, hits, crop));
+            }
+            if (remaining.Count == 0) break;
+        }
+        return _plan = new(wanted, targets.ToArray(), entries);
+    }
+    // Reserve room for the source frame pool (3 BGRA textures) and, for
+    // CPU fallback, a staging texture plus a managed crop. Actual driver
+    // allocation overhead and active output textures are not included.
+    private void ReserveSourcePixels(Source? replacing, int width, int height, bool monitor)
+    {
+        long proposed = WgcArrivalLatch.SourceBudgetBytes(width, height, monitor || _directDevice);
+        long CurrentBytes() => _sources.Values.Where(s => !ReferenceEquals(s, replacing))
+            .Sum(s => WgcArrivalLatch.SourceBudgetBytes(s.Size.Width, s.Size.Height, _directDevice));
+        foreach (var candidate in _sources.Values.Where(s => !ReferenceEquals(s, replacing)).OrderBy(s => s.LastUsedMs).ToArray())
+        {
+            if (proposed + CurrentBytes() <= WgcArrivalLatch.MaxSourceBytes) break;
+            // Do not evict a source used by the current composition.
+            if (_activeTargets.Contains(candidate.Hwnd)) continue;
+            RemoveSource(candidate.Hwnd);
+        }
+        if (proposed <= 0 || proposed + CurrentBytes() > WgcArrivalLatch.MaxSourceBytes)
+            throw new InvalidOperationException("WGC aggregate frame-pool/crop budget exceeded.");
+    }
+    private HashSet<IntPtr> _activeTargets = new();
 
     private static PixelRegion Region(Win32Interop.RECT r) => new(r.Left, r.Top, r.Right, r.Bottom);
 
@@ -141,8 +279,10 @@ internal sealed class WindowGraphicsCapture
 
     private void CloseMonitor()
     {
-        _monitorSource?.Dispose(); _monitorSource = null;
+        var old = _monitorSource; _monitorSource = null;
         _monitorPublishedVersion = -1; _monitorPublishedCrop = default;
+        if (old != null)
+            try { old.Dispose(); } catch (Exception ex) { _journal.Write("WGC-MONITOR", $"Session disposal failed: 0x{ex.HResult:X8}"); }
     }
 
     private static bool HasConfirmedMonitorExclusion(IntPtr launcher) =>
@@ -169,20 +309,21 @@ internal sealed class WindowGraphicsCapture
             foreach (var hwnd in _sources.Keys.ToArray()) RemoveSource(hwnd);
             if (_monitorSource == null || _monitorSource.Hwnd != monitor || _monitorSource.IsClosed)
             {
-                CloseMonitor(); _monitorSource = new Source(monitor, 0, _device!, monitor: true);
+                CloseMonitor(); ReserveSourcePixels(null, width: bounds.Right-bounds.Left, height: bounds.Bottom-bounds.Top, monitor: true);
+                _monitorSource = new Source(monitor, 0, _device!, _arrivals, _modern, _fps, _eventDriven, monitor: true, reserve: size => ReserveSourcePixels(null, size.Width, size.Height, true));
                 _journal.Write("WGC-MONITOR", $"Session started; display={bounds}; WDA confirmed; capture border may be visible");
             }
             var source = _monitorSource;
             int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
             if (source.Size.Width != width || source.Size.Height != height)
             return MonitorFailure("WGC monitor size changed; falling back to windows.", out detail);
-            for (int i = 0; i < 3; i++)
+            if (source.CanDrain(_eventDriven)) for (int i = 0; i < 3; i++)
             {
                 var next = source.Pool.TryGetNextFrame();
                 if (next == null) break;
                 if (next.ContentSize.Width != width || next.ContentSize.Height != height)
                 { next.Dispose(); return MonitorFailure("WGC monitor geometry changed.", out detail); }
-                source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++;
+                source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++; Interlocked.Increment(ref _frames); ObserveDirty(source, next);
             }
             if (source.Frame == null)
             {
@@ -198,8 +339,7 @@ internal sealed class WindowGraphicsCapture
                 _monitorPublishedVersion == source.FrameVersion && _monitorPublishedCrop == crop)
             { snapshot = previous; detail = "WGC monitor frame unchanged."; return true; }
             using var input = GetTexture(source.Frame.Surface);
-            if (input.Description.Width < (uint)width || input.Description.Height < (uint)height || input.Description.Format != Format.B8G8R8A8_UNorm)
-            return MonitorFailure("Unexpected WGC monitor surface.", out detail);
+            ValidateFrameTexture(input, source.Size);
             int x = crop.Left - bounds.Left, y = crop.Top - bounds.Top;
             int cw = crop.Right - crop.Left, ch = crop.Bottom - crop.Top;
             long poolGeneration = _poolGeneration;
@@ -207,11 +347,13 @@ internal sealed class WindowGraphicsCapture
             bool published = false;
             try
             {
-                _context!.CopySubresourceRegion(output, 0, 0, 0, 0, input, 0, new Box(x, y, 0, x + cw, y + ch, 1));
+                using (var gpu = _gpuAccess.EnterWorker())
+                    _context!.CopySubresourceRegion(output, 0, 0, 0, 0, input, 0, new Box(x, y, 0, x + cw, y + ch, 1));
+                CountCopy(cw, ch);
                 if (isCanceled() || !HasConfirmedMonitorExclusion(launcher))
                 { detail = "WGC monitor canceled or exclusion lost before publication."; CloseMonitor(); return false; }
                 snapshot = new DesktopSnapshot(crop, Array.Empty<byte>(), reason, gpuTexture: output,
-                    gpuDevice: _native!.NativePointer, gpuRevision: ++_revision, recycle: tex => RecycleCompositionTexture(tex, poolGeneration), isMonitorWgc: true);
+                    gpuDevice: _native!.NativePointer, gpuRevision: ++_revision, recycle: tex => RecycleCompositionTexture(tex, poolGeneration), isMonitorWgc: true, sourcePresentAt: FrameQpc(source.Frame), wgcEvents:_eventDriven, wgcModern:source.Options.DirtyReportOnly && source.Options.MinimumInterval);
                 published = true; _monitorPublishedVersion = source.FrameVersion; _monitorPublishedCrop = crop;
                 detail = $"WGC monitor GPU-direct; {cw}x{ch}; frame={source.FrameVersion}; WDA confirmed.";
                 return true;
@@ -232,22 +374,9 @@ internal sealed class WindowGraphicsCapture
         if (!wanted.Contains(required) || !RenderingPolicy.IsFrameSizeValid(wanted.Right - wanted.Left, wanted.Bottom - wanted.Top))
         { detail = "Invalid background region."; return null; }
         var targets = FindTargets(launcher, wanted);
-        var remaining = new List<PixelRegion> { wanted };
-        var plan = new List<(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop)>();
-        foreach (var target in targets)
-        {
-            var hits = remaining.Select(rect => RenderingPolicy.Intersect(rect, target.Visible)).Where(rect => !rect.IsEmpty).ToList();
-            if (hits.Count == 0) continue;
-            remaining = remaining.SelectMany(rect => RenderingPolicy.Subtract(rect, target.Visible)).ToList();
-            if (target.Supported && plan.Count < RenderingPolicy.MaximumCaptureWindows)
-            {
-                PixelRegion crop = default;
-                foreach (var hit in hits) crop = RenderingPolicy.Union(crop, hit);
-                plan.Add((target, hits, crop));
-            }
-            if (remaining.Count == 0) break;
-        }
-        var active = plan.Select(entry => entry.Target.Hwnd).ToHashSet();
+        var capturePlan = GetPlan(wanted, targets);
+        var plan = capturePlan.Entries;
+        var active = _activeTargets = plan.Select(entry => entry.Target.Hwnd).ToHashSet();
         long now = Environment.TickCount64;
         foreach (var key in _sources.Keys.Where(key => !active.Contains(key) &&
             (_sources[key].IsClosed || now - _sources[key].LastUsedMs > RenderingPolicy.SourceKeepAliveMs)).ToArray())
@@ -261,7 +390,7 @@ internal sealed class WindowGraphicsCapture
         if (isCanceled()) { detail = "Obsolete WGC capture canceled after device initialization."; return null; }
         if (_directDevice)
         {
-            try { return ComposeGpu(launcher, required, wanted, reason, opening, previous, targets, plan, isCanceled, out detail); }
+            try { return ComposeGpu(launcher, required, wanted, reason, opening, previous, targets, capturePlan, isCanceled, out detail); }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 if (isCanceled()) { detail = "Obsolete WGC capture canceled during GPU composition."; return null; }
@@ -274,76 +403,85 @@ internal sealed class WindowGraphicsCapture
             }
         }
 
-        int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
-        byte[] output = new byte[checked(width * height * 4)];
-        // Uncovered/unsupported regions use the opening desktop where available,
-        // otherwise neutral pixels. No other application's hidden pixels are guessed.
-        for (int i = 0; i < output.Length; i += 4)
-        { output[i] = 38; output[i + 1] = 34; output[i + 2] = 34; output[i + 3] = 255; }
-        if (opening != null && opening.SourceWindow == IntPtr.Zero)
-        {
-            var overlap = RenderingPolicy.Intersect(wanted, opening.Bounds);
-            if (!overlap.IsEmpty) Blit(opening, overlap, wanted, output);
-        }
-
-        int count = 0, softwareCount = 0; long covered = 0;
-        bool warming = false;
-        IntPtr first = IntPtr.Zero;
+        var ready = new List<(PlanEntry Entry, DesktopSnapshot Snapshot, Source Source)>();
         var errors = new List<string>();
+        bool warming = false;
         foreach (var entry in plan)
         {
             if (isCanceled()) { detail = "Obsolete WGC capture canceled between source windows."; return null; }
             try
             {
                 var snapshot = Capture(entry.Target, entry.Crop, reason, out string status);
-                if (snapshot == null)
+                if (snapshot != null) ready.Add((entry, snapshot, _sources[entry.Target.Hwnd]));
+                else
                 {
                     errors.Add(status);
                     if (_sources.TryGetValue(entry.Target.Hwnd, out var pending) && Environment.TickCount64 - pending.CreatedMs < 350) warming = true;
-                    continue;
-                }
-                bool painted = false;
-                foreach (var part in entry.Parts)
-                {
-                    var rect = RenderingPolicy.Intersect(snapshot.Bounds, part);
-                    if (rect.IsEmpty) continue;
-                    Blit(snapshot, rect, wanted, output);
-                    var inside = RenderingPolicy.Intersect(rect, required);
-                    if (!inside.IsEmpty) covered += (long)(inside.Right - inside.Left) * (inside.Bottom - inside.Top);
-                    painted = true;
-                }
-                if (painted)
-                {
-                    count++;
-                    if (_sources[entry.Target.Hwnd].SoftwareReadback)
-                    {
-                        softwareCount++;
-                        errors.Add($"Software readback: {_sources[entry.Target.Hwnd].ReadbackFailure}");
-                    }
-                    if (first == IntPtr.Zero) first = entry.Target.Hwnd;
                 }
             }
-            catch (Exception ex) { errors.Add($"0x{entry.Target.Hwnd.ToInt64():X}: {ex.Message}"); RemoveSource(entry.Target.Hwnd); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { errors.Add(ex.Message); RemoveSource(entry.Target.Hwnd); }
         }
-        if (isCanceled()) { detail = "Obsolete WGC capture canceled before publishing."; return null; }
-        if (count == 0 || covered == 0 || (warming && previous != null))
+        if (isCanceled() || ready.Count == 0 || (warming && previous != null))
         { detail = "WGC waiting/unavailable: " + string.Join("; ", errors); return null; }
-        // Do not publish a composition if window geometry/Z-order changed mid-read.
-        var current = FindTargets(launcher, wanted);
-        if (!targets.SequenceEqual(current))
+        if (!targets.SequenceEqual(FindTargets(launcher, wanted)))
         { detail = "Background window geometry/order changed during capture."; return null; }
+        var signatures = ready.Select(e => new CompositionPart(e.Entry.Target, e.Source.SessionId, e.Source.FrameVersion,
+            e.Source.CachedFrameBounds, e.Snapshot.Bounds)).ToArray();
+        if (previous is { IsGpu: false } && previous.FrameId == _lastCpuCompositionId &&
+            CompositionUnchanged(capturePlan, required, opening, signatures))
+        {
+            Interlocked.Increment(ref _compositionHits);
+            detail = "WGC CPU composition unchanged.";
+            return previous;
+        }
+        int width = wanted.Right - wanted.Left, height = wanted.Bottom - wanted.Top;
+        byte[] output = new byte[checked(width * height * 4)];
+        for (int i = 0; i < output.Length; i += 4)
+        { output[i] = 38; output[i + 1] = 34; output[i + 2] = 34; output[i + 3] = 255; }
+        if (opening is { IsGpu: false } && opening.SourceWindow == IntPtr.Zero)
+        {
+            var overlap = RenderingPolicy.Intersect(wanted, opening.Bounds);
+            if (!overlap.IsEmpty) Blit(opening, overlap, wanted, output);
+        }
+        int count = 0, softwareCount = 0; long covered = 0;
+        IntPtr first = IntPtr.Zero;
+        foreach (var item in ready)
+        {
+            bool painted = false;
+            foreach (var part in item.Entry.Parts)
+            {
+                var rect = RenderingPolicy.Intersect(item.Snapshot.Bounds, part);
+                if (rect.IsEmpty) continue;
+                Blit(item.Snapshot, rect, wanted, output);
+                var inside = RenderingPolicy.Intersect(rect, required);
+                if (!inside.IsEmpty) covered += (long)(inside.Right - inside.Left) * (inside.Bottom - inside.Top);
+                painted = true;
+            }
+            if (!painted) continue;
+            count++;
+            if (item.Source.SoftwareReadback) softwareCount++;
+            if (first == IntPtr.Zero) first = item.Entry.Target.Hwnd;
+        }
+        if (count == 0 || covered == 0 || isCanceled())
+        { detail = "WGC CPU composition unavailable or canceled."; return null; }
+        if (!targets.SequenceEqual(FindTargets(launcher, wanted)))
+        { detail = "Background window geometry/order changed during composition."; return null; }
         long requiredArea = (long)(required.Right - required.Left) * (required.Bottom - required.Top);
         bool partial = covered < requiredArea;
         detail = $"WGC composed {count}/{plan.Count} windows; {width}x{height}; live coverage {100.0 * covered / requiredArea:F0}%; GPU crops {count - softwareCount}, software crops {softwareCount}; {reason}." +
             (partial ? " Uncovered area uses opening snapshot or neutral tint." : "") +
             (errors.Count == 0 ? "" : " " + string.Join("; ", errors)) + " " + _directFailure;
-        return new DesktopSnapshot(wanted, output, reason, first, count, partial);
+        var result = new DesktopSnapshot(wanted, output, reason, first, count, partial, sourcePresentAt: ready.Min(e => e.Snapshot.SourcePresentAt),
+            wgcEvents:_eventDriven, wgcModern:ready.All(e => e.Source.Options.DirtyReportOnly && e.Source.Options.MinimumInterval));
+        RecordComposition(capturePlan, required, opening, signatures); _lastCpuCompositionId = result.FrameId;
+        return result;
     }
 
     private unsafe DesktopSnapshot? ComposeGpu(IntPtr launcher, PixelRegion required, PixelRegion wanted,
         string reason, DesktopSnapshot? opening, DesktopSnapshot? previous, List<CaptureTarget> targets,
-        List<(CaptureTarget Target, List<PixelRegion> Parts, PixelRegion Crop)> plan, Func<bool> isCanceled, out string detail)
+        CapturePlan capturePlan, Func<bool> isCanceled, out string detail)
     {
+        var plan = capturePlan.Entries;
         var prepared = new List<(Source Source, CaptureTarget Target, PixelRegion Bounds, PixelRegion Crop, List<PixelRegion> Parts)>();
         var errors = new List<string>();
         bool warming = false;
@@ -377,11 +515,13 @@ internal sealed class WindowGraphicsCapture
         if (prepared.Count == 0 || (warming && previous != null))
         { detail = "WGC transition: waiting for source frame. " + string.Join("; ", errors); return null; }
 
-        // Reuse a completed composition when geometry and source frames are unchanged.
-        string key = $"{required}:" + string.Join("|", prepared.Select(e => $"{e.Target}:{e.Source.CreatedMs}:{e.Source.FrameVersion}:{e.Bounds}:{e.Crop}:{string.Join(",", e.Parts)}"));
-        if (previous is { IsGpu: true } && previous.GpuTexture != null && previous.GpuDevice == _native!.NativePointer &&
-            previous.GpuRevision == _revision && _lastCompositionBounds == wanted && _lastCompositionKey == key)
+        var parts = prepared.Select(e => new CompositionPart(e.Target, e.Source.SessionId, e.Source.FrameVersion, e.Bounds, e.Crop)).ToArray();
+        if (previous is { IsGpu: true, GpuTexture: not null } && previous.GpuDevice == _native!.NativePointer &&
+            previous.GpuRevision == _revision && CompositionUnchanged(capturePlan, required, opening, parts))
         {
+            if (isCanceled() || !targets.SequenceEqual(FindTargets(launcher, wanted)))
+            { detail = "WGC unchanged composition invalidated by geometry/order."; return null; }
+            Interlocked.Increment(ref _compositionHits);
             detail = $"WGC GPU-direct unchanged; {previous.SourceCount} window(s).";
             return previous;
         }
@@ -396,6 +536,9 @@ internal sealed class WindowGraphicsCapture
                 var hit = RenderingPolicy.Intersect(e.Crop, part);
                 return hit.IsEmpty ? 0L : (long)(hit.Right - hit.Left) * (hit.Bottom - hit.Top);
             }));
+            long covered = 0; int count = 0; IntPtr first = IntPtr.Zero;
+            using (var gpu = _gpuAccess.EnterWorker())
+            {
             // Every pixel is overwritten by a source when coverage is complete.
             // Do not upload the pre-show CPU image in the hot path.
             bool fillGaps = plannedArea != (long)width * height;
@@ -417,10 +560,10 @@ internal sealed class WindowGraphicsCapture
                 }
             }
 
-            long covered = 0; int count = 0; IntPtr first = IntPtr.Zero;
             foreach (var entry in prepared)
             {
                 using var texture = GetTexture(entry.Source.Frame!.Surface);
+                ValidateFrameTexture(texture, entry.Source.Size);
                 bool painted = false;
                 foreach (var part in entry.Parts)
                 {
@@ -430,11 +573,13 @@ internal sealed class WindowGraphicsCapture
                     int dx = rect.Left - wanted.Left, dy = rect.Top - wanted.Top;
                     _context!.CopySubresourceRegion(output, 0, (uint)dx, (uint)dy, 0, texture, 0,
                         new Box(x, y, 0, x + rect.Right - rect.Left, y + rect.Bottom - rect.Top, 1));
+                    CountCopy(rect.Right - rect.Left, rect.Bottom - rect.Top);
                     var inside = RenderingPolicy.Intersect(rect, required);
                     if (!inside.IsEmpty) covered += (long)(inside.Right - inside.Left) * (inside.Bottom - inside.Top);
                     painted = true;
                 }
                 if (painted) { count++; if (first == IntPtr.Zero) first = entry.Target.Hwnd; }
+            }
             }
             if (count == 0 || covered == 0)
             { detail = "WGC GPU-direct has no visible coverage."; return null; }
@@ -446,9 +591,10 @@ internal sealed class WindowGraphicsCapture
             detail = $"WGC GPU-direct {count}/{plan.Count} windows; {width}x{height}; live coverage {100.0 * covered / requiredArea:F0}%; {reason}." +
                 (partial ? " Uncovered area uses opening snapshot or neutral tint." : "") +
                 (errors.Count == 0 ? "" : " " + string.Join("; ", errors));
-            _lastCompositionBounds = wanted; _lastCompositionKey = key; _revision++;
+            RecordComposition(capturePlan, required, opening, parts); _revision++;
             var result = new DesktopSnapshot(wanted, Array.Empty<byte>(), reason, first, count, partial, output, _native!.NativePointer, _revision,
-                texture => RecycleCompositionTexture(texture, poolGeneration));
+                texture => RecycleCompositionTexture(texture, poolGeneration), sourcePresentAt: prepared.Min(e => FrameQpc(e.Source.Frame!)), wgcEvents:_eventDriven,
+                wgcModern:prepared.All(e => e.Source.Options.DirtyReportOnly && e.Source.Options.MinimumInterval));
             output = null; // ownership transfers to the dispatcher
             return result;
         }
@@ -504,30 +650,34 @@ internal sealed class WindowGraphicsCapture
             RemoveSource(target.Hwnd);
         if (!_sources.TryGetValue(target.Hwnd, out var source))
         {
-            source = new Source(target.Hwnd, target.ProcessId, _device!);
+            // Item size is validated before allocating the pool, including aggregate reservations.
+            source = new Source(target.Hwnd, target.ProcessId, _device!, _arrivals, _modern, _fps, _eventDriven,
+                reserve: size => ReserveSourcePixels(null, size.Width, size.Height, false)) { SessionId = ++_nextSourceSession };
             _sources.Add(target.Hwnd, source);
-            _journal.Write("WGC", $"Session started hwnd=0x{target.Hwnd.ToInt64():X}; pid={target.ProcessId}; size={source.Size.Width}x{source.Size.Height}; direct={_directDevice}");
+            _journal.Write("WGC", $"Session started hwnd=0x{target.Hwnd.ToInt64():X}; pid={target.ProcessId}; size={source.Size.Width}x{source.Size.Height}; direct={_directDevice}; {source.Options}");
         }
         // At most the pool capacity is drained. Retain one newest frame, never
         // wait on the UI or queue old frames during scrolling.
         source.LastUsedMs = Environment.TickCount64;
-        for (int i = 0; i < 3; i++)
+        if (source.CanDrain(_eventDriven)) for (int i = 0; i < 3; i++)
         {
             var next = source.Pool.TryGetNextFrame();
             if (next == null) break;
             var size = next.ContentSize;
             if (!RenderingPolicy.IsFrameSizeValid(size.Width, size.Height))
-            { next.Dispose(); detail = "Invalid WGC ContentSize."; return null; }
+            { next.Dispose(); RemoveSource(target.Hwnd); detail = "Invalid WGC ContentSize; session discarded."; return null; }
             if (size.Width != source.Size.Width || size.Height != source.Size.Height)
             {
                 next.Dispose(); source.Invalidate();
+                ReserveSourcePixels(source, size.Width, size.Height, false);
+                source.Staging?.Dispose(); source.Staging = null;
                 source.Pool.Recreate(_device!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, size);
                 source.Size = size;
                 _journal.Write("WGC", $"Frame pool resized hwnd=0x{target.Hwnd.ToInt64():X}; size={size.Width}x{size.Height}");
                 detail = $"WGC resized pool to {size.Width}x{size.Height}.";
                 return null;
             }
-            source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++; changed = true;
+            source.Frame?.Dispose(); source.Frame = next; source.FrameVersion++; Interlocked.Increment(ref _frames); ObserveDirty(source, next); changed = true;
         }
         if (source.Frame == null)
         { detail = $"WGC first frame pending for 0x{target.Hwnd.ToInt64():X}."; return null; }
@@ -568,7 +718,7 @@ internal sealed class WindowGraphicsCapture
         for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
         source.CachedCrop = crop;
         source.CachedFrameBounds = bounds;
-        source.Cached = new DesktopSnapshot(crop, pixels, reason, target.Hwnd);
+        source.Cached = new DesktopSnapshot(crop, pixels, reason, target.Hwnd, sourcePresentAt: FrameQpc(source.Frame!));
         detail = source.SoftwareReadback ? "WGC software readback." : "WGC GPU region readback.";
         return source.Cached;
     }
@@ -576,6 +726,7 @@ internal sealed class WindowGraphicsCapture
     private byte[] ReadGpuCrop(Source source, PixelRegion crop, PixelRegion bounds)
     {
         using var texture = GetTexture(source.Frame!.Surface);
+        ValidateFrameTexture(texture, source.Size);
         int width = crop.Right - crop.Left, height = crop.Bottom - crop.Top;
         if (source.Staging == null || source.Staging.Description.Width != (uint)width || source.Staging.Description.Height != (uint)height)
         {
@@ -589,7 +740,9 @@ internal sealed class WindowGraphicsCapture
         }
         int x = crop.Left - bounds.Left, y = crop.Top - bounds.Top;
         var box = new Box(x, y, 0, x + width, y + height, 1);
+        // Software readback uses a private device; never serialize a blocking Map with the renderer.
         _context!.CopySubresourceRegion(source.Staging, 0, 0, 0, 0, texture, 0, box);
+        CountCopy(width, height);
         var mapped = _context.Map(source.Staging, 0, MapMode.Read);
         var pixels = new byte[checked(width * height * 4)];
         try
@@ -620,6 +773,13 @@ internal sealed class WindowGraphicsCapture
         var output = new byte[checked((crop.Right - crop.Left) * (crop.Bottom - crop.Top) * 4)];
         RenderingPolicy.CopyBgraRegion(raw, allocatedBounds, output, crop, crop);
         return output;
+    }
+
+    private static void ValidateFrameTexture(ID3D11Texture2D texture, SizeInt32 size)
+    {
+        var d = texture.Description;
+        if (d.Width < (uint)size.Width || d.Height < (uint)size.Height || d.Format != Format.B8G8R8A8_UNorm || d.ArraySize != 1 || d.SampleDescription.Count != 1)
+            throw new InvalidOperationException("Unsupported WGC frame texture geometry or format.");
     }
 
     private static unsafe ID3D11Texture2D GetTexture(IDirect3DSurface surface)
@@ -680,6 +840,7 @@ internal sealed class WindowGraphicsCapture
             // are copies/clears, never changes to shader pipeline state.
             if (_directDevice)
             {
+                using var gpu = _gpuAccess.EnterWorker();
                 Guid iid = new("9B7E4E00-342C-4106-A19F-4F2704F689F0");
                 Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_context.NativePointer, ref iid, out var mt));
                 try
@@ -726,7 +887,8 @@ internal sealed class WindowGraphicsCapture
         _context?.Dispose(); _context = null;
         _native?.Dispose(); _native = null;
         _requestedDevice = IntPtr.Zero; _directDevice = false; _directFailure = "";
-        _lastCompositionBounds = default; _lastCompositionKey = "";
+        _lastCompositionPlan = null; _lastCompositionParts = null; _lastCpuCompositionId = 0;
+        _plan = null;
     }
 
     // IGraphicsCaptureItemInterop is IUnknown-based, not a projected WinRT

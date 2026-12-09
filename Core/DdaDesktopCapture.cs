@@ -214,7 +214,7 @@ internal sealed class DdaDesktopCapture
                         CountCaptureCopy((long)w * h);
                         var next = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI direct ROI", gpuTexture:texture,
                             gpuDevice:device.NativePointer, gpuRevision:++_revision, recycle:t=>Recycle(t,generation,w,h),
-                            isDda:true, sourcePresentAt:present, isDirectRoi:true);
+                            isDda:true, sourcePresentAt:present, isDirectRoi:true, isDdaModern:_modernRequired);
                         transferred = true;
                         _roiPending?.ReleaseGpu(); _roiPending = next;
                         output.Revision = ++_outputRevision;
@@ -268,7 +268,8 @@ internal sealed class DdaDesktopCapture
         return result.Distinct().ToArray();
     }
 
-    private static IDXGIOutputDuplication OpenOutput(ID3D11Device device, PixelRegion required, out PixelRegion bounds)
+    private bool _modernRequired;
+    private static IDXGIOutputDuplication OpenOutput(ID3D11Device device, PixelRegion required, out PixelRegion bounds, bool preferModern, out bool modern)
     {
         using var dxgi = device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgi.GetAdapter();
@@ -280,8 +281,21 @@ internal sealed class DdaDesktopCapture
                 var r = desc.DesktopCoordinates;
                 var candidate = new PixelRegion(r.Left, r.Top, r.Right, r.Bottom);
                 if ((int)desc.Rotation > 1 || !candidate.Contains(required)) continue;
+                bounds = candidate; modern = false;
+                if (preferModern)
+                {
+                    try
+                    {
+                        using var output5 = output.QueryInterface<IDXGIOutput5>();
+                        // BGRA8 is the sole supported optical input. DXGI performs
+                        // any required conversion; no HDR fidelity is implied.
+                        var duplication = output5.DuplicateOutput1(device, new[] { Format.B8G8R8A8_UNorm });
+                        modern = true;
+                        return duplication;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                }
                 using var output1 = output.QueryInterface<IDXGIOutput1>();
-                bounds = candidate;
                 return output1.DuplicateOutput(device);
             }
         }
@@ -332,7 +346,8 @@ internal sealed class DdaDesktopCapture
                         Interlocked.Increment(ref _warmAllocations);
                     }
                     StageIs("warmup eligible duplication");
-                    var duplicate = OpenOutput(device, region, out var actual);
+                    var duplicate = OpenOutput(device, region, out var actual, _modernRequired, out bool modern);
+                    if (modern != _modernRequired) { duplicate.Dispose(); throw new InvalidOperationException("Warmup duplication API does not match exclusion proof."); }
                     if (actual != region) { duplicate.Dispose(); throw new InvalidOperationException("Warmup geometry changed."); }
                     output = new OutputState(region, duplicate) { LastUsedMs = Environment.TickCount64 };
                     _outputs.Add(region, output);
@@ -521,13 +536,14 @@ internal sealed class DdaDesktopCapture
 
     internal DesktopSnapshot? TryCapture(ID3D11Device device, PixelRegion required, PixelRegion wanted,
         PixelRegion[] verifiedOutputs, PixelRegion[] physicalOutputs, DesktopSnapshot? previous, out string detail, out bool failed,
-        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false, bool directRoi = false)
+        bool skipUnchanged = false, int primaryWaitMs = 0, long publishNotBefore = 0, int targetFps = 60, bool adaptive = false, bool directRoi = false, bool modernRequired = false)
     {
         failed = false;
         LastCaptureUnchanged = false;
         detail = "DXGI frame pending.";
         try
         {
+            if (_modernRequired != modernRequired) { Close(); _modernRequired = modernRequired; }
             StageIs("device and output selection");
             EnsureDevice(device);
             EnsurePreparedTopology(device, physicalOutputs);
@@ -580,7 +596,8 @@ internal sealed class DdaDesktopCapture
                 if (!_outputs.TryGetValue(region, out var output))
                 {
                     StageIs("DuplicateOutput");
-                    var duplicate = OpenOutput(_device!, region, out var actual);
+                    var duplicate = OpenOutput(_device!, region, out var actual, _modernRequired, out bool modern);
+                    if (modern != _modernRequired) { duplicate.Dispose(); throw new InvalidOperationException("Duplication API does not match exclusion proof; safe fallback required."); }
                     if (actual != region) { duplicate.Dispose(); throw new InvalidOperationException("DXGI output geometry changed."); }
                     output = new OutputState(region, duplicate); _outputs.Add(region, output);
                     _journal.Write("DDA-CAPTURE", $"Duplication opened; output={region}; required={required}");
@@ -640,7 +657,7 @@ internal sealed class DdaDesktopCapture
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
                     gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true,
-                    sourcePresentAt: primaryIndex >= 0 ? _outputs[selected[primaryIndex]].LastPresentQpc : 0);
+                    sourcePresentAt: primaryIndex >= 0 ? _outputs[selected[primaryIndex]].LastPresentQpc : 0, isDdaModern:_modernRequired);
                 published = true;
                 return snapshot;
             }
@@ -728,8 +745,8 @@ internal sealed class DdaDesktopCapture
 
     // The diagnostic uses a separate device on the same adapter. Its staging
     // readback never maps the renderer's immediate context.
-    internal static (uint A, uint B, int Samples, bool Matched) ReadMarkerPair(
-        ID3D11Device renderer, int ax, int ay, int bx, int by, uint expectedA, uint expectedB, bool exclusionPhase, CancellationToken cancellationToken)
+    internal static (uint A, uint B, int Samples, bool Matched, bool Modern) ReadMarkerPair(
+        ID3D11Device renderer, int ax, int ay, int bx, int by, uint expectedA, uint expectedB, bool exclusionPhase, CancellationToken cancellationToken, bool preferModern = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var dxgi = renderer.QueryInterface<IDXGIDevice>();
@@ -739,7 +756,7 @@ internal sealed class DdaDesktopCapture
         using var device = native!;
         cancellationToken.ThrowIfCancellationRequested();
         var required = new PixelRegion(Math.Min(ax, bx), Math.Min(ay, by), Math.Max(ax, bx) + 1, Math.Max(ay, by) + 1);
-        using var duplication = OpenOutput(device, required, out var bounds);
+        using var duplication = OpenOutput(device, required, out var bounds, preferModern, out bool modern);
         using var context = device.ImmediateContext;
         using var staging = device.CreateTexture2D(new Texture2DDescription
         {
@@ -781,10 +798,10 @@ internal sealed class DdaDesktopCapture
                 cancellationToken.ThrowIfCancellationRequested();
                 samples++;
                 if (RenderingPolicy.DdaProbeSampleMatches(a, b, expectedA, expectedB, exclusionPhase))
-                    return (a, b, samples, true);
+                    return (a, b, samples, true, modern);
             }
             finally { resource?.Dispose(); duplication.ReleaseFrame().CheckError(); }
         }
-        return (a, b, samples, false);
+        return (a, b, samples, false, modern);
     }
 }

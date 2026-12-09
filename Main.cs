@@ -114,7 +114,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
             "benchmark repeat", 158, () => { StartBenchmark(query, false, 2); return false; });
         AddResult(tests, term, "Optics benchmark", "Original vs Optimized, identical appearance and capture settings", "benchmark optics", 154,
             () => { StartBenchmark(query, false, 1, optics: true); return false; });
-        AddResult(tests, term, "Capture source benchmark", "Auto, WGC windows, WGC monitor; report actual backend and fallback", "benchmark sources", 156,
+        AddResult(tests, term, "Capture source benchmark", "Eight modes: Auto/DuplicateOutput1, WGC window/monitor polling, events and Windows 11 options", "benchmark sources", 156,
             () => { StartBenchmark(query, false, 1, sources: true); return false; });
         AddResult(tests, term, "Capture source benchmark — repeat", "Two reversed-order source cycles", "benchmark sources repeat", 155,
             () => { StartBenchmark(query, false, 2, sources: true); return false; });
@@ -162,6 +162,15 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         AddToggle(results, query, term, "ddaautocrop", "Automatic compact capture",
             "Opt-in: use compact region when settled area is at least 25% smaller", "adaptive crop", 125,
             () => _settings.DdaAutoCrop, value => _settings.DdaAutoCrop = value);
+        AddToggle(results, query, term, "wgcevents", "WGC frame-arrival scheduling",
+            "Experimental coalesced frame notifications; bounded geometry watchdog", "event-driven capture", 125,
+            () => _settings.ExperimentalWgcEvents, value => _settings.ExperimentalWgcEvents = value);
+        AddToggle(results, query, term, "wgcmodern", "Windows 11 WGC options",
+            "Opt-in ReportOnly metadata and minimum update interval; runtime capability checks", "capture dirty regions", 125,
+            () => _settings.ExperimentalWgcModern, value => _settings.ExperimentalWgcModern = value);
+        AddToggle(results, query, term, "duplicateoutput1", "DXGI DuplicateOutput1",
+            "Experimental BGRA8 path; requires API-specific exclusion proof; legacy fallback", "dxgi 1.5", 125,
+            () => _settings.ExperimentalDuplicateOutput1, value => _settings.ExperimentalDuplicateOutput1 = value);
         AddToggle(results, query, term, "ddasinglepoll", "DXGI single poll per frame",
             "Skip intermediate empty-poll retries; compare capture freshness and contention", "single poll capture", 125,
             () => _settings.DdaSinglePoll, value => _settings.DdaSinglePoll = value);
@@ -294,7 +303,7 @@ public class Main : IPlugin, ISettingProvider, IDisposable
         if (route.Scope == CommandScope.Root) return basic;
         if (route.Scope == CommandScope.Test) return tests;
         results = route.Scope == CommandScope.Settings ? settings : basic.Concat(settings).Concat(tests).ToList();
-        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "ddaroi", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
+        string[] exactCommands = { "live", "dda", "ddascope", "ddafast", "ddawait", "ddacrop", "ddaautocrop", "ddasinglepoll", "wgcevents", "wgcmodern", "duplicateoutput1", "ddaroi", "ddadirect", "asyncgpu", "optimizedoptics", "compclock", "uiprof", "toggle", "adaptive" };
         if (exactCommands.Any(command => ToggleCommand.TryParse(term, command, out _)))
         {
             string key = term.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];

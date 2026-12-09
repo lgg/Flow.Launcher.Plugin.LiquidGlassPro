@@ -2,7 +2,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 internal sealed class PerformanceBenchmark
 {
-    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false, bool? OptimizedOptics = null, bool Roi = false)
+    internal readonly record struct Mode(string Name, bool Wait, bool Crop, bool Direct, bool Clock, bool Async, BackgroundSourceMode Source = BackgroundSourceMode.Auto, bool SinglePoll = false, bool? OptimizedOptics = null, bool Roi = false, bool WgcEvents = false, bool WgcModern = false, bool DuplicateOutput1 = false)
     {
         internal void ApplyTo(PluginSettings settings, bool sources)
         {
@@ -10,7 +10,12 @@ internal sealed class PerformanceBenchmark
             settings.DdaWait = Wait; settings.DdaCompact = Crop; settings.DdaDirect = Direct;
             settings.DdaAutoCrop = false; settings.DdaSinglePoll = SinglePoll; settings.ExperimentalDirectRoi = Roi;
             settings.ExperimentalCompositionPacing = Clock; settings.ExperimentalAsyncOptical = Async;
-            if (sources) settings.BackgroundSource = Source;
+            if (sources)
+            {
+                settings.BackgroundSource = Source;
+                settings.ExperimentalWgcEvents = WgcEvents; settings.ExperimentalWgcModern = WgcModern;
+                settings.ExperimentalDuplicateOutput1 = DuplicateOutput1;
+            }
         }
     }
     internal sealed record Choice(Mode Mode, bool Sources, string Description)
@@ -34,8 +39,13 @@ internal sealed class PerformanceBenchmark
     internal static readonly Mode[] SourceModes =
     {
         new("auto", false, false, false, false, false),
+        new("auto-duplicateoutput1", false, false, false, false, false, DuplicateOutput1: true),
         new("wgc-windows", false, false, false, false, false, BackgroundSourceMode.WindowGraphicsCapture),
-        new("wgc-monitor", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture)
+        new("wgc-windows-events", false, false, false, false, false, BackgroundSourceMode.WindowGraphicsCapture, WgcEvents: true),
+        new("wgc-windows-modern", false, false, false, false, false, BackgroundSourceMode.WindowGraphicsCapture, WgcEvents: true, WgcModern: true),
+        new("wgc-monitor", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture),
+        new("wgc-monitor-events", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture, WgcEvents: true),
+        new("wgc-monitor-modern", false, false, false, false, false, BackgroundSourceMode.MonitorGraphicsCapture, WgcEvents: true, WgcModern: true)
     };
     internal static readonly Mode[] OpticsModes =
     {
@@ -52,13 +62,15 @@ internal sealed class PerformanceBenchmark
     internal sealed record WindowMetrics(int UniqueSources, int RepeatedSources, long OpticalSubmissions,
         long MailboxDrops, long CropCopies, long CropBytes, long SharedCopies, long SharedBytes,
         double? ProcessCpuMs, long? ProcessWorkingSetBytes, long? ProcessPrivateBytes,
-        double? GpuPassMs, double? QueueP95Ms, double? CallbackP95Ms, string Presentation, string Optics, long CaptureCopies = 0, long CaptureBytes = 0)
+        double? GpuPassMs, double? QueueP95Ms, double? CallbackP95Ms, string Presentation, string Optics, long CaptureCopies = 0, long CaptureBytes = 0,
+        long WgcArrivals = 0, long WgcFrames = 0, long WgcCopies = 0, long WgcBytes = 0, long? ProcessGpuLocalBytes = null, long? ProcessGpuNonLocalBytes = null)
     {
         internal bool Valid => UniqueSources >= 0 && RepeatedSources >= 0 && OpticalSubmissions >= 0 &&
-            MailboxDrops >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
+            MailboxDrops >= 0 && WgcArrivals >= 0 && WgcFrames >= 0 && WgcCopies >= 0 && WgcBytes >= 0 && CaptureCopies >= 0 && CaptureBytes >= 0 && CropCopies >= 0 && CropBytes >= 0 && SharedCopies >= 0 && SharedBytes >= 0 &&
             (ProcessCpuMs == null || double.IsFinite(ProcessCpuMs.Value) && ProcessCpuMs >= 0) &&
             (ProcessWorkingSetBytes == null || ProcessWorkingSetBytes >= 0) &&
             (ProcessPrivateBytes == null || ProcessPrivateBytes >= 0) &&
+            (ProcessGpuLocalBytes == null || ProcessGpuLocalBytes >= 0) && (ProcessGpuNonLocalBytes == null || ProcessGpuNonLocalBytes >= 0) &&
             (GpuPassMs == null || double.IsFinite(GpuPassMs.Value) && GpuPassMs >= 0) &&
             (QueueP95Ms == null || double.IsFinite(QueueP95Ms.Value) && QueueP95Ms >= 0) &&
             (CallbackP95Ms == null || double.IsFinite(CallbackP95Ms.Value) && CallbackP95Ms >= 0) &&
@@ -193,7 +205,7 @@ internal sealed class PerformanceBenchmark
         var best = ranked[0];
         static string Flag(bool value) => value ? "on" : "off";
         if (Optics) return new(best.Mode, false, $"Best measured optics (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; stage P95={best.P95:F2}ms. Original remains the default; hardware and visual validation are independent.");
-        if (Sources) return new(best.Mode, true, $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. Compare actual backends and source-age availability; visual correctness required.");
+        if (Sources) return new(best.Mode, true, $"Best measured source (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s. WGC events={Flag(best.Mode.WgcEvents)}, Windows 11 WGC options={Flag(best.Mode.WgcModern)}, DuplicateOutput1={Flag(best.Mode.DuplicateOutput1)}. Compare actual backends and source-age availability; visual correctness required.");
         return new(best.Mode, false, $"Recommended (not applied): {best.Mode.Name}; optical={best.Optical:F1}/s; accepted={best.Accepted:F1}/s; " +
             $"mean stage P95={best.P95:F2}ms; >33ms={best.LongFraction:P1}; " +
             $"ddawait {Flag(best.Mode.Wait)}, ddacrop {Flag(best.Mode.Crop)}, ddadirect {Flag(best.Mode.Direct)}, " +

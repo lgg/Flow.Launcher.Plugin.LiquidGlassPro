@@ -548,7 +548,7 @@ Check(RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new Pix
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,700,400), 100) &&
     !RenderingPolicy.PreferAutomaticCrop(new PixelRegion(0,0,1000,800), new PixelRegion(0,0,950,800), 300), "Auto crop requires settled geometry and material reduction");
 var sourceBench = new PerformanceBenchmark(0, 2, true);
-Check(sourceBench.TotalStages == 6 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
+Check(sourceBench.TotalStages == 16 && sourceBench.Sources && sourceBench.Current.Name == "auto", "Separate source comparison schedule");
 var opticsBench = new PerformanceBenchmark(0, 2, optics: true);
 var opticsSettings = new PluginSettings { DdaSinglePoll = true, DdaWait = true };
 Check(opticsBench.Optics && opticsBench.TotalStages == 4 && !opticsSettings.ExperimentalOptimizedOptics, "Original optics is default; dedicated two-mode profile");
@@ -583,6 +583,37 @@ Check(uniqueBench.Measurements[0].UniqueRate == 12 && uniqueBench.Measurements[0
 Check(Math.Abs(RenderingPolicy.AlignCaptureDeadline(20, 10, 2, 16, 2)-21.5)<.001,
     "Phase alignment correction is bounded");
 Check(RenderingPolicy.AlignCaptureDeadline(20, 10, 100, 16, 2)==20, "Stale pulse cannot alter capture cadence");
+var arrivals = new WgcArrivalLatch();
+Check(!arrivals.Pending && !arrivals.Consume(), "No empty WGC event work");
+Parallel.For(0, 100, _ => arrivals.Signal());
+Check(arrivals.Pending && arrivals.Signals == 100 && arrivals.Consume() && !arrivals.Pending, "WGC notifications coalesce into one pending drain");
+arrivals.Signal();
+Check(arrivals.Pending && WgcArrivalLatch.ShouldRequest(true, true, false, 1, true), "New arrival wakes next eligible worker");
+Check(!WgcArrivalLatch.ShouldRequest(true, false, false, 20, true) &&
+    WgcArrivalLatch.ShouldRequest(true, false, false, 125, true) &&
+    WgcArrivalLatch.ShouldRequest(true, false, true, 0, true), "Idle capture uses watchdog, explicit geometry overrides");
+Check(WgcArrivalLatch.SourceBudgetBytes(1920,1080,true) == 1920L*1080*12 &&
+    WgcArrivalLatch.SourceBudgetBytes(1920,1080,false) == 1920L*1080*20 &&
+    WgcArrivalLatch.SourceBudgetBytes(int.MaxValue,int.MaxValue,false) < 0, "WGC aggregate budget accounts for pool, staging and managed crop");
+var sourceSettings = new PluginSettings();
+Check(!sourceSettings.ExperimentalWgcEvents && !sourceSettings.ExperimentalWgcModern && !sourceSettings.ExperimentalDuplicateOutput1, "New capture modes remain opt-in for migrated settings");
+var modernMode = PerformanceBenchmark.SourceModes.Single(m => m.Name == "wgc-windows-modern");
+modernMode.ApplyTo(sourceSettings, true);
+Check(sourceSettings.ExperimentalWgcEvents && sourceSettings.ExperimentalWgcModern && !sourceSettings.ExperimentalDuplicateOutput1 &&
+    sourceSettings.BackgroundSource == BackgroundSourceMode.WindowGraphicsCapture, "Targeted modern WGC source benchmark selects exact options");
+PerformanceBenchmark.SourceModes.Single(m => m.Name == "auto-duplicateoutput1").ApplyTo(sourceSettings, true);
+Check(!sourceSettings.ExperimentalWgcEvents && !sourceSettings.ExperimentalWgcModern && sourceSettings.ExperimentalDuplicateOutput1 &&
+    sourceSettings.BackgroundSource == BackgroundSourceMode.Auto, "DuplicateOutput1 benchmark isolates the requested API");
+Check(WgcArrivalLatch.ValidDirtyRect(0,0,712,131,712,131) &&
+    WgcArrivalLatch.ValidDirtyRect(711,130,1,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(-1,0,1,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(711,130,2,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(int.MaxValue,0,int.MaxValue,1,712,131),
+    "Dirty metadata must be nonempty and contained without integer overflow");
+Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalWgcEvents = true, ExperimentalWgcModern = true }, true) ==
+    BenchmarkHistory.ContextKey(new PluginSettings(), true), "Source settings are isolated in source profile context");
+Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalWgcEvents = true }, false) !=
+    BenchmarkHistory.ContextKey(new PluginSettings(), false), "Capture mode change invalidates other comparison profiles");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

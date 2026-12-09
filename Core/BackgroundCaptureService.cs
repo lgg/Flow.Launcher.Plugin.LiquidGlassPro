@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false, bool DirectRoi = false);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true, bool SinglePoll = false, bool PresentationAligned = false, bool DirectRoi = false, bool ModernRequired = false);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result, DdaStreamRequest? Request = null);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -66,7 +66,7 @@ internal sealed class BackgroundCaptureService : IDisposable
 
     private static bool SameCapturePolicy(DdaStreamRequest a, DdaStreamRequest b) =>
         a.RefreshRevision == b.RefreshRevision && a.FrameWait == b.FrameWait && a.Compact == b.Compact &&
-        a.SinglePoll == b.SinglePoll && a.PresentationAligned == b.PresentationAligned && a.DirectRoi == b.DirectRoi && a.Fps == b.Fps &&
+        a.SinglePoll == b.SinglePoll && a.PresentationAligned == b.PresentationAligned && a.DirectRoi == b.DirectRoi && a.ModernRequired == b.ModernRequired && a.Fps == b.Fps &&
         a.Verified.AsSpan().SequenceEqual(b.Verified) && a.Physical.AsSpan().SequenceEqual(b.Physical);
 
     internal DdaStreamPacket? TakeDdaPacket()
@@ -108,7 +108,7 @@ internal sealed class BackgroundCaptureService : IDisposable
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
                 _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
-                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.DirectRoi != request.DirectRoi || _streamRequest.Fps != request.Fps)
+                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.SinglePoll != request.SinglePoll || _streamRequest.PresentationAligned != request.PresentationAligned || _streamRequest.DirectRoi != request.DirectRoi || _streamRequest.ModernRequired != request.ModernRequired || _streamRequest.Fps != request.Fps)
                 return false;
             if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
@@ -217,7 +217,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
                             current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
                             publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
-                            targetFps: current.Fps, adaptive: current.Compact, directRoi: current.DirectRoi); }
+                            targetFps: current.Fps, adaptive: current.Compact, directRoi: current.DirectRoi, modernRequired: current.ModernRequired); }
                         finally { EndDdaCall(); }
                     }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -328,15 +328,21 @@ internal sealed class BackgroundCaptureService : IDisposable
     internal BackgroundCaptureService(DiagnosticJournal journal, GpuAccessGate? gpuAccess = null)
     {
         _gpuAccess = gpuAccess ?? new GpuAccessGate();
-        _journal = journal; _capture = new WindowGraphicsCapture(journal); _dda = new DdaDesktopCapture(journal, _gpuAccess);
+        _journal = journal; _capture = new WindowGraphicsCapture(journal, _gpuAccess); _dda = new DdaDesktopCapture(journal, _gpuAccess);
     }
     private int _busy, _stopRequested = 1, _disposed;
     private long _epoch;
+    internal bool WgcFramePending => _capture.FramePending;
+    internal long WgcArrivals => _capture.Arrivals;
+    internal long WgcFrames => _capture.Frames;
+    internal string WgcModernDiagnostics => _capture.ModernDiagnostics;
+    internal string WgcCacheDiagnostics => _capture.CacheDiagnostics;
+    internal (long Copies, long Bytes) WgcCopyWork => _capture.CopyWork;
     internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     internal Task<BackgroundCaptureResult>? TryCaptureAsync(IntPtr hwnd, PixelRegion required,
         PixelRegion region, string reason, DesktopSnapshot? previous, DesktopSnapshot? opening, bool keepSession, ID3D11Device? renderDevice,
-        IntPtr monitorWgc = default)
+        IntPtr monitorWgc = default, bool eventDriven = false, bool modern = false, int fps = 60)
     {
         if (Volatile.Read(ref _disposed) != 0 || Interlocked.CompareExchange(ref _busy, 1, 0) != 0) { renderDevice?.Dispose(); return null; }
         Volatile.Write(ref _stopRequested, 0);
@@ -347,7 +353,6 @@ internal sealed class BackgroundCaptureService : IDisposable
         {
             lock (_gate)
             {
-                using var access = _gpuAccess.EnterWorker();
                 IntPtr oldContext = IntPtr.Zero;
                 bool initialized = false;
                 var clock = Stopwatch.StartNew();
@@ -369,6 +374,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                         _lastMode = false;
                     }
                     _dda.Close();
+                    _capture.BeginRequest(eventDriven, modern, fps);
                     bool Canceled() => epoch != Volatile.Read(ref _epoch);
                     bool monitorHandled = false;
                     snapshot = null; detail = "";
