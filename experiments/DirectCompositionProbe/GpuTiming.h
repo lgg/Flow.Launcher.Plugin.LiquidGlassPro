@@ -40,5 +40,6 @@ struct GpuTiming {
     void end(ID3D11DeviceContext* ctx,int index){
         if(index<0)return;auto& slot=slots[index];ctx->End(slot.end.Get());ctx->End(slot.disjoint.Get());slot.pending=true;
     }
+    unsigned unfinished() const {unsigned n=0;for(const auto& s:slots)if(s.pending&&s.measured)++n;return n;}
     void startMeasurement(){measuring=true;samples.clear();dropped=0;for(auto& slot:slots)slot.measured=false;}
 };

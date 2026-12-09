@@ -73,14 +73,21 @@ internal static unsafe class WgcModernInterop
             if (getMode(p, &mode) < 0 || mode != 0 || getRects(p, &vector) < 0 || vector == IntPtr.Zero) return null;
             var vv = *(IntPtr**)vector;
             var getSize = (delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)vv[7];
-            var getAt = (delegate* unmanaged[Stdcall]<IntPtr, uint, Rect*, int>)vv[6];
+            var getMany = (delegate* unmanaged[Stdcall]<IntPtr, uint, uint, Rect*, uint*, int>)vv[9];
             uint size = 0;
             if (getSize(vector, &size) < 0 || size > 4096) return null;
-            for (uint i = 0; i < size; i++)
+            Rect* batch = stackalloc Rect[64];
+            for (uint start = 0; start < size;)
             {
-                Rect rect = default;
-                if (getAt(vector, i, &rect) < 0 || rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 ||
-                    (long)rect.X + rect.Width > width || (long)rect.Y + rect.Height > height) return null;
+                uint requested = Math.Min(64u, size - start), actual = 0;
+                if (getMany(vector, start, requested, batch, &actual) < 0 || actual != requested) return null;
+                for (uint i = 0; i < actual; i++)
+                {
+                    Rect rect = batch[i];
+                    if (rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 ||
+                        (long)rect.X + rect.Width > width || (long)rect.Y + rect.Height > height) return null;
+                }
+                start += actual;
             }
             return (int)size;
         }

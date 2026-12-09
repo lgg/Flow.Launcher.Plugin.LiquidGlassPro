@@ -47,8 +47,9 @@ internal sealed class WindowGraphicsCapture
     { Interlocked.Increment(ref _copies); Interlocked.Add(ref _copyBytes, (long)width * height * 4); }
     private static long FrameQpc(Direct3D11CaptureFrame frame)
     {
-        if (frame.SystemRelativeTime is not TimeSpan time || time.Ticks <= 0) return 0;
-        double qpc = time.Ticks * (double)Stopwatch.Frequency / TimeSpan.TicksPerSecond;
+        TimeSpan? time = frame.SystemRelativeTime;
+        if (!time.HasValue || time.Value.Ticks <= 0) return 0;
+        double qpc = time.Value.Ticks * (double)Stopwatch.Frequency / TimeSpan.TicksPerSecond;
         return qpc > 0 && qpc <= Stopwatch.GetTimestamp() ? (long)qpc : 0;
     }
     private void ObserveDirty(Source source, Direct3D11CaptureFrame frame)
@@ -77,6 +78,7 @@ internal sealed class WindowGraphicsCapture
         internal long SessionId;
         internal readonly WgcArrivalLatch Arrival = new();
         private readonly WgcArrivalLatch _ownerArrival;
+        private readonly bool _events;
         private int _disposed;
         private long _lastDrain;
         internal bool CanDrain(bool eventDriven)
@@ -93,9 +95,9 @@ internal sealed class WindowGraphicsCapture
         internal bool SoftwareReadback;
         internal string ReadbackFailure = "";
         internal DesktopSnapshot? Cached;
-        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device, WgcArrivalLatch ownerArrival, bool modern, int fps, bool monitor = false, Action<SizeInt32>? reserve = null)
+        internal Source(IntPtr hwnd, uint processId, IDirect3DDevice device, WgcArrivalLatch ownerArrival, bool modern, int fps, bool events, bool monitor = false, Action<SizeInt32>? reserve = null)
         {
-            _ownerArrival = ownerArrival;
+            _ownerArrival = ownerArrival; _events = events;
             Hwnd = hwnd; ProcessId = processId; Item = CreateItem(hwnd, monitor); Size = Item.Size;
             if (!RenderingPolicy.IsFrameSizeValid(Size.Width, Size.Height))
                 throw new InvalidOperationException("Window capture exceeds memory budget.");
@@ -116,9 +118,13 @@ internal sealed class WindowGraphicsCapture
                         try { Options = WgcModernInterop.Configure(Session, fps); }
                         catch (Exception ex) when (ex is not OutOfMemoryException) { Options = default; }
                     }
-                    Item.Closed += OnItemClosed; Pool.FrameArrived += OnFrameArrived;
-                    try { Session.StartCapture(); }
-                    catch { Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed; throw; }
+                    Item.Closed += OnItemClosed;
+                    try
+                    {
+                        if (_events) Pool.FrameArrived += OnFrameArrived;
+                        Session.StartCapture();
+                    }
+                    catch { if (_events) Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed; throw; }
                 }
                 catch { Session.Dispose(); throw; }
             }
@@ -138,7 +144,7 @@ internal sealed class WindowGraphicsCapture
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed;
+            if (_events) Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed;
             Invalidate();
             Staging?.Dispose(); Staging = null;
             try { Session.Dispose(); } finally { Pool.Dispose(); }
@@ -292,7 +298,7 @@ internal sealed class WindowGraphicsCapture
             if (_monitorSource == null || _monitorSource.Hwnd != monitor || _monitorSource.IsClosed)
             {
                 CloseMonitor(); ReserveSourcePixels(null, width: bounds.Right-bounds.Left, height: bounds.Bottom-bounds.Top, monitor: true);
-                _monitorSource = new Source(monitor, 0, _device!, _arrivals, _modern, _fps, monitor: true, reserve: size => ReserveSourcePixels(null, size.Width, size.Height, true));
+                _monitorSource = new Source(monitor, 0, _device!, _arrivals, _modern, _fps, _eventDriven, monitor: true, reserve: size => ReserveSourcePixels(null, size.Width, size.Height, true));
                 _journal.Write("WGC-MONITOR", $"Session started; display={bounds}; WDA confirmed; capture border may be visible");
             }
             var source = _monitorSource;
@@ -502,6 +508,8 @@ internal sealed class WindowGraphicsCapture
         if (previous is { IsGpu: true, GpuTexture: not null } && previous.GpuDevice == _native!.NativePointer &&
             previous.GpuRevision == _revision && CompositionUnchanged(capturePlan, required, opening, parts))
         {
+            if (isCanceled() || !targets.SequenceEqual(FindTargets(launcher, wanted)))
+            { detail = "WGC unchanged composition invalidated by geometry/order."; return null; }
             Interlocked.Increment(ref _compositionHits);
             detail = $"WGC GPU-direct unchanged; {previous.SourceCount} window(s).";
             return previous;
@@ -544,6 +552,7 @@ internal sealed class WindowGraphicsCapture
             foreach (var entry in prepared)
             {
                 using var texture = GetTexture(entry.Source.Frame!.Surface);
+                ValidateFrameTexture(texture, entry.Source.Size);
                 bool painted = false;
                 foreach (var part in entry.Parts)
                 {
@@ -631,7 +640,7 @@ internal sealed class WindowGraphicsCapture
         if (!_sources.TryGetValue(target.Hwnd, out var source))
         {
             // Item size is validated before allocating the pool, including aggregate reservations.
-            source = new Source(target.Hwnd, target.ProcessId, _device!, _arrivals, _modern, _fps,
+            source = new Source(target.Hwnd, target.ProcessId, _device!, _arrivals, _modern, _fps, _eventDriven,
                 reserve: size => ReserveSourcePixels(null, size.Width, size.Height, false)) { SessionId = ++_nextSourceSession };
             _sources.Add(target.Hwnd, source);
             _journal.Write("WGC", $"Session started hwnd=0x{target.Hwnd.ToInt64():X}; pid={target.ProcessId}; size={source.Size.Width}x{source.Size.Height}; direct={_directDevice}; {source.Options}");
@@ -706,6 +715,7 @@ internal sealed class WindowGraphicsCapture
     private byte[] ReadGpuCrop(Source source, PixelRegion crop, PixelRegion bounds)
     {
         using var texture = GetTexture(source.Frame!.Surface);
+        ValidateFrameTexture(texture, source.Size);
         int width = crop.Right - crop.Left, height = crop.Bottom - crop.Top;
         if (source.Staging == null || source.Staging.Description.Width != (uint)width || source.Staging.Description.Height != (uint)height)
         {
@@ -752,6 +762,13 @@ internal sealed class WindowGraphicsCapture
         var output = new byte[checked((crop.Right - crop.Left) * (crop.Bottom - crop.Top) * 4)];
         RenderingPolicy.CopyBgraRegion(raw, allocatedBounds, output, crop, crop);
         return output;
+    }
+
+    private static void ValidateFrameTexture(ID3D11Texture2D texture, SizeInt32 size)
+    {
+        var d = texture.Description;
+        if (d.Width < (uint)size.Width || d.Height < (uint)size.Height || d.Format != Format.B8G8R8A8_UNorm || d.ArraySize != 1 || d.SampleDescription.Count != 1)
+            throw new InvalidOperationException("Unsupported WGC frame texture geometry or format.");
     }
 
     private static unsafe ID3D11Texture2D GetTexture(IDirect3DSurface surface)

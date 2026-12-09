@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
     }
     if((compositionApi&&requestWaitable)||(csvPath&&!timed)){fprintf(stderr,"Incompatible options. --waitable is DXGI-only; --csv requires --benchmark.\n");return 2;}
     UINT width=712,height=compact?131:479;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     try{
         WNDCLASSW cls{};cls.lpfnWndProc=wndproc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"LiquidGlassDCompProbe";
         if(!RegisterClassW(&cls))throw std::runtime_error("RegisterClassW");
@@ -261,9 +262,11 @@ int main(int argc, char** argv) {
         const char* backend=compositionApi?"composition-api":presenter->latency?"dxgi-waitable":"dxgi";
         printf("Full optics; backend=%s; optics=%s; copy=%d; fps cap=%d; synthetic moving input. Present calls are not scanout.\n",backend,optimized?"optimized":"original",copy?1:0,fps);
         ShowWindow(hwnd,SW_SHOW);
+        const auto initialMonitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+        const UINT initialDpi=GetDpiForWindow(hwnd);
         using clock=std::chrono::steady_clock;
         const auto period=std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0/fps));
-        auto start=clock::now(),due=start,reportAt=start,lastPresent=clock::time_point{},measuredAt=clock::time_point{};
+        auto start=clock::now(),due=start,reportAt=start,lastPresent=clock::time_point{},measuredAt=clock::time_point{},lastProgress=start;
         LARGE_INTEGER qpcFrequency{};QueryPerformanceFrequency(&qpcFrequency);
         unsigned frames=0,measuredFrames=0,deferrals=0,recoveries=0;
         unsigned long long cpuStart=0;SIZE_T peakWorking=0,peakPrivate=0;
@@ -280,6 +283,8 @@ int main(int argc, char** argv) {
                 if(timed)throw std::runtime_error("Benchmark interrupted by hide/minimize");
                 MsgWaitForMultipleObjectsEx(0,nullptr,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);due=clock::now();lastPresent={};continue;
             }
+            if(timed&&(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST)!=initialMonitor||GetDpiForWindow(hwnd)!=initialDpi))
+                throw std::runtime_error("Benchmark interrupted by monitor/DPI change");
             RECT client{};if(!GetClientRect(hwnd,&client))throw std::runtime_error("Client size unavailable");
             UINT w=static_cast<UINT>(client.right-client.left),h=static_cast<UINT>(client.bottom-client.top);
             if(w!=width||h!=height){
@@ -288,6 +293,8 @@ int main(int argc, char** argv) {
                 presenter.reset();width=w;height=h;presenter=create();due=clock::now();lastPresent={};
             }
             auto before=clock::now();
+            if(timed&&(before-lastProgress>std::chrono::seconds(3)||before-start>std::chrono::seconds(35)))
+                throw std::runtime_error("Benchmark stopped: presentation stalled or timed out");
             if(before<due){
                 auto ticks=std::chrono::duration_cast<std::chrono::duration<LONGLONG,std::ratio<1,10000000>>>(due-before).count();
                 LARGE_INTEGER relative{};relative.QuadPart=-std::max<LONGLONG>(1,ticks);
@@ -315,7 +322,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr,"Presenter lost (0x%08lX); recreating (%u/3)\n",static_cast<unsigned long>(hr),++recoveries);
                 presenter.reset();Sleep(100);presenter=create();due=clock::now();lastPresent={};continue;
             }
-            auto now=clock::now();++frames;
+            auto now=clock::now();lastProgress=now;++frames;
             if(measuredAt!=clock::time_point{}){
                 double interval=lastPresent==clock::time_point{}?0:std::chrono::duration<double,std::milli>(now-lastPresent).count();
                 if(rows.size()>=probe::MaxSamples||(!intervals.empty()&&interval<=0))throw std::runtime_error("Invalid/bounded benchmark sample");
@@ -344,13 +351,15 @@ int main(int argc, char** argv) {
                         probe::percentile(renderTimes,95),probe::percentile(presentTimes,95),cpuMs,
                         static_cast<unsigned long long>(peakWorking),static_cast<unsigned long long>(peakPrivate));
                     if(!presenter->gpuTiming.samples.empty())printf("GPU pass p95 %.3fms; samples=%zu; dropped=%u\n",
-                        probe::percentile(presenter->gpuTiming.samples,95),presenter->gpuTiming.samples.size(),presenter->gpuTiming.dropped);
+                        probe::percentile(presenter->gpuTiming.samples,95),presenter->gpuTiming.samples.size(),presenter->gpuTiming.dropped+presenter->gpuTiming.unfinished());
                     else puts("GPU pass: N/A");
                     if(presenter->memoryAvailable)printf("Process GPU local/nonlocal peak bytes %llu/%llu\n",presenter->localPeak,presenter->nonLocalPeak);
                     else puts("Process GPU memory: N/A");
                     if(modern&&modern->statisticsEnabled)printf("Native status queued/skipped/canceled %u/%u/%u; distinct present IDs used in composition=%u; independent flip=%u; statistics truncated=%d. Not scanout FPS.\n",
                         modern->queued,modern->skipped,modern->canceled,modern->composed,modern->independent,modern->statisticsTruncated?1:0);
                     else puts("Native presentation statistics: N/A");
+                    if(modern&&modern->statisticsEnabled&&modern->composed==0&&modern->independent==0)
+                        puts("No attributed composition/flip samples: visibility and delivery inconclusive.");
                     if(csvPath){
                         std::ofstream out(csvPath,std::ios::trunc);out.imbue(std::locale::classic());
                         out<<"backend,width,height,fps_cap,optics,copy,qpc_frequency,qpc,present_id,interval_ms,cpu_render_ms,cpu_present_ms\n";

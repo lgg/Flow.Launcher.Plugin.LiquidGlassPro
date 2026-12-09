@@ -279,6 +279,7 @@ internal sealed class GlassController : IDisposable
             if (_lastBackgroundSource != _settings.BackgroundSource || _lastDdaModernSetting != _settings.ExperimentalDuplicateOutput1 || _lastWgcEventsSetting != _settings.ExperimentalWgcEvents || _lastWgcModernSetting != _settings.ExperimentalWgcModern)
             {
                 _lastBackgroundSource = _settings.BackgroundSource;
+                if (_lastDdaModernSetting != _settings.ExperimentalDuplicateOutput1) ClearDdaCache("duplication API setting changed");
                 _lastDdaModernSetting = _settings.ExperimentalDuplicateOutput1; _lastWgcEventsSetting = _settings.ExperimentalWgcEvents; _lastWgcModernSetting = _settings.ExperimentalWgcModern;
                 _captureGeneration++;
                 _backgroundCapture.Stop();

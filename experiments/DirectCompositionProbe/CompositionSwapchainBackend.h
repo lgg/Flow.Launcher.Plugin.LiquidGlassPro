@@ -63,6 +63,7 @@ struct CompositionSwapchainBackend {
         if(result<WAIT_OBJECT_0+1||result>=WAIT_OBJECT_0+SlotCount+1)return E_FAIL;
         slot=probe::availableSlot(1u<<(result-WAIT_OBJECT_0-1),false);
         if(slot<0)return E_FAIL;
+        if(!slots[slot].buffer->IsAvailable())return DXGI_ERROR_WAS_STILL_DRAWING;
         return S_OK;
     }
     HRESULT present(int index,UINT64& presentId){
