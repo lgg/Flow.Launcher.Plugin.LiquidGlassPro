@@ -52,6 +52,7 @@ internal sealed class GlassController : IDisposable
     private double _lastOpticalMs = double.NegativeInfinity, _captureFailureSinceMs = double.NaN;
     private IntPtr _lastOpticalMonitor;
     private bool _holdingTransition;
+    private double _transitionStartedMs = double.NaN;
     private double _lastWorkerMs;
     private PresentationPulse? _presentationPulse;
     private long _lastPulseRequests, _lastPulseCoalesced;
@@ -365,7 +366,7 @@ internal sealed class GlassController : IDisposable
                 _openingSnapshot = null;
                 _displayedSnapshot = null;
                 _consecutiveCaptureFailures = 0;
-                _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false;
+                _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false; _transitionStartedMs = double.NaN;
                 _backgroundUpdates.Clear(); _backgroundChanges.Clear();
                 _preShowCapture = false;
                 _snapshotOpenPending = false;
@@ -404,7 +405,7 @@ internal sealed class GlassController : IDisposable
         _openingSnapshot = null;
         _displayedSnapshot = null;
         _consecutiveCaptureFailures = 0;
-        _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false;
+        _captureFailureSinceMs = double.NaN; _lastOpticalMs = double.NegativeInfinity; _holdingTransition = false; _transitionStartedMs = double.NaN;
         _backgroundUpdates.Clear(); _backgroundChanges.Clear();
         _snapshotActive = false;
         _logicalVisible = false;
@@ -862,9 +863,11 @@ internal sealed class GlassController : IDisposable
             _openingSnapshot = null;
         }
         _holdingTransition = false;
+        if (snapshot != null || CanCapture || SystemParameters.HighContrast) _transitionStartedMs = double.NaN;
+        else if (double.IsNaN(_transitionStartedMs)) _transitionStartedMs = _lastRenderMs;
         if (!CanCapture && snapshot == null && !SystemParameters.HighContrast &&
             RenderingPolicy.CanHoldMovingTransition(_lastOpticalMonitor == monitor || (_ddaVerified && DdaCovers(windowRegion)),
-                _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _lastOpticalMs))
+                _gpuRenderer.HasPresentedSurface && _glassImage.Source != null, _lastRenderMs - _transitionStartedMs))
         {
             // WPF keeps presenting the last completed surface while the next
             // composition warms up. No tint swap or GPU reset on a source change.
@@ -1572,7 +1575,7 @@ internal sealed class GlassController : IDisposable
             $"Display modes: {_displayRates}",
             $"DWM timing: {_dwmRate}",
             $"DXGI native acquisitions: desktop={_backgroundCapture.DdaDesktopFrames}; accumulated={_backgroundCapture.DdaAccumulatedFrames}; timeouts={_backgroundCapture.DdaTimeouts}; pointer-only={_backgroundCapture.DdaPointerOnly}; relevant={_backgroundCapture.DdaRelevantFrames}",
-            $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; surface allocations: {_gpuRenderer.SurfaceAllocations}; surface cache hits: {_gpuRenderer.SurfaceCacheHits}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
+            $"GPU device initializations: {_gpuRenderer.DeviceInitializations}; output reuses: {_gpuRenderer.DeviceReuses}; surface allocations: {_gpuRenderer.SurfaceAllocations}; surface cache hits: {_gpuRenderer.SurfaceCacheHits}; capture texture allocations: {_gpuRenderer.CaptureAllocations}; capture texture cache hits: {_gpuRenderer.CaptureCacheHits}; shader CPU submit ms: {_gpuRenderer.LastSubmitMs:F2}; GPU pass ms: {_gpuRenderer.LastGpuPassMs:F2}",
             $"GPU error: {(_gpuError.Length > 0 ? _gpuError : _gpuRenderer.LastFailure)}",
             $"WPF shader error: {_fallbackShaderError}",
             $"Native fallback: {_nativeFallback.Mode}; {_nativeFallback.Detail}",

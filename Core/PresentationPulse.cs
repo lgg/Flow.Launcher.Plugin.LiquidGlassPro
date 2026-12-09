@@ -14,6 +14,7 @@ internal sealed class PresentationPulse : IDisposable
     private readonly DiagnosticJournal _journal;
     private int _rate, _stopped, _queued;
     private long _requests, _coalesced;
+    private long _lastTickError = long.MinValue;
     internal long Requests => Interlocked.Read(ref _requests);
     internal long Coalesced => Interlocked.Read(ref _coalesced);
 
@@ -50,6 +51,15 @@ internal sealed class PresentationPulse : IDisposable
                     _dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
                     {
                         try { if (Volatile.Read(ref _stopped) == 0) _tick(); }
+                        catch (Exception ex)
+                        {
+                            long now = Environment.TickCount64;
+                            if (_lastTickError == long.MinValue || now - _lastTickError >= 1000)
+                            {
+                                _lastTickError = now;
+                                _journal.Write("PULSE", $"UI update failed: {ex.GetType().Name} 0x{ex.HResult:X8}: {ex.Message}");
+                            }
+                        }
                         finally { Volatile.Write(ref _queued, 0); }
                     }));
                 }

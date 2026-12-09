@@ -43,7 +43,7 @@ internal sealed class DdaDesktopCapture
     internal long RelevantFrames => Interlocked.Read(ref _relevantFrames);
     private string _lastKey = "";
     private readonly object _poolGate = new();
-    private readonly List<ID3D11Texture2D> _pool = new();
+    private readonly SizedResourceCache<ID3D11Texture2D> _pool = new(3, 3_000_000);
     private long _poolGeneration;
 
     private static IDXGIOutputDuplication OpenOutput(ID3D11Device device, PixelRegion required, out PixelRegion bounds)
@@ -236,11 +236,11 @@ internal sealed class DdaDesktopCapture
                 _revision++; _lastKey = key;
                 detail = $"DXGI experimental GPU-direct; {selected.Length} output(s); {width}x{height}; accumulated frames {accumulated}; desktop gap fill={gap}.";
                 var snapshot = new DesktopSnapshot(bounds, Array.Empty<byte>(), "DXGI desktop", gpuTexture: texture,
-                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation), isDda: true);
+                    gpuDevice: device.NativePointer, gpuRevision: _revision, recycle: t => Recycle(t, generation, width, height), isDda: true);
                 published = true;
                 return snapshot;
             }
-            finally { if (!published) Recycle(texture, generation); }
+            finally { if (!published) Recycle(texture, generation, width, height); }
         }
         catch (Exception ex)
         {
@@ -259,23 +259,18 @@ internal sealed class DdaDesktopCapture
     {
         lock (_poolGate)
         {
-            while (_pool.Count > 0)
-            {
-                var tex = _pool[^1]; _pool.RemoveAt(_pool.Count - 1);
-                if (tex.Description.Width == (uint)width && tex.Description.Height == (uint)height) return tex;
-                tex.Dispose();
-            }
+            if (_pool.Take(width, height) is { } cached) return cached;
         }
         var desc = TextureDescription(width, height);
         desc.BindFlags |= BindFlags.RenderTarget;
         return _device!.CreateTexture2D(desc);
     }
 
-    private void Recycle(ID3D11Texture2D texture, long generation)
+    private void Recycle(ID3D11Texture2D texture, long generation, int width, int height)
     {
         lock (_poolGate)
         {
-            if (generation == _poolGeneration && _pool.Count < 2) { _pool.Add(texture); return; }
+            if (generation == _poolGeneration) { _pool.Store(width, height, texture); return; }
         }
         texture.Dispose();
     }
@@ -287,8 +282,7 @@ internal sealed class DdaDesktopCapture
         lock (_poolGate)
         {
             _poolGeneration++;
-            foreach (var tex in _pool) tex.Dispose();
-            _pool.Clear();
+            _pool.Dispose();
         }
         foreach (var output in _outputs.Values) output.Dispose();
         _outputs.Clear(); _lastKey = "";

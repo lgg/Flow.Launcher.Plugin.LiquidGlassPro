@@ -90,6 +90,36 @@ internal static class Program
         finally { realImage.Unlock(); }
         using (var real = PresentationLock.TryAcquire(realImage, 3))
             Check(real.Acquired, "Real WPF lease reacquires after nested false result");
+        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+        var frame = new System.Windows.Threading.DispatcherFrame();
+        int pulseTicks = 0;
+        string journalRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "LiquidGlassPulse-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var journal = new DiagnosticJournal(journalRoot);
+            PresentationPulse? pulse = null;
+            pulse = new PresentationPulse(dispatcher, () =>
+            {
+                Check(dispatcher.CheckAccess(), "Presentation pulse runs on owning dispatcher");
+                pulseTicks++;
+                pulse?.Dispose();
+                frame.Continue = false;
+            }, 60, journal);
+            using (pulse)
+            {
+                Check(SpinWait.SpinUntil(() => pulse.Coalesced > 0, 3000), "Blocked dispatcher coalesces presentation requests");
+                var watchdog = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+                watchdog.Tick += (_, _) => { watchdog.Stop(); frame.Continue = false; };
+                watchdog.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+                watchdog.Stop();
+                Check(pulseTicks == 1, "One queued presentation is delivered after blocking");
+            }
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(journalRoot, true); } catch (System.IO.IOException) { } catch (UnauthorizedAccessException) { }
+        }
         Console.WriteLine("WPF layout, presentation and clipboard checks passed.");
     }
 }

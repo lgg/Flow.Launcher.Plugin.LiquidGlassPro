@@ -146,6 +146,33 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     }
 
     private readonly SizedResourceCache<CachedSurface> _surfaceCache = new(3, 3_000_000);
+    private sealed record CachedCapture(ID3D11Texture2D Capture, ID3D11ShaderResourceView CaptureView,
+        ID3D11Texture2D Horizontal, ID3D11RenderTargetView HorizontalTarget, ID3D11ShaderResourceView HorizontalView,
+        ID3D11Texture2D Vertical, ID3D11RenderTargetView VerticalTarget, ID3D11ShaderResourceView VerticalView) : IDisposable
+    {
+        public void Dispose()
+        {
+            CaptureView.Dispose(); Capture.Dispose();
+            HorizontalView.Dispose(); HorizontalTarget.Dispose(); Horizontal.Dispose();
+            VerticalView.Dispose(); VerticalTarget.Dispose(); Vertical.Dispose();
+        }
+    }
+
+    private readonly SizedResourceCache<CachedCapture> _fullCaptureCache = new(2, 1_500_000);
+    private readonly SizedResourceCache<CachedCapture> _halfCaptureCache = new(2, 1_500_000);
+    internal int CaptureAllocations { get; private set; }
+    internal int CaptureCacheHits { get; private set; }
+
+    private void CacheCurrentCapture()
+    {
+        if (_captureTex == null || _captureSrv == null || _blurHTex == null || _blurHRtv == null || _blurHSrv == null ||
+            _blurVTex == null || _blurVRtv == null || _blurVSrv == null) return;
+        var cache = _blurW < _capW || _blurH < _capH ? _halfCaptureCache : _fullCaptureCache;
+        cache.Store(_capW, _capH, new(_captureTex, _captureSrv, _blurHTex, _blurHRtv, _blurHSrv, _blurVTex, _blurVRtv, _blurVSrv));
+        _captureTex = null; _captureSrv = null;
+        _blurHTex = null; _blurHRtv = null; _blurHSrv = null;
+        _blurVTex = null; _blurVRtv = null; _blurVSrv = null;
+    }
     internal int SurfaceAllocations { get; private set; }
     internal int SurfaceCacheHits { get; private set; }
 
@@ -897,9 +924,10 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         int blurW = RenderingPolicy.BlurTargetSize(capW, blurPx), blurH = RenderingPolicy.BlurTargetSize(capH, blurPx);
         if (_captureTex != null && _capW == capW && _capH == capH && _blurW == blurW && _blurH == blurH) return;
 
-        _captureSrv?.Dispose(); _captureTex?.Dispose();
-        _blurHSrv?.Dispose(); _blurHRtv?.Dispose(); _blurHTex?.Dispose();
-        _blurVSrv?.Dispose(); _blurVRtv?.Dispose(); _blurVTex?.Dispose();
+        CacheCurrentCapture();
+        _captureSrv?.Dispose(); _captureSrv = null; _captureTex?.Dispose(); _captureTex = null;
+        _blurHSrv?.Dispose(); _blurHSrv = null; _blurHRtv?.Dispose(); _blurHRtv = null; _blurHTex?.Dispose(); _blurHTex = null;
+        _blurVSrv?.Dispose(); _blurVSrv = null; _blurVRtv?.Dispose(); _blurVRtv = null; _blurVTex?.Dispose(); _blurVTex = null;
 
         _capW = capW;
         _capH = capH;
@@ -907,29 +935,41 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
         _hasCapture = false; _hasCapturedOnce = false;
         _blurValid = false; _outputValid = false;
 
-        var desc = new Texture2DDescription
+        var cache = blurW < capW || blurH < capH ? _halfCaptureCache : _fullCaptureCache;
+        if (cache.Take(capW, capH) is { } cached)
         {
-            Width = (uint)capW,
-            Height = (uint)capH,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
-        };
+            _captureTex = cached.Capture; _captureSrv = cached.CaptureView;
+            _blurHTex = cached.Horizontal; _blurHRtv = cached.HorizontalTarget; _blurHSrv = cached.HorizontalView;
+            _blurVTex = cached.Vertical; _blurVRtv = cached.VerticalTarget; _blurVSrv = cached.VerticalView;
+            CaptureCacheHits++;
+        }
+        else
+        {
+            var desc = new Texture2DDescription
+            {
+                Width = (uint)capW,
+                Height = (uint)capH,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Vortice.DXGI.Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget
+            };
 
-        _captureTex = _dev11!.CreateTexture2D(desc);
-        _captureSrv = _dev11.CreateShaderResourceView(_captureTex);
+            _captureTex = _dev11!.CreateTexture2D(desc);
+            _captureSrv = _dev11.CreateShaderResourceView(_captureTex);
 
-        desc.Width = (uint)blurW; desc.Height = (uint)blurH;
-        _blurHTex = _dev11.CreateTexture2D(desc);
-        _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
-        _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
+            desc.Width = (uint)blurW; desc.Height = (uint)blurH;
+            _blurHTex = _dev11.CreateTexture2D(desc);
+            _blurHRtv = _dev11.CreateRenderTargetView(_blurHTex);
+            _blurHSrv = _dev11.CreateShaderResourceView(_blurHTex);
 
-        _blurVTex = _dev11.CreateTexture2D(desc);
-        _blurVRtv = _dev11.CreateRenderTargetView(_blurVTex);
-        _blurVSrv = _dev11.CreateShaderResourceView(_blurVTex);
+            _blurVTex = _dev11.CreateTexture2D(desc);
+            _blurVRtv = _dev11.CreateRenderTargetView(_blurVTex);
+            _blurVSrv = _dev11.CreateShaderResourceView(_blurVTex);
+            CaptureAllocations++;
+        }
 
         if (_stagingLumaTex is null)
         {
@@ -1020,7 +1060,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
             _dxgiSupported = false;
             _duplication?.Dispose(); _duplication = null;
             _usingDefaultAdapter = true;
-            _surfaceCache.Dispose();
+            _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
             _hasCapture = false; _hasCapturedOnce = false; _lumaPending = false; _lumaDirty = true; _blurValid = false;
             _sharedSurf9?.Dispose(); _sharedSurf9 = null;
             _sharedTex9?.Dispose(); _sharedTex9 = null;
@@ -1104,7 +1144,7 @@ internal sealed class GpuLiquidGlassRenderer : IDisposable
     private void CleanupResources()
     {
         _presentedSurface = IntPtr.Zero;
-        _surfaceCache.Dispose();
+        _surfaceCache.Dispose(); _fullCaptureCache.Dispose(); _halfCaptureCache.Dispose();
         _windowCaptureProtection = false; RenderDeferred = false;
         ConsecutivePresentationDeferrals = 0;
         ReleaseGdiBuffers();
