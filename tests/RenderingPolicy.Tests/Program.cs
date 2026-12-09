@@ -137,7 +137,7 @@ Check(RenderingPolicy.DdaProbeSampleMatches(0, 0, 0xB135F1, 0x65DB27, true), "Bl
 Check(!RenderingPolicy.DdaProbeSampleMatches(0xB135F1, 0, 0xB135F1, 0x65DB27, true), "Retained control marker blocks trial");
 var retry = new DdaProbeRetry();
 retry.Reset(0);
-Check(!retry.Ready(399) && retry.Ready(400), "DXGI waits for stable geometry");
+Check(!retry.Ready(249) && retry.Ready(250), "DXGI waits for stable geometry");
 retry.GeometryChanged(450);
 Check(!retry.Ready(849) && retry.Ready(850), "Movement restarts stabilization");
 for (int i = 0; i < 10; i++) retry.Complete(DdaProbeOutcome.Interrupted, 1000 + i * 100);
@@ -260,4 +260,14 @@ Check(RenderingPolicy.NextEmptyDdaPoll(16, 0, 1000.0 / 60, 300) == 16, "Static d
 Check(RenderingPolicy.NextEmptyDdaPoll(33, 0, 1000.0 / 30, 10) == 33, "Low FPS presets retain their polling budget");
 Check(RenderingPolicy.NextEmptyDdaPoll(1, 0, 1000.0 / 60, 10) == 1, "An empty retry cannot delay an earlier deadline");
 Check(!RenderingPolicy.DeferWgc(false, true, RenderingPolicy.DdaPreferenceMs, RenderingPolicy.DdaPreferenceMs), "DXGI preference has a finite fallback deadline");
+var adjacentA = new PixelRegion(0, 0, 1920, 1080);
+var adjacentB = new PixelRegion(1920, 0, 3840, 1080);
+var edgeWindow = new PixelRegion(1150, 200, 1850, 680);
+var edgeCrop = RenderingPolicy.StableDdaRegion(edgeWindow, adjacentA, default, new[] { adjacentA, adjacentB }, new[] { adjacentA, adjacentB });
+Check(edgeCrop.Right > 1920 && edgeCrop.Contains(edgeWindow), "Verified adjacent output is prefetched before crossing");
+var edgeUnverified = RenderingPolicy.StableDdaRegion(edgeWindow, adjacentA, default, new[] { adjacentA }, new[] { adjacentA, adjacentB });
+Check(edgeUnverified.Right <= 1920, "Never prefetch an unverified output");
+var crossed = new PixelRegion(1220, 200, 1920, 680);
+Check(RenderingPolicy.StableDdaRegion(crossed, adjacentA, edgeCrop, new[] { adjacentA, adjacentB }, new[] { adjacentA, adjacentB }) == edgeCrop, "Crossing uses the existing padded region");
+Check(!RenderingPolicy.CoversDdaRegion(default, new[] { adjacentA }, new[] { adjacentA }, out _), "Empty region cannot be covered");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");

@@ -42,7 +42,7 @@ internal sealed class DdaExclusionProbe : IDisposable
         _marker.Children.Add(_a); _marker.Children.Add(_b);
         Panel.SetZIndex(_marker, int.MaxValue);
         _host.Children.Add(_marker);
-        _timer = new DispatcherTimer(DispatcherPriority.Background, host.Dispatcher) { Interval = TimeSpan.FromMilliseconds(220) };
+        _timer = new DispatcherTimer(DispatcherPriority.Background, host.Dispatcher) { Interval = TimeSpan.FromMilliseconds(DdaProbeRetry.DdaProbePhaseDelayMs) };
         _timer.Tick += Tick;
         _timer.Start();
     }

@@ -14,7 +14,7 @@ internal sealed class ZeroLayoutBackdropLayer : Decorator
         nameof(Radius), typeof(double), typeof(ZeroLayoutBackdropLayer),
         new FrameworkPropertyMetadata(20.0, FrameworkPropertyMetadataOptions.AffectsArrange));
 
-    internal double Radius { get => (double)GetValue(RadiusProperty); set => SetValue(RadiusProperty, value); }
+    internal double Radius { get => (double)GetValue(RadiusProperty); set { if (Radius != value) SetValue(RadiusProperty, value); } }
 
     protected override Size MeasureOverride(Size constraint)
     {

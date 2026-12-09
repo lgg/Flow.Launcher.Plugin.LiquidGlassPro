@@ -59,10 +59,26 @@ internal sealed class BackgroundCaptureService : IDisposable
     {
         lock (_streamGate)
         {
-            if (epoch != Volatile.Read(ref _epoch) || _streamRequest?.Generation != packet.Generation)
+            if (epoch != Volatile.Read(ref _epoch) || _streamRequest?.Generation != packet.Generation ||
+                (packet.Result.Snapshot is { } snapshot && !snapshot.Bounds.Contains(_streamRequest.Required)))
             { packet.Result.Snapshot?.ReleaseGpu(); return; }
             if (_streamMailbox.Publish(packet, ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
+        }
+    }
+
+    private bool TryPublishDdaFailure(long epoch, DdaStreamRequest request, BackgroundCaptureResult failure)
+    {
+        lock (_streamGate)
+        {
+            if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
+            if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
+                _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision)
+                return false;
+            if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
+                Interlocked.Increment(ref _streamDropped);
+            _streamRequest = null;
+            return true;
         }
     }
 
@@ -145,8 +161,9 @@ internal sealed class BackgroundCaptureService : IDisposable
                     }
                     else if (failed || Environment.TickCount64 - pendingSince >= 750)
                     {
-                        PublishDdaPacket(epoch, new(current.Generation, new(null, false, detail, elapsed, true)));
-                        break;
+                        if (TryPublishDdaFailure(epoch, current, new(null, false, detail, elapsed, true))) break;
+                        _dda.InvalidateComposition();
+                        pendingSince = Environment.TickCount64;
                     }
                     else if (elapsed > 50)
                         _journal.Write("DDA-STREAM", $"Slow capture {elapsed:F1}ms; {detail}");
