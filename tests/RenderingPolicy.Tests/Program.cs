@@ -604,6 +604,16 @@ Check(sourceSettings.ExperimentalWgcEvents && sourceSettings.ExperimentalWgcMode
 PerformanceBenchmark.SourceModes.Single(m => m.Name == "auto-duplicateoutput1").ApplyTo(sourceSettings, true);
 Check(!sourceSettings.ExperimentalWgcEvents && !sourceSettings.ExperimentalWgcModern && sourceSettings.ExperimentalDuplicateOutput1 &&
     sourceSettings.BackgroundSource == BackgroundSourceMode.Auto, "DuplicateOutput1 benchmark isolates the requested API");
+Check(WgcArrivalLatch.ValidDirtyRect(0,0,712,131,712,131) &&
+    WgcArrivalLatch.ValidDirtyRect(711,130,1,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(-1,0,1,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(711,130,2,1,712,131) &&
+    !WgcArrivalLatch.ValidDirtyRect(int.MaxValue,0,int.MaxValue,1,712,131),
+    "Dirty metadata must be nonempty and contained without integer overflow");
+Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalWgcEvents = true, ExperimentalWgcModern = true }, true) ==
+    BenchmarkHistory.ContextKey(new PluginSettings(), true), "Source settings are isolated in source profile context");
+Check(BenchmarkHistory.ContextKey(new PluginSettings { ExperimentalWgcEvents = true }, false) !=
+    BenchmarkHistory.ContextKey(new PluginSettings(), false), "Capture mode change invalidates other comparison profiles");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

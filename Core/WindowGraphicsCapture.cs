@@ -144,10 +144,20 @@ internal sealed class WindowGraphicsCapture
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            if (_events) Pool.FrameArrived -= OnFrameArrived; Item.Closed -= OnItemClosed;
-            Invalidate();
-            Staging?.Dispose(); Staging = null;
-            try { Session.Dispose(); } finally { Pool.Dispose(); }
+            try
+            {
+                try { if (_events) Pool.FrameArrived -= OnFrameArrived; }
+                finally { Item.Closed -= OnItemClosed; }
+            }
+            finally
+            {
+                try { Invalidate(); }
+                finally
+                {
+                    try { Staging?.Dispose(); Staging = null; }
+                    finally { try { Session.Dispose(); } finally { Pool.Dispose(); } }
+                }
+            }
         }
     }
 
@@ -269,8 +279,10 @@ internal sealed class WindowGraphicsCapture
 
     private void CloseMonitor()
     {
-        _monitorSource?.Dispose(); _monitorSource = null;
+        var old = _monitorSource; _monitorSource = null;
         _monitorPublishedVersion = -1; _monitorPublishedCrop = default;
+        if (old != null)
+            try { old.Dispose(); } catch (Exception ex) { _journal.Write("WGC-MONITOR", $"Session disposal failed: 0x{ex.HResult:X8}"); }
     }
 
     private static bool HasConfirmedMonitorExclusion(IntPtr launcher) =>
@@ -327,8 +339,7 @@ internal sealed class WindowGraphicsCapture
                 _monitorPublishedVersion == source.FrameVersion && _monitorPublishedCrop == crop)
             { snapshot = previous; detail = "WGC monitor frame unchanged."; return true; }
             using var input = GetTexture(source.Frame.Surface);
-            if (input.Description.Width < (uint)width || input.Description.Height < (uint)height || input.Description.Format != Format.B8G8R8A8_UNorm)
-            return MonitorFailure("Unexpected WGC monitor surface.", out detail);
+            ValidateFrameTexture(input, source.Size);
             int x = crop.Left - bounds.Left, y = crop.Top - bounds.Top;
             int cw = crop.Right - crop.Left, ch = crop.Bottom - crop.Top;
             long poolGeneration = _poolGeneration;
@@ -654,7 +665,7 @@ internal sealed class WindowGraphicsCapture
             if (next == null) break;
             var size = next.ContentSize;
             if (!RenderingPolicy.IsFrameSizeValid(size.Width, size.Height))
-            { next.Dispose(); detail = "Invalid WGC ContentSize."; return null; }
+            { next.Dispose(); RemoveSource(target.Hwnd); detail = "Invalid WGC ContentSize; session discarded."; return null; }
             if (size.Width != source.Size.Width || size.Height != source.Size.Height)
             {
                 next.Dispose(); source.Invalidate();

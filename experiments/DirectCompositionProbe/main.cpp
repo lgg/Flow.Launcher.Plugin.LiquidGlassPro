@@ -257,6 +257,10 @@ int main(int argc, char** argv) {
         hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP,cls.lpszClassName,L"LiquidGlass full-optics probe",style,CW_USEDEFAULT,CW_USEDEFAULT,
             rect.right-rect.left,rect.bottom-rect.top,nullptr,nullptr,cls.hInstance,nullptr);
         if(!hwnd)throw std::runtime_error("CreateWindowExW");
+        RECT physical{0,0,static_cast<LONG>(width),static_cast<LONG>(height)};
+        if(!AdjustWindowRectExForDpi(&physical,style,FALSE,WS_EX_NOREDIRECTIONBITMAP,GetDpiForWindow(hwnd))||
+            !SetWindowPos(hwnd,nullptr,0,0,physical.right-physical.left,physical.bottom-physical.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE))
+            throw std::runtime_error("Physical client sizing failed");
         auto create=[&](){return std::make_unique<OpticalPresenter>(hwnd,width,height,requestWaitable,copy,optimized,compositionApi);};
         auto presenter=create();
         if(timed&&requestWaitable&&!presenter->latency)throw std::runtime_error("Requested waitable swapchain unavailable; comparison rejected");

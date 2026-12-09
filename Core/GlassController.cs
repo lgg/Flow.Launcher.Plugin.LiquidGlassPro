@@ -2189,7 +2189,7 @@ internal sealed class GlassController : IDisposable
             (benchmark.Current.Direct != _gpuRenderer.IsDirectSampling))) benchmark.MarkFallback();
         if (benchmark.Optics && (active?.IsLive != true || !_activeBackend.StartsWith("Direct3D 11 Liquid Glass", StringComparison.Ordinal) ||
             _gpuRenderer.OpticsStatus != (benchmark.Current.OptimizedOptics == true ? "Optimized" : "Original"))) benchmark.MarkFallback();
-        if (benchmark.Sources && (active?.IsLive != true ||
+        if (benchmark.Sources && (active?.IsLive != true || active.IsPartial ||
             (benchmark.Current.Source == BackgroundSourceMode.MonitorGraphicsCapture && !active.IsMonitorWgc) ||
             (benchmark.Current.Source == BackgroundSourceMode.WindowGraphicsCapture && (active.IsMonitorWgc || active.IsDda)) ||
             (benchmark.Current.DuplicateOutput1 && !active.IsDdaModern) ||

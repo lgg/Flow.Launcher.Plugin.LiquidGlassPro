@@ -31,6 +31,7 @@ struct GpuTiming {
         }
     }
     int begin(ID3D11DeviceContext* ctx){
+        if(!measuring)return -1;
         poll(ctx);if(!enabled)return -1;
         for(size_t i=0;i<slots.size();++i)if(!slots[i].pending){
             auto& s=slots[i];ctx->Begin(s.disjoint.Get());ctx->End(s.begin.Get());s.measured=measuring;return static_cast<int>(i);

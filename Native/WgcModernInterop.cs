@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Windows.Graphics.Capture;
 using WinRT;
+using Flow.Launcher.Plugin.LiquidGlassPro.Core;
 
 namespace Flow.Launcher.Plugin.LiquidGlassPro.Native;
 
@@ -84,8 +85,7 @@ internal static unsafe class WgcModernInterop
                 for (uint i = 0; i < actual; i++)
                 {
                     Rect rect = batch[i];
-                    if (rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 ||
-                        (long)rect.X + rect.Width > width || (long)rect.Y + rect.Height > height) return null;
+                    if (!WgcArrivalLatch.ValidDirtyRect(rect.X, rect.Y, rect.Width, rect.Height, width, height)) return null;
                 }
                 start += actual;
             }
