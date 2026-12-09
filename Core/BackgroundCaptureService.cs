@@ -11,7 +11,7 @@ namespace Flow.Launcher.Plugin.LiquidGlassPro.Core;
 internal sealed record BackgroundCaptureResult(DesktopSnapshot? Snapshot, bool Unchanged, string Detail, double ElapsedMs = 0, bool DdaFailed = false);
 
 internal sealed record DdaStreamRequest(long Generation, PixelRegion Required, PixelRegion Region,
-    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = true);
+    PixelRegion[] Verified, PixelRegion[] Physical, int Fps, long RefreshRevision = 0, bool FrameWait = false, bool Compact = true);
 internal sealed record DdaStreamPacket(long Generation, BackgroundCaptureResult Result);
 
 internal sealed class BackgroundCaptureService : IDisposable
@@ -95,7 +95,8 @@ internal sealed class BackgroundCaptureService : IDisposable
         {
             if (epoch != Volatile.Read(ref _epoch) || _streamRequest == null) return true;
             if (_streamRequest.Generation != request.Generation || _streamRequest.Required != request.Required ||
-                _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision)
+                _streamRequest.Region != request.Region || _streamRequest.RefreshRevision != request.RefreshRevision ||
+                _streamRequest.FrameWait != request.FrameWait || _streamRequest.Compact != request.Compact || _streamRequest.Fps != request.Fps)
                 return false;
             if (_streamMailbox.Publish(new(request.Generation, failure), ReleasePacket))
                 Interlocked.Increment(ref _streamDropped);
@@ -136,6 +137,8 @@ internal sealed class BackgroundCaptureService : IDisposable
                 long lastRecompose = Interlocked.Read(ref _recomposeRevision);
                 long stableSince = Environment.TickCount64, lastWarmup = stableSince - 75;
                 bool idlePolling = false;
+                bool lastFrameWait = request.FrameWait, lastCompact = request.Compact;
+                int lastFps = request.Fps;
                 int recoveries = 0; bool hadFrame = false, warmupAllowed = true;
                 var clock = Stopwatch.StartNew();
                 while (epoch == Volatile.Read(ref _epoch))
@@ -169,6 +172,13 @@ internal sealed class BackgroundCaptureService : IDisposable
                         if (idlePolling) { next = clock.Elapsed.TotalMilliseconds; idlePolling = false; }
                         retryAt = double.PositiveInfinity;
                     }
+                    if (current.FrameWait != lastFrameWait || current.Compact != lastCompact || current.Fps != lastFps)
+                    {
+                        lastFrameWait = current.FrameWait; lastCompact = current.Compact; lastFps = current.Fps;
+                        nextPublication = 0; next = clock.Elapsed.TotalMilliseconds;
+                        retryAt = double.PositiveInfinity; idlePolling = false;
+                        stableSince = pendingSince = Environment.TickCount64;
+                    }
                     long recompose = Interlocked.Read(ref _recomposeRevision);
                     if (recompose != lastRecompose)
                     {
@@ -191,7 +201,7 @@ internal sealed class BackgroundCaptureService : IDisposable
                     try { snapshot = _dda.TryCapture(device, current.Required, current.Region, current.Verified,
                         current.Physical, null, out detail, out failed, skipUnchanged: true, primaryWaitMs: frameWait,
                         publishNotBefore: frameWait == 0 ? 0 : nextPublication - Stopwatch.Frequency / 1000,
-                        targetFps: current.Fps, adaptive: current.FrameWait); }
+                        targetFps: current.Fps, adaptive: current.Compact); }
                     finally { EndDdaCall(); }
                     double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                     if (frameWait > 0) next = RenderingPolicy.NextFrameDrivenDeadline(now, clock.Elapsed.TotalMilliseconds, current.Fps);
@@ -220,7 +230,8 @@ internal sealed class BackgroundCaptureService : IDisposable
                     {
                         pendingSince = Environment.TickCount64;
                         lastProducedMs = clock.Elapsed.TotalMilliseconds;
-                        nextPublication = RenderingPolicy.NextDdaPublication(nextPublication, Stopwatch.GetTimestamp(), Stopwatch.Frequency, current.Fps);
+                        if (frameWait > 0) nextPublication = RenderingPolicy.NextDdaPublication(nextPublication, Stopwatch.GetTimestamp(), Stopwatch.Frequency, current.Fps);
+                        else nextPublication = 0;
                         if (idlePolling) { next = Math.Min(next, lastProducedMs + RenderingPolicy.BackgroundCaptureInterval(current.Fps, 0)); idlePolling = false; }
                         Interlocked.Increment(ref _streamProduced);
                         hadFrame = true;

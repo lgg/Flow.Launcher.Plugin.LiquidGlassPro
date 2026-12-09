@@ -336,7 +336,7 @@ Check(compact == new PixelRegion(76, 76, 824, 603), "Settled capture includes on
 Check(adjacentA.Contains(RenderingPolicy.CompactDdaRegion(edgeWindow, adjacentA, 24, trialScope, physicalScope)), "Settled single-display capture avoids adjacent output");
 Check(RenderingPolicy.CompactDdaRegion(firstCrossing, adjacentA, 24, trialScope, physicalScope).Contains(firstCrossing), "Compact cross-display crop retains coverage");
 Check(RenderingPolicy.PrimaryDdaOutput(firstCrossing, new[] { adjacentA, adjacentB }) == 1, "Wait on majority output only");
-Check(RenderingPolicy.DdaFrameWaitMs(true, 60, 100, false) == 12 && RenderingPolicy.DdaFrameWaitMs(true, 30, 100, false) == 0 &&
+Check(RenderingPolicy.DdaFrameWaitMs(true, 60, 100, false) == 2 && RenderingPolicy.DdaFrameWaitMs(true, 30, 100, false) == 0 &&
     RenderingPolicy.DdaFrameWaitMs(true, 60, 0, false) == 0 && RenderingPolicy.DdaFrameWaitMs(true, 60, 100, true) == 0, "Bounded waits only during stable active capture");
 Check(Math.Abs(RenderingPolicy.NextFrameDrivenDeadline(100, 101, 60) - (100 + 1000.0 / 120)) < .001 &&
     RenderingPolicy.NextFrameDrivenDeadline(100, 115, 60) == 115, "Frame-driven scheduler bounds attempt rate and skips missed deadlines");
@@ -350,7 +350,8 @@ Check(intervals.Take().Count == 0, "Timing window resets");
 Check(RenderingPolicy.NextDdaPublication(1000, 999, 60000, 60) == 2000 &&
     RenderingPolicy.NextDdaPublication(1000, 3005, 60000, 60) == 4000, "Absolute publication phase tolerates jitter and skips missed slots");
 Check(RenderingPolicy.CompactDdaRegion(new PixelRegion(1200, 200, 1910, 680), adjacentA, 24, trialScope, physicalScope).Right > 1920, "Compact crop preserves optical padding across an eligible seam");
-Check(RenderingPolicy.ShouldHybridPresent(16, 60) && !RenderingPolicy.ShouldHybridPresent(5, 60), "Hybrid timer and compositor cannot both submit the same refresh interval");
+Check(!RenderingPolicy.CompositionWatchdogDue(16, 16, 60) && RenderingPolicy.CompositionWatchdogDue(26, 16, 60) &&
+    !RenderingPolicy.CompositionTickDue(5, 20, 60) && RenderingPolicy.CompositionTickDue(16, 16, 60), "Composition owns healthy cadence; watchdog takes over only on missed callbacks");
 int leaseReleaseCount = 0;
 var retained = new RetainedResource<object>(new object(), _ => leaseReleaseCount++);
 var reader1 = retained.Acquire()!; var reader2 = retained.Acquire()!;
@@ -370,9 +371,9 @@ Check(ToggleCommand.TryParse("uiprof off", "uiprof", out var offTarget) && offTa
     !ToggleCommand.Resolve(true, offTarget), "Explicit OFF is idempotent");
 Check(!ToggleCommand.TryParse("asyncgpu maybe", "asyncgpu", out _) &&
     !ToggleCommand.TryParse("ddafast", "dda", out _), "Invalid and prefix commands never mutate a different setting");
-Check(RenderingPolicy.AdaptivePrimaryWait(12, 12, 16.7, false) == 6 &&
-    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, false) == 12 &&
-    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, true) == 3 &&
+Check(RenderingPolicy.AdaptivePrimaryWait(12, 12, 16.7, false) == 2 &&
+    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, false) == 2 &&
+    RenderingPolicy.AdaptivePrimaryWait(12, 3, 33, true) == 1 &&
     RenderingPolicy.AdaptivePrimaryWait(0, 3, 33, false) == 0, "Primary wait follows measured cadence and caps seam waits");
 Check(!RenderingPolicy.SecondaryPollDue(adjacentB, edgeWindow, edgeWindow, edgeWindow, edgeWindow, true, 10, 60) &&
     RenderingPolicy.SecondaryPollDue(adjacentB, edgeWindow, edgeWindow, edgeWindow, edgeWindow, true, 34, 60), "Padding-only neighbor uses bounded reduced cadence");
@@ -390,6 +391,25 @@ using (var views = new ResourceViewCache<ViewCacheTestProbe>(2, 100))
     views.Get(new IntPtr(3), 40, () => new ViewCacheTestProbe());
     Check(firstView.Disposed && !secondView.Disposed, "Bounded view cache evicts least recent resource");
 }
+var legacyOff = System.Text.Json.JsonSerializer.Deserialize<PluginSettings>("{\"DdaLowLatency\":false}")!;
+Check(!legacyOff.DdaWait && !legacyOff.DdaCompact && !legacyOff.DdaDirect, "Legacy disabled configuration preserved");
+var legacyOn = System.Text.Json.JsonSerializer.Deserialize<PluginSettings>("{\"DdaLowLatency\":true}")!;
+Check(!legacyOn.DdaWait && legacyOn.DdaCompact && legacyOn.DdaDirect, "Positive wait becomes opt-in; crop and direct preserved");
+legacyOff.DdaDirect = true;
+Check(!legacyOff.DdaWait && !legacyOff.DdaCompact && legacyOff.DdaDirect, "Independent direct sampling");
+legacyOff.SetDdaOptimizations(true);
+Check(legacyOff.AllDdaOptimizations, "Master ON enables all options");
+legacyOff.SetDdaOptimizations(false);
+Check(!legacyOff.DdaWait && !legacyOff.DdaCompact && !legacyOff.DdaDirect, "Master OFF disables all");
+var bench = new PerformanceBenchmark(0);
+Check(!bench.Add(5000, 1, 60, 60, (60,16,17,20,0,0)), "Warmup excludes partial interval");
+for (int i = 6; i < 25; i++) Check(!bench.Add(i*1000, 1, 50, 45, (50,16,20,33,1,0)), "Benchmark waits for full measurement");
+Check(bench.Add(25000, 1, 50, 45, (50,16,20,33,1,0)) && bench.Summary().Contains("optical=50"), "Benchmark summarizes completed measurement");
+bench.MarkFallback();
+Check(bench.Summary().Contains("async fallback=True"), "Benchmark records fallback instead of attributing sync performance to async");
+Check(bench.Advance(25000) && bench.Current.Name == "crop" && bench.Summary().Contains("async fallback=False"), "Benchmark advances and resets per-mode flags");
+var mixed = System.Text.Json.JsonSerializer.Deserialize<PluginSettings>("{\"DdaLowLatency\":false,\"DdaDirectOverride\":true,\"DdaCompactOverride\":true}")!;
+Check(!mixed.DdaWait && mixed.DdaDirect && mixed.DdaCompact, "Mixed persisted options retain independent settings");
 Console.WriteLine("Rendering policy and diagnostic journal checks passed.");
 
 sealed class ViewCacheTestProbe : IDisposable { internal bool Disposed { get; private set; } public void Dispose() => Disposed = true; }

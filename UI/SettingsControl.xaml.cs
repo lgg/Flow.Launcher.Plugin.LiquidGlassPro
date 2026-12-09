@@ -34,7 +34,9 @@ public partial class SettingsControl : UserControl
             SourceCombo.SelectedIndex = (int)_settings.BackgroundSource;
             DdaCheck.IsChecked = _settings.ExperimentalDdaExclusion;
             DdaScopeCheck.IsChecked = _settings.DdaAdapterWideTrial;
-            DdaFastCheck.IsChecked = _settings.DdaLowLatency;
+            DdaWaitCheck.IsChecked = _settings.DdaWait;
+            DdaCropCheck.IsChecked = _settings.DdaCompact;
+            DdaDirectCheck.IsChecked = _settings.DdaDirect;
             AsyncGpuCheck.IsChecked = _settings.ExperimentalAsyncOptical;
             CompClockCheck.IsChecked = _settings.ExperimentalCompositionPacing;
             UiProfCheck.IsChecked = _settings.TraceDispatcherOperations;
@@ -102,7 +104,9 @@ public partial class SettingsControl : UserControl
         if (_loading) return;
         if (ReferenceEquals(sender, DdaCheck)) _settings.ExperimentalDdaExclusion = DdaCheck.IsChecked == true;
         else if (ReferenceEquals(sender, DdaScopeCheck)) _settings.DdaAdapterWideTrial = DdaScopeCheck.IsChecked == true;
-        else if (ReferenceEquals(sender, DdaFastCheck)) _settings.DdaLowLatency = DdaFastCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaWaitCheck)) _settings.DdaWait = DdaWaitCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaCropCheck)) _settings.DdaCompact = DdaCropCheck.IsChecked == true;
+        else if (ReferenceEquals(sender, DdaDirectCheck)) _settings.DdaDirect = DdaDirectCheck.IsChecked == true;
         else if (ReferenceEquals(sender, AsyncGpuCheck)) _settings.ExperimentalAsyncOptical = AsyncGpuCheck.IsChecked == true;
         else if (ReferenceEquals(sender, CompClockCheck)) _settings.ExperimentalCompositionPacing = CompClockCheck.IsChecked == true;
         else if (ReferenceEquals(sender, UiProfCheck)) _settings.TraceDispatcherOperations = UiProfCheck.IsChecked == true;

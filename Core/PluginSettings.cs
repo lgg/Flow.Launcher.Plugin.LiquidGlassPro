@@ -63,6 +63,19 @@ public sealed class PluginSettings
     public bool ExperimentalDdaExclusion { get; set; } = true;
     public bool DdaAdapterWideTrial { get; set; } = true;
     public bool DdaLowLatency { get; set; } = true;
+    public bool? DdaWaitOverride { get; set; }
+    public bool? DdaCompactOverride { get; set; }
+    public bool? DdaDirectOverride { get; set; }
+    [JsonIgnore] public bool DdaWait { get => DdaWaitOverride ?? false; set => DdaWaitOverride = value; }
+    [JsonIgnore] public bool DdaCompact { get => DdaCompactOverride ?? DdaLowLatency; set => DdaCompactOverride = value; }
+    [JsonIgnore] public bool DdaDirect { get => DdaDirectOverride ?? DdaLowLatency; set => DdaDirectOverride = value; }
+    [JsonIgnore] public bool AllDdaOptimizations => DdaWait && DdaCompact && DdaDirect;
+    public void SetDdaOptimizations(bool enabled)
+    {
+        DdaLowLatency = enabled;
+        DdaWait = DdaCompact = DdaDirect = enabled;
+    }
+    internal PluginSettings Copy() => (PluginSettings)MemberwiseClone();
     public bool ExperimentalAsyncOptical { get; set; } = false;
     public bool ExperimentalCompositionPacing { get; set; } = false;
     public bool TraceDispatcherOperations { get; set; } = false;
